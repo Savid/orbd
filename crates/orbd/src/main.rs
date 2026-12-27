@@ -259,6 +259,18 @@ struct AgentArgs {
     /// archives [default: 24].
     #[arg(long, env = "ORBD_ARCHIVE_AFTER_HOURS")]
     archive_after_hours: Option<u64>,
+    /// Open connections one VM orb may have (Linux); more are dropped, so an orb cannot
+    /// fill the host's connection table for the others. 0: no limit [default: 8192].
+    #[arg(long, env = "ORBD_ORB_MAX_CONNECTIONS")]
+    orb_max_connections: Option<u32>,
+    /// MiB/s of network traffic one VM orb may have, each way (Linux) [default: 0, no
+    /// limit].
+    #[arg(long, env = "ORBD_ORB_NETWORK_MIB_S")]
+    orb_network_mib_s: Option<u32>,
+    /// MiB/s one VM orb may read from and write to its disk, together, from its next
+    /// start or wake (Firecracker 1.19 or later, QEMU) [default: 0, no limit].
+    #[arg(long, env = "ORBD_ORB_DISK_MIB_S")]
+    orb_disk_mib_s: Option<u32>,
     /// Prometheus listener, e.g. `127.0.0.1:9465`.
     #[arg(long, env = "ORBD_METRICS_LISTEN")]
     metrics_listen: Option<std::net::SocketAddr>,
@@ -564,6 +576,12 @@ fn main() -> anyhow::Result<()> {
                 orbd::config::agent::AgentSection::sleep_hold_minutes(a.sleep_hold_minutes);
             s.archive_after =
                 orbd::config::agent::AgentSection::archive_after_hours(a.archive_after_hours);
+            s.orb_limits = orbd::config::agent::OrbLimits::new(
+                a.orb_max_connections,
+                a.orb_network_mib_s,
+                a.orb_disk_mib_s,
+            )
+            .map_err(anyhow::Error::msg)?;
             // Only `true` turned it on (0.3.0 took `true` or `false`).
             match a.allow_private_egress.as_deref() {
                 Some("true") => anyhow::bail!(

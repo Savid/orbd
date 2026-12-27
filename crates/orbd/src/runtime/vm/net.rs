@@ -48,9 +48,12 @@
 //! an orb launches, and with the table for every restricted orb on the host (from
 //! `<orb>/egress.json` or its recipe, keeping what the sets held), so an agent restart
 //! never leaves one open.
+//!
+//! What egress accepts still has each orb's [`OrbLimits`] to pass, in tables of their own
+//! (`inet orbd_conns`, `inet orbd_rate`) whose chains run after the others'.
 
 use super::jail::Ids;
-use crate::config::agent::{Egress, EgressProto, EgressRule, GuestNetwork};
+use crate::config::agent::{Egress, EgressProto, EgressRule, GuestNetwork, OrbLimits};
 use crate::model::EgressPolicy;
 use crate::model::egress::PortProto;
 use orbd_proto::guest::v1 as gpb;
@@ -358,6 +361,7 @@ const FLOW_LOG_ORB_BURST: u32 = 400;
 /// (replaced atomically; nothing else is touched). Run once before any `Tap` VM starts.
 pub fn prepare_host(
     egress: &Egress,
+    limits: &OrbLimits,
     dns_servers: &[String],
     restricted: &[Restricted<'_>],
 ) -> Result<(), String> {
@@ -366,6 +370,20 @@ pub fn prepare_host(
     ip(&["addr", "replace", &format!("{DNS_PROXY}/32"), "dev", "lo"])?;
     nft(&host_table(egress, dns_servers, restricted))?;
     probe_forwarding_in_background(dns_servers);
+    if let Err(e) = nft(&connections_table(limits.max_connections)) {
+        tracing::warn!(
+            error = %e,
+            "no limit on an orb's connections (kernel without NFT_CONNLIMIT?): one orb can \
+             fill this host's connection table"
+        );
+    }
+    nft(&rate_table(limits.network_mib_s)).map_err(|e| format!("ORBD_ORB_NETWORK_MIB_S: {e}"))?;
+    tracing::info!(
+        max_connections = limits.max_connections.unwrap_or(0),
+        network_mib_s = limits.network_mib_s.unwrap_or(0),
+        disk_mib_s = limits.disk_mib_s.unwrap_or(0),
+        "what one orb may take of this host (0: no limit)"
+    );
     if let Err(e) = nft(&arp_table()) {
         tracing::warn!(
             error = %e,
@@ -788,6 +806,104 @@ table inet orbd {{
     )
 }
 
+/// New connections a second one orb may open (and at once, after a pause), where its open
+/// ones are limited. Closed TCP connections do not count as open but stay in the host's
+/// table for two minutes; and counting costs the host up to 40 ns per open one.
+pub const NEW_CONNECTIONS_RATE: u32 = 500;
+const NEW_CONNECTIONS_BURST: u32 = 1000;
+
+/// The table `inet orbd_conns`: drops an orb's new connections past `max` open ones, or
+/// past [`NEW_CONNECTIONS_RATE`] (None: no such table), so they never enter the
+/// namespace's connection table. Only a connection's first packet is judged: one that got
+/// in goes on, answered or not. Its chain runs after orbd's own, so what egress drops
+/// does not count. Its counts start anew with the table, at an agent's start. Installed
+/// apart from orbd's: a kernel without `NFT_CONNLIMIT` only lacks this.
+fn connections_table(max: Option<u32>) -> String {
+    let none = "table inet orbd_conns\ndelete table inet orbd_conns\n";
+    let Some(max) = max else {
+        return none.into();
+    };
+    format!(
+        r#"{none}table inet orbd_conns {{
+    set orbs {{ type ipv4_addr; size 65535; flags dynamic; }}
+    set opening {{ type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }}
+    set refused {{ type ipv4_addr; size 65535; flags dynamic,timeout; timeout 3m; }}
+    chain refuse {{
+        update @refused {{ ip saddr }}
+        drop
+    }}
+    chain forward {{
+        type filter hook forward priority filter + 10; policy accept;
+        iifname != "orbd*" accept
+        ct state != new accept
+        ct status & confirmed != 0 accept
+        update @opening {{ ip saddr limit rate over {NEW_CONNECTIONS_RATE}/second burst {NEW_CONNECTIONS_BURST} packets }} goto refuse
+        add @orbs {{ ip saddr ct count over {max} }} goto refuse
+    }}
+}}
+"#
+    )
+}
+
+/// Forgets the connections counted for network index `index`: its VM is gone, and they
+/// with it, but the host's table may hold them for days.
+pub fn forget_connections(index: u32) {
+    let (_, addr) = transit(index);
+    // Fails where nothing was counted, or without a limit.
+    let _ = nft(&format!(
+        "delete element inet orbd_conns orbs {{ {addr} }}\n"
+    ));
+}
+
+/// The network indexes refused a new connection in the last 3 minutes, over their orbs'
+/// limits.
+pub fn refused_connections() -> std::collections::BTreeSet<u32> {
+    let out = Command::new("nft")
+        .args(["-j", "list", "set", "inet", "orbd_conns", "refused"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => parse_refused(&o.stdout),
+        _ => Default::default(),
+    }
+}
+
+/// [`refused_connections`] from `nft -j list set` output.
+fn parse_refused(json: &[u8]) -> std::collections::BTreeSet<u32> {
+    let v = serde_json::from_slice::<serde_json::Value>(json).unwrap_or_default();
+    let sets = v["nftables"].as_array().into_iter().flatten();
+    sets.flat_map(|o| o["set"]["elem"].as_array().into_iter().flatten())
+        .filter_map(|e| index_of(e["elem"]["val"].as_str().or(e.as_str())?.parse().ok()?))
+        .collect()
+}
+
+/// The table `inet orbd_rate`: drops what an orb sends, or is sent, over `mib_s` MiB/s
+/// each way (None: no such table), but for bursts of about 1.25 s' worth (the kernel adds
+/// a second's to the one given). TCP slows down to it.
+fn rate_table(mib_s: Option<u32>) -> String {
+    let none = "table inet orbd_rate\ndelete table inet orbd_rate\n";
+    let Some(rate) = mib_s else {
+        return none.into();
+    };
+    // nft's mbytes are MiB.
+    let limit = format!(
+        "limit rate over {rate} mbytes/second burst {} mbytes",
+        (rate / 4).max(1)
+    );
+    let set = "{ type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }";
+    format!(
+        r#"{none}table inet orbd_rate {{
+    set up {set}
+    set down {set}
+    chain forward {{
+        type filter hook forward priority filter + 10; policy accept;
+        iifname "orbd*" update @up {{ ip saddr {limit} }} drop
+        oifname "orbd*" update @down {{ ip daddr {limit} }} drop
+    }}
+}}
+"#
+    )
+}
+
 /// The table `arp orbd`, which keeps the agent from answering ARP for [`DNS_PROXY`] on
 /// its other interfaces (it is on the agent's loopback). Installed apart from orbd's
 /// table: a kernel without nftables' ARP family (`NF_TABLES_ARP`) only lacks this.
@@ -1083,6 +1199,10 @@ pub fn release(orb: OrbId, state_dir: &Path) {
     let _g = ALLOCATION.lock().unwrap_or_else(|e| e.into_inner());
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         if std::fs::read_to_string(e.path()).is_ok_and(|o| o.trim() == orb.to_string()) {
+            // Before the index can go to another orb.
+            if let Some(i) = e.file_name().to_str().and_then(|n| n.parse().ok()) {
+                forget_connections(i);
+            }
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -1905,12 +2025,184 @@ mod tests {
         );
     }
 
-    /// A flow conntrack still holds from the index's earlier orb (here an unrestricted
-    /// one), or from this orb under a wider policy, is not established for a restricted
-    /// orb's launch: its packets are decided again and dropped. The orb's own flows go
-    /// on across a rebuild of the table with its mark (an agent restart). Real namespaces, veths, NAT and conntrack, in a throwaway user, network
-    /// and mount namespace (this test runs itself again inside `unshare -rnm`). Skipped
-    /// where that or nft is unavailable, unless `ORBD_TEST_NFT=1` requires it.
+    /// Whether this is the test `name` run again inside `unshare -rnm`, which its first
+    /// call does (and checks): the test's body belongs there. False too where that or nft
+    /// is unavailable, unless `ORBD_TEST_NFT` requires it.
+    #[cfg(target_os = "linux")]
+    fn in_throwaway_namespaces(name: &str, inner: &str) -> bool {
+        if std::env::var_os(inner).is_some() {
+            return true;
+        }
+        let probe = Command::new("unshare")
+            .args([
+                "-rnm",
+                "sh",
+                "-c",
+                "mount -t tmpfs none /run && nft list ruleset",
+            ])
+            .output();
+        if !probe.is_ok_and(|o| o.status.success()) {
+            assert!(
+                std::env::var("ORBD_TEST_NFT").is_err(),
+                "ORBD_TEST_NFT is set but `unshare -rnm` with nft does not work"
+            );
+            eprintln!("skipped: no unprivileged namespaces with nft");
+            return false;
+        }
+        let out = Command::new("unshare")
+            .arg("-rnm")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("runtime::vm::net::tests::{name}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(inner, "1")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "inner test failed:\n{text}"
+        );
+        false
+    }
+
+    /// The limits' tables load, replace themselves and go when a limit is turned off; an
+    /// orb over its connections gets no new one, while its open ones go on, answered or
+    /// not, and another orb is not affected; the next orb with its address starts at none;
+    /// opening connections too fast is refused; and traffic is limited each way. Real namespaces, veths and conntrack, in a throwaway user,
+    /// network and mount namespace. Skipped where that or nft is unavailable, unless
+    /// `ORBD_TEST_NFT=1` requires it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_orb_cannot_take_every_connection() {
+        const INNER: &str = "ORBD_TEST_LIMITS_INNER";
+        if !in_throwaway_namespaces("one_orb_cannot_take_every_connection", INNER) {
+            return;
+        }
+        let sh = |script: &str| {
+            let o = Command::new("sh").args(["-ec", script]).output().unwrap();
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success(), "{script}: {err}");
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        sh(
+            "mount -t tmpfs none /run && mkdir -p /run/netns && ip link set lo up \
+            && ip netns add inet && ip link add wan0 type veth peer name eth0 netns inet \
+            && ip addr add 8.8.8.1/24 dev wan0 && ip link set wan0 up \
+            && ip -n inet addr add 8.8.8.8/24 dev eth0 && ip -n inet link set eth0 up \
+            && ip -n inet route add default via 8.8.8.1",
+        );
+        for i in [1, 2] {
+            let (host, orb) = transit(i);
+            sh(&format!(
+                "ip netns add o{i} && ip link add orbd{i} type veth peer name eth0 netns o{i} \
+                 && ip addr add {host}/30 dev orbd{i} && ip link set orbd{i} up \
+                 && ip -n o{i} addr add {orb}/30 dev eth0 && ip -n o{i} link set eth0 up \
+                 && ip -n o{i} route add default via {host}"
+            ));
+        }
+        std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").unwrap();
+        // Twice: a restarted agent replaces its tables.
+        for _ in 0..2 {
+            nft(&host_table(&Egress::default(), &["8.8.8.8".into()], &[])).unwrap();
+            nft(&connections_table(Some(5))).unwrap();
+            nft(&rate_table(Some(50))).unwrap();
+        }
+        let listed = sh("nft list table inet orbd_rate");
+        assert!(
+            listed.contains("50 mbytes/second burst 12 mbytes"),
+            "{listed}"
+        );
+
+        let server = in_netns("inet", || {
+            std::net::UdpSocket::bind("8.8.8.8:9").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        server
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        // Each socket is a connection of its own; how many of them get through.
+        let open = |orb: &str, n: usize| -> Vec<std::net::UdpSocket> {
+            let bind = || std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string());
+            in_netns(orb, || (0..n).map(|_| bind()).collect()).unwrap()
+        };
+        let through = |sockets: &[std::net::UdpSocket], answer: bool| {
+            for s in sockets {
+                s.send_to(b"x", "8.8.8.8:9").unwrap();
+            }
+            let mut got = 0;
+            while let Ok((_, from)) = server.recv_from(&mut [0; 16]) {
+                if answer {
+                    server.send_to(b"y", from).unwrap();
+                }
+                got += 1;
+            }
+            got
+        };
+        let (one, two) = (open("o1", 20), open("o2", 3));
+        assert_eq!(through(&one, false), 5, "the first five");
+        assert_eq!(through(&one, true), 5, "and they go on, unanswered");
+        assert_eq!(through(&one, true), 5, "and answered");
+        assert_eq!(through(&two, true), 3, "another orb has its own");
+        assert_eq!(refused_connections(), [1].into(), "which one was refused");
+        forget_connections(1);
+        forget_connections(3);
+        assert_eq!(through(&open("o1", 20), true), 5, "the next orb's own five");
+
+        // Far faster than allowed: some are refused, though few are open.
+        nft(&connections_table(Some(1_000_000))).unwrap();
+        let tracked = || -> usize {
+            let n = std::fs::read_to_string("/proc/sys/net/netfilter/nf_conntrack_count");
+            n.unwrap().trim().parse().unwrap()
+        };
+        let before = tracked();
+        for port in 10_000..14_000 {
+            let _ = two[0].send_to(b"x", ("8.8.8.8", port));
+        }
+        let opened = tracked() - before;
+        assert!((900..3000).contains(&opened), "{opened}");
+
+        // Each way on its own: 1 MiB/s, a burst of about 2 MiB, 8 MiB sent at once.
+        nft(&connections_table(None)).unwrap();
+        nft(&rate_table(Some(1))).unwrap();
+        server.set_nonblocking(true).unwrap();
+        two[0].set_nonblocking(true).unwrap();
+        let orb = std::net::SocketAddr::from((
+            transit(2).1.parse::<Ipv4Addr>().unwrap(),
+            two[0].local_addr().unwrap().port(),
+        ));
+        let carried = |from: &std::net::UdpSocket, to: &std::net::UdpSocket, addr| {
+            let (mut buf, mut got) = ([0; 2048], 0);
+            for _ in 0..8 * 1024 {
+                let _ = from.send_to(&[0; 1024], addr);
+                while let Ok((n, _)) = to.recv_from(&mut buf) {
+                    got += n;
+                }
+            }
+            got
+        };
+        let up = carried(&two[0], &server, "8.8.8.8:9".parse().unwrap());
+        let down = carried(&server, &two[0], orb);
+        for n in [up, down] {
+            assert!((1 << 20..4 << 20).contains(&n), "up {up}, down {down}");
+        }
+        server.set_nonblocking(false).unwrap();
+
+        nft(&rate_table(None)).unwrap();
+        assert!(
+            !sh("nft list ruleset").contains("orbd_"),
+            "both tables are gone"
+        );
+        assert_eq!(through(&one, true), 20, "no limit");
+    }
+
     /// The forwarding probe, through orbd's real table in real namespaces: it works
     /// alone; another firewall's forward chain with policy drop (as iptables-nft sets one
     /// up for ufw or Docker), or with a final iptables REJECT under policy accept (RHEL's
@@ -1922,46 +2214,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn forwarding_probe_finds_what_drops_orb_traffic() {
-        const INNER: &str = "ORBD_TEST_FW_INNER";
         const NAME: &str = "forwarding_probe_finds_what_drops_orb_traffic";
-        if std::env::var_os(INNER).is_none() {
-            let probe = Command::new("unshare")
-                .args([
-                    "-rnm",
-                    "sh",
-                    "-c",
-                    "mount -t tmpfs none /run && nft list ruleset",
-                ])
-                .output();
-            if !probe.is_ok_and(|o| o.status.success()) {
-                assert!(
-                    std::env::var("ORBD_TEST_NFT").is_err(),
-                    "ORBD_TEST_NFT is set but `unshare -rnm` with nft does not work"
-                );
-                eprintln!("skipped: no unprivileged namespaces with nft");
-                return;
-            }
-            let out = Command::new("unshare")
-                .arg("-rnm")
-                .arg(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    &format!("runtime::vm::net::tests::{NAME}"),
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(INNER, "1")
-                .output()
-                .unwrap();
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(
-                out.status.success() && text.contains("1 passed"),
-                "inner test failed:\n{text}"
-            );
+        if !in_throwaway_namespaces(NAME, "ORBD_TEST_FW_INNER") {
             return;
         }
         let sh = |script: &str| {
@@ -2051,6 +2305,12 @@ mod tests {
         assert!(!Path::new("/run/netns").join(AGENT_PROBE.name).exists());
     }
 
+    /// A flow conntrack still holds from the index's earlier orb (here an unrestricted
+    /// one), or from this orb under a wider policy, is not established for a restricted
+    /// orb's launch: its packets are decided again and dropped. The orb's own flows go
+    /// on across a rebuild of the table with its mark (an agent restart). Real namespaces, veths, NAT and conntrack, in a throwaway user, network
+    /// and mount namespace (this test runs itself again inside `unshare -rnm`). Skipped
+    /// where that or nft is unavailable, unless `ORBD_TEST_NFT=1` requires it.
     #[cfg(target_os = "linux")]
     #[test]
     fn established_flows_count_only_with_the_launch_mark() {

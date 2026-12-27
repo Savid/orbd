@@ -49,7 +49,7 @@
 //!   against the orb's current launch under the same lock as launches and deletes.
 
 use super::net::{self, NetAttachment, Restricted};
-use crate::config::agent::Egress;
+use crate::config::agent::{Egress, OrbLimits};
 use crate::model::{EgressPolicy, OrbDefinition, OrbId};
 use crate::runtime::RuntimeError;
 use serde::{Deserialize, Serialize};
@@ -360,6 +360,7 @@ fn scan(state_dir: &Path) -> Vec<(u32, OrbId, Applied)> {
 pub fn prepare(
     state_dir: &Path,
     egress: &Egress,
+    limits: &OrbLimits,
     dns_servers: &[String],
     jail: Option<&super::jail::Jailer>,
 ) -> Result<(), String> {
@@ -383,7 +384,7 @@ pub fn prepare(
                 opened: carried.get(index).map(Vec::as_slice).unwrap_or(&[]),
             })
             .collect();
-        net::prepare_host(egress, dns_servers, &restricted)?;
+        net::prepare_host(egress, limits, dns_servers, &restricted)?;
         let now = Instant::now();
         let mut orbs = orbs();
         orbs.clear();

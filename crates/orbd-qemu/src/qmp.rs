@@ -98,6 +98,18 @@ command!(Quit, "quit", qapi::Empty);
 #[derive(Serialize)]
 struct SystemPowerdown {}
 command!(SystemPowerdown, "system_powerdown", qapi::Empty);
+/// Every field is required; 0 is no limit.
+#[derive(Serialize)]
+struct BlockSetIoThrottle {
+    id: &'static str,
+    bps: u64,
+    bps_rd: u64,
+    bps_wr: u64,
+    iops: u64,
+    iops_rd: u64,
+    iops_wr: u64,
+}
+command!(BlockSetIoThrottle, "block_set_io_throttle", qapi::Empty);
 #[derive(Serialize)]
 struct MigrateCancel {}
 command!(MigrateCancel, "migrate_cancel", qapi::Empty);
@@ -378,6 +390,24 @@ impl Qmp {
 
     pub async fn system_powerdown(&self) -> Result<(), QmpError> {
         self.run(SystemPowerdown {}).await.map(drop)
+    }
+
+    /// Limits what the guest reads from and writes to its disk, together (reads and
+    /// writes of the host, e.g. a block job's, are not). Not part of a saved VM.
+    pub async fn limit_disk(&self, bytes_per_sec: u64) -> Result<(), QmpError> {
+        self.run(BlockSetIoThrottle {
+            // The device behind `disk0dev` (see `launch::Machine`): a virtio-blk-pci
+            // itself has no block backend.
+            id: "/machine/peripheral/disk0dev/virtio-backend",
+            bps: bytes_per_sec,
+            bps_rd: 0,
+            bps_wr: 0,
+            iops: 0,
+            iops_rd: 0,
+            iops_wr: 0,
+        })
+        .await
+        .map(drop)
     }
 
     /// Saves the VM into `path` (QEMU creates or truncates it).

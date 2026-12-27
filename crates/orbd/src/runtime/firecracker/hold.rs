@@ -233,8 +233,9 @@ impl FirecrackerRuntime {
             .get(&orb)
             .and_then(|h| h.oom_before.clone());
         oom_restore(proc.pid, before.as_deref());
-        self.api(orb)
-            .set_state("Resumed", super::API_TIMEOUT)
+        let api = self.api(orb);
+        self.limit_held(orb, &api).await;
+        api.set_state("Resumed", super::API_TIMEOUT)
             .await
             .map_err(api_err)?;
         crate::crash_point!("firecracker::wake::after_resume");
@@ -246,6 +247,23 @@ impl FirecrackerRuntime {
             &format!("woke from RAM (checkpoint {generation} was never written) in {ms} ms"),
         );
         Ok(())
+    }
+
+    /// Gives a held VM the agent's disk limit, which may have changed since it started if
+    /// its VMM outlived an agent. That VMM may be an older Firecracker than the agent's.
+    /// Without the limit the orb still wakes.
+    async fn limit_held(&self, orb: OrbId, api: &super::api::Api) {
+        let limited = match api.info(super::API_TIMEOUT).await {
+            Ok(i) if !super::disk_limit_supported(&i.vmm_version) => return,
+            Ok(_) => {
+                let limit = self.config.limits.disk_bytes_per_sec();
+                api.limit_drive("rootfs", limit, super::API_TIMEOUT).await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = limited {
+            tracing::warn!(%orb, error = %e, "cannot set the disk limit of an orb waking from RAM");
+        }
     }
 
     /// Kills the held orb's VMM: its sleep is dropped and it cold-boots on its next

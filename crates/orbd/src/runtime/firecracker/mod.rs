@@ -270,6 +270,8 @@ pub struct FirecrackerRuntime {
     locks: OrbLocks,
     /// The Firecracker binary takes `discard` on drives (1.17 and later).
     discard: bool,
+    /// Its drives' limits are safe to use (1.19 and later).
+    limits_disk: bool,
     /// Sleeps held in RAM (see [`hold`]), as their records say.
     held: std::sync::Mutex<std::collections::HashMap<OrbId, hold::Held>>,
     /// Restores of archived disks running in the background (see [`archive`]).
@@ -349,6 +351,7 @@ impl FirecrackerRuntime {
         super::vm::egress::prepare(
             state_dir,
             &config.egress,
+            &config.limits,
             &config.dns_servers,
             jail.as_ref(),
         )
@@ -357,6 +360,10 @@ impl FirecrackerRuntime {
         let discard = discard_supported(&firecracker.version);
         if !discard {
             tracing::warn!(firecracker = %firecracker.version, "this Firecracker predates drive discard (1.17): space guests free is not returned to the host");
+        }
+        let limits_disk = disk_limit_supported(&firecracker.version);
+        if !limits_disk && config.limits.disk_mib_s.is_some() {
+            tracing::warn!(firecracker = %firecracker.version, "ORBD_ORB_DISK_MIB_S has no effect on Firecracker orbs: before 1.19 a limited disk can hang");
         }
         archive::recover(state_dir);
         tracing::info!(firecracker = %firecracker.version, cpu = %cpu.model, jailed = jail.is_some(), "firecracker runtime ready");
@@ -370,6 +377,7 @@ impl FirecrackerRuntime {
             jail,
             locks: OrbLocks::default(),
             discard,
+            limits_disk,
             held: Default::default(),
             restores: Default::default(),
         })
@@ -777,6 +785,9 @@ impl FirecrackerRuntime {
         let recipe = self.read_recipe(orb.id)?;
         let ids = self.jail_ids(orb.id)?;
         adopt_net(orb, &self.orb_paths(orb.id).dir, &recipe.net, ids).await?;
+        if let Some(i) = recipe.net.index() {
+            super::vm::net::forget_connections(i);
+        }
         let machine = self.machine(&recipe)?;
         let proc = self
             .launch(orb.id, LaunchKind::Boot, machine.clone(), &recipe.net, ctx)
@@ -866,7 +877,11 @@ impl FirecrackerRuntime {
                 t,
             )
             .await?;
-            api.action("InstanceStart", t).await
+            api.action("InstanceStart", t).await?;
+            match self.config.limits.disk_bytes_per_sec() {
+                Some(limit) if self.limits_disk => api.limit_drive("rootfs", Some(limit), t).await,
+                _ => Ok(()),
+            }
         };
         bounded(ctx, steps).await?.map_err(api_err)
     }
@@ -1370,6 +1385,14 @@ impl FirecrackerRuntime {
         if let Err(e) = loaded {
             self.kill(orb.id, &proc).await?;
             return Err(e);
+        }
+        // The checkpoint has the limit its VM was saved with: the agent's may differ now.
+        if self.limits_disk {
+            let limit = self.config.limits.disk_bytes_per_sec();
+            if let Err(e) = api.limit_drive("rootfs", limit, API_TIMEOUT).await {
+                self.kill(orb.id, &proc).await?;
+                return Err(api_err(e));
+            }
         }
         crate::crash_point!("firecracker::restore::after_load");
         // From here the restored guest may run and write its disk: the checkpoint must
@@ -1884,10 +1907,19 @@ fn version(path: &Path) -> Result<String, String> {
 /// Whether `firecracker --version` (`Firecracker v1.17.0`) takes `discard` on drives:
 /// 1.17 and later. Older ones refuse a drive with a field they do not know.
 fn discard_supported(version: &str) -> bool {
+    major_minor(version) >= (1, 17)
+}
+
+/// Whether limiting a drive is safe: 1.19 and later. Before (firecracker#6211), a request
+/// just over the limit could stop the drive for good.
+fn disk_limit_supported(version: &str) -> bool {
+    major_minor(version) >= (1, 19)
+}
+
+fn major_minor(version: &str) -> (u64, u64) {
     let v = version.trim_start_matches("Firecracker v");
     let mut parts = v.split(['.', '-']).map(|p| p.parse::<u64>().unwrap_or(0));
-    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-    (major, minor) >= (1, 17)
+    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
 fn api_err(e: api::ApiError) -> RuntimeError {

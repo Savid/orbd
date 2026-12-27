@@ -157,12 +157,14 @@ pub(crate) async fn runtime(config: &mut AgentConfig) -> Result<()> {
         q.jail = jail;
         q.refuse_nested_kvm = config.agent.refuse_nested_kvm;
         q.allow_unfenced_egress = config.agent.allow_unfenced_egress;
+        q.limits = config.agent.orb_limits;
     }
     if let Some(f) = &mut r.firecracker {
         f.dns_servers = config.agent.dns_servers.clone();
         f.guest_network = config.agent.guest_network;
         f.egress = config.agent.egress.clone();
         f.jail = jail;
+        f.limits = config.agent.orb_limits;
     }
     // orbd filters the traffic of VM orbs in their own network namespaces: every VM orb
     // on Linux (macOS orbs are fenced by pf instead).

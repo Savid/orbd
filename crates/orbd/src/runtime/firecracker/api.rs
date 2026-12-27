@@ -44,6 +44,9 @@ pub struct InstanceInfo {
     pub id: String,
     /// `Not started`, `Running` or `Paused`.
     pub state: String,
+    /// E.g. `1.19.0`.
+    #[serde(default)]
+    pub vmm_version: String,
 }
 
 #[derive(Serialize)]
@@ -188,12 +191,39 @@ impl Api {
             .map(drop)
     }
 
-    /// `PATCH /vm` to `Paused` or `Resumed`.
-    pub async fn set_state(&self, state: &str, timeout: Duration) -> Result<(), ApiError> {
-        let body = serde_json::to_vec(&serde_json::json!({ "state": state })).expect("json");
-        self.call(Method::PATCH, "/vm", Some(body), timeout)
+    async fn patch(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::to_vec(&body).expect("json");
+        self.call(Method::PATCH, path, Some(body), timeout)
             .await
             .map(drop)
+    }
+
+    /// `PATCH /vm` to `Paused` or `Resumed`.
+    pub async fn set_state(&self, state: &str, timeout: Duration) -> Result<(), ApiError> {
+        self.patch("/vm", serde_json::json!({ "state": state }), timeout)
+            .await
+    }
+
+    /// Limits a started VM's drive to `bytes_per_sec`, a second's worth at once; None
+    /// lifts any limit it has.
+    pub async fn limit_drive(
+        &self,
+        drive: &str,
+        bytes_per_sec: Option<u64>,
+        timeout: Duration,
+    ) -> Result<(), ApiError> {
+        // A bucket of size 0 turns the limit off.
+        let (size, refill_ms) = bytes_per_sec.map_or((0, 0), |b| (b, 1000));
+        let body = serde_json::json!({
+            "drive_id": drive,
+            "rate_limiter": { "bandwidth": { "size": size, "refill_time": refill_ms } },
+        });
+        self.patch(&format!("/drives/{drive}"), body, timeout).await
     }
 
     pub async fn action(&self, action_type: &str, timeout: Duration) -> Result<(), ApiError> {

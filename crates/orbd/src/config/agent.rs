@@ -164,6 +164,8 @@ pub struct AgentSection {
     /// The disk of an orb stopped (without a checkpoint) and unused this long is
     /// compressed until its next wake (`ORBD_ARCHIVE_AFTER_HOURS`; None: never).
     pub archive_after: Option<std::time::Duration>,
+    /// What one VM orb may take of its host.
+    pub orb_limits: OrbLimits,
     /// Whether VMMs on Linux run jailed (`ORBD_VMM_JAIL`).
     pub vmm_jail: JailMode,
     /// Jailed VMMs run as `vmm_jail_uid_base + <index>` (`ORBD_VMM_JAIL_UID_BASE`).
@@ -546,6 +548,69 @@ impl ImageSandbox {
     }
 }
 
+/// What one VM orb may take of its host's connection table, network and disk. Each has a
+/// default or is off; 0 turns one off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrbLimits {
+    /// Open connections tracked for an orb (`ORBD_ORB_MAX_CONNECTIONS`; Linux).
+    pub max_connections: Option<u32>,
+    /// MiB/s an orb's network carries, each way (`ORBD_ORB_NETWORK_MIB_S`; Linux).
+    pub network_mib_s: Option<u32>,
+    /// MiB/s an orb's disk reads and writes together (`ORBD_ORB_DISK_MIB_S`).
+    pub disk_mib_s: Option<u32>,
+}
+
+/// Far above what builds and services keep open, and a fraction of a host's table
+/// (262144 connections by default on hosts with more than 4 GiB of memory). The host
+/// walks an orb's open connections for its new ones: this many take it about 0.3 ms.
+pub const DEFAULT_ORB_MAX_CONNECTIONS: u32 = 8192;
+/// nftables refuses rates from about 14 GiB/s.
+const MAX_ORB_NETWORK_MIB_S: u32 = 8192;
+/// 1 TiB/s: more is a mistake.
+const MAX_ORB_MIB_S: u32 = 1 << 20;
+
+impl Default for OrbLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: Some(DEFAULT_ORB_MAX_CONNECTIONS),
+            network_mib_s: None,
+            disk_mib_s: None,
+        }
+    }
+}
+
+impl OrbLimits {
+    /// From the settings, unset ones at their default.
+    pub fn new(
+        max_connections: Option<u32>,
+        network_mib_s: Option<u32>,
+        disk_mib_s: Option<u32>,
+    ) -> Result<Self, String> {
+        for (name, v, max) in [
+            (
+                "ORBD_ORB_NETWORK_MIB_S",
+                network_mib_s,
+                MAX_ORB_NETWORK_MIB_S,
+            ),
+            ("ORBD_ORB_DISK_MIB_S", disk_mib_s, MAX_ORB_MIB_S),
+        ] {
+            if v.is_some_and(|v| v > max) {
+                return Err(format!("{name}: at most {max}"));
+            }
+        }
+        let on = |v: Option<u32>| v.filter(|&v| v > 0);
+        Ok(Self {
+            max_connections: on(max_connections.or(Self::default().max_connections)),
+            network_mib_s: on(network_mib_s),
+            disk_mib_s: on(disk_mib_s),
+        })
+    }
+
+    pub fn disk_bytes_per_sec(&self) -> Option<u64> {
+        self.disk_mib_s.map(|m| u64::from(m) << 20)
+    }
+}
+
 impl Default for AgentSection {
     /// [`AgentSection::new`]'s settings (VM-only, no nested KVM, VMMs jailed) with no
     /// paths.
@@ -574,6 +639,7 @@ impl AgentSection {
             checkpoint_max_age: None,
             sleep_hold: Self::sleep_hold_minutes(None),
             archive_after: Self::archive_after_hours(None),
+            orb_limits: OrbLimits::default(),
             vmm_jail: JailMode::On,
             vmm_jail_uid_base: DEFAULT_JAIL_UID_BASE,
             vm_only: true,
@@ -685,6 +751,9 @@ pub struct QemuRuntimeConfig {
     /// `agent.allow_unfenced_egress`).
     #[serde(skip)]
     pub allow_unfenced_egress: bool,
+    /// What each orb may take of the host (from `agent.orb_limits`).
+    #[serde(skip)]
+    pub limits: OrbLimits,
 }
 
 /// Agents allow no nested KVM unless `ORBD_NESTED_KVM=true`.
@@ -706,6 +775,7 @@ impl Default for QemuRuntimeConfig {
             jail: None,
             refuse_nested_kvm: refuse_nested_kvm(),
             allow_unfenced_egress: false,
+            limits: OrbLimits::default(),
         }
     }
 }
@@ -746,6 +816,9 @@ pub struct FirecrackerRuntimeConfig {
     /// disks never take the filesystem below it.
     #[serde(skip)]
     pub disk_reserve: u64,
+    /// What each orb may take of the host (from `agent.orb_limits`).
+    #[serde(skip)]
+    pub limits: OrbLimits,
 }
 
 impl Default for FirecrackerRuntimeConfig {
@@ -759,6 +832,7 @@ impl Default for FirecrackerRuntimeConfig {
             egress: Egress::default(),
             jail: None,
             disk_reserve: 0,
+            limits: OrbLimits::default(),
         }
     }
 }
@@ -852,7 +926,7 @@ impl AgentConfig {
 mod tests {
     use super::{
         AgentSection, Egress, EgressProto, EgressRule, GuestNetwork, ImageAllow, ImageSandbox,
-        JailMode,
+        JailMode, OrbLimits,
     };
     use std::time::Duration;
 
@@ -867,6 +941,28 @@ mod tests {
             AgentSection::sleep_hold_minutes(Some(5)),
             Some(Duration::from_secs(300))
         );
+    }
+
+    #[test]
+    fn orb_limits_have_defaults_and_zero_turns_them_off() {
+        let unset = OrbLimits::new(None, None, None).unwrap();
+        assert_eq!(unset, OrbLimits::default());
+        assert_eq!(unset.max_connections, Some(8192));
+        assert_eq!(
+            (unset.network_mib_s, unset.disk_bytes_per_sec()),
+            (None, None)
+        );
+        let off = OrbLimits::new(Some(0), Some(0), Some(0)).unwrap();
+        assert_eq!(off.max_connections, None);
+        assert_eq!((off.network_mib_s, off.disk_mib_s), (None, None));
+        let set = OrbLimits::new(Some(100), Some(50), Some(200)).unwrap();
+        assert_eq!(set.max_connections, Some(100));
+        assert_eq!(set.network_mib_s, Some(50));
+        assert_eq!(set.disk_bytes_per_sec(), Some(200 << 20));
+        let e = OrbLimits::new(None, None, Some(u32::MAX)).unwrap_err();
+        assert!(e.contains("ORBD_ORB_DISK_MIB_S"), "{e}");
+        let e = OrbLimits::new(None, Some(10_000), None).unwrap_err();
+        assert!(e.contains("ORBD_ORB_NETWORK_MIB_S"), "{e}");
     }
 
     #[test]

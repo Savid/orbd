@@ -1388,6 +1388,113 @@ fn new_orb_dir(c: &Cluster, before: &[PathBuf]) -> PathBuf {
         .expect("a new orb")
 }
 
+/// The disk limit the VMM of the orb in `orb` has now, in bytes a second (0: none).
+#[cfg(target_os = "linux")]
+fn disk_limit(c: &Cluster, orb: &Path) -> u64 {
+    use std::io::{BufRead, BufReader, Write};
+    let run = state(c)
+        .join("run")
+        .join(runtime())
+        .join(orb.file_name().unwrap());
+    let connect = |name: &str| {
+        let s = std::os::unix::net::UnixStream::connect(run.join(name)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s
+    };
+    if runtime() == "firecracker" {
+        let mut s = connect("api.sock");
+        s.write_all(b"GET /vm/config HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mut len = 0;
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0; len];
+        std::io::Read::read_exact(&mut r, &mut body).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let bucket = &v["drives"][0]["rate_limiter"]["bandwidth"];
+        assert!(bucket.is_null() || bucket["refill_time"] == 1000, "{v}");
+        return bucket["size"].as_u64().unwrap_or(0);
+    }
+    let s = connect("qmp.sock");
+    let mut w = s.try_clone().unwrap();
+    let mut lines = BufReader::new(s).lines();
+    let mut run = |command: &str| -> serde_json::Value {
+        writeln!(w, "{}", serde_json::json!({ "execute": command })).unwrap();
+        loop {
+            let line = lines.next().unwrap().unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert!(v["error"].is_null(), "{command}: {v}");
+            if !v["return"].is_null() {
+                return v["return"].clone();
+            }
+        }
+    };
+    run("qmp_capabilities");
+    let disks = run("query-block");
+    disks[0]["inserted"]["bps"].as_u64().unwrap()
+}
+
+/// `ORBD_ORB_DISK_MIB_S` holds from the first boot, and a wake from a memory checkpoint
+/// takes the setting of the agent it wakes on: another limit, or none. So does a wake
+/// from RAM.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn disk_limits_apply_to_boots_and_wakes() {
+    let mut c = cluster(1);
+    let _vms = Vms(c.root().to_owned());
+    // Every sleep writes its checkpoint at once.
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "0");
+    set_agent_env(&mut c, "ORBD_ORB_DISK_MIB_S", "100");
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let orb = orb_dir(&c);
+    assert_eq!(disk_limit(&c, &orb), 100 << 20);
+    for mib in [50, 0] {
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        set_agent_env(&mut c, "ORBD_ORB_DISK_MIB_S", &mib.to_string());
+        c.kill_agent("agent-a");
+        start_again(&mut c, "");
+        let before = counts(&orb);
+        let job = c.dispatch("spawn", "amp-1", &[]);
+        assert_ok(&job, "wake");
+        assert!(
+            output(&job).contains("restored checkpoint"),
+            "{}",
+            output(&job)
+        );
+        assert_eq!(disk_limit(&c, &orb), mib << 20);
+        wait_progress(&orb, before);
+    }
+    if runtime() == "firecracker" {
+        // Held in RAM by a VMM that outlives its agent.
+        set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "20");
+        c.kill_agent("agent-a");
+        start_again(&mut c, "");
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause (held)");
+        set_agent_env(&mut c, "ORBD_ORB_DISK_MIB_S", "70");
+        c.kill_agent("agent-a");
+        start_again(&mut c, "");
+        let before = counts(&orb);
+        let job = c.dispatch("spawn", "amp-1", &[]);
+        assert_ok(&job, "wake from RAM");
+        assert!(output(&job).contains("woke from RAM"), "{}", output(&job));
+        assert_eq!(disk_limit(&c, &orb), 70 << 20);
+        wait_progress(&orb, before);
+    }
+    assert_continuous(&orb);
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+}
+
 /// Firecracker holds sleeps in RAM: a pause leaves the VM paused with its memory and
 /// writes no checkpoint, and a wake resumes it in place with its processes; a pause that
 /// publishes a project snapshot holds too, its disk copied from the paused VM. The held

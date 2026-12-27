@@ -198,6 +198,50 @@ fn tail_bytes(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// The size past which a console log is cut, and what is kept of it then.
+pub const CONSOLE_LOG_MAX: u64 = 16 << 20;
+const CONSOLE_LOG_KEEP: u64 = 1 << 20;
+
+/// Cuts the log at `path` to its last `keep` bytes once it is longer than `max`; whether
+/// it did. In place, as a VMM has it open, in append mode: what it writes meanwhile may
+/// be lost or land before the kept end. The VMM owns the file, so it is not trusted to
+/// be one.
+fn cap_log(path: &Path, max: u64, keep: u64) -> std::io::Result<bool> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.len() <= max {
+        return Ok(false);
+    }
+    let end = tail_bytes(path, keep)?;
+    f.set_len(0)?;
+    f.write_all(&end)?;
+    Ok(true)
+}
+
+/// Cuts every orb's console log under `state_dir` that is over [`CONSOLE_LOG_MAX`]: a
+/// guest writes to its console what it likes.
+pub fn cap_console_logs(state_dir: &Path) {
+    let orbs = std::fs::read_dir(state_dir.join("orbs"));
+    for orb in orbs.into_iter().flatten().flatten() {
+        let log = orb.path().join("logs/console.log");
+        match cap_log(&log, CONSOLE_LOG_MAX, CONSOLE_LOG_KEEP) {
+            Ok(true) => {
+                tracing::info!(orb = %orb.file_name().display(), "cut the orb's console log")
+            }
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(orb = %orb.file_name().display(), error = %e, "cannot cut the orb's console log")
+            }
+        }
+    }
+}
+
 pub fn io_err(e: std::io::Error) -> RuntimeError {
     if e.raw_os_error() == Some(nix::libc::ENOSPC) {
         RuntimeError::InsufficientDisk(e.to_string())
@@ -438,6 +482,43 @@ pub fn file_digest(path: &Path, what: &str) -> Result<String, RuntimeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log past its limit keeps its end, and the VMM writes on after it.
+    #[test]
+    fn long_console_logs_are_cut_in_place() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("orbs/a/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        // An orb without a log, and a stray file.
+        std::fs::create_dir_all(dir.path().join("orbs/b")).unwrap();
+        std::fs::write(dir.path().join("orbs/c"), "").unwrap();
+        let log = logs.join("console.log");
+        // As the VMM has it.
+        let mut vmm = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        vmm.write_all(&vec![b'x'; CONSOLE_LOG_MAX as usize])
+            .unwrap();
+        cap_console_logs(dir.path());
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), CONSOLE_LOG_MAX);
+        vmm.write_all(b"last").unwrap();
+        cap_console_logs(dir.path());
+        vmm.write_all(b" line").unwrap();
+        let text = std::fs::read(&log).unwrap();
+        assert_eq!(text.len() as u64, CONSOLE_LOG_KEEP + 5);
+        assert!(text.ends_with(b"xlast line"));
+
+        // Not through a link the VMM left in its place.
+        let other = dir.path().join("other");
+        std::fs::write(&other, vec![b'y'; 64]).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&other, &log).unwrap();
+        assert!(cap_log(&log, 1, 1).is_err());
+        assert_eq!(std::fs::metadata(&other).unwrap().len(), 64);
+    }
 
     /// Only a log's end is read, and only from a regular file.
     #[test]
