@@ -46,16 +46,24 @@ FROM base AS base-arm64
 FROM base AS base-amd64
 # QEMU from trixie-backports (orbd needs >= 9.0; trixie itself has 10.0). A new QEMU
 # build means sleeping orbs cold-boot once and agents delete their checkpoints:
-# checkpoints restore only on the exact binary. So the version is pinned, and a build
-# fails once backports drops it; bump it on purpose.
+# checkpoints restore only on the exact binary. So the version is pinned, and taken (with
+# the few dependencies backports has newer) from a dated snapshot of the archive:
+# backports keeps only its latest version. .github/workflows/qemu-pin.yml fails weekly
+# when backports has moved on. To bump: set QEMU_VERSION, and BACKPORTS_SNAPSHOT to when
+# its amd64 .deb was first seen, or later (https://snapshot.debian.org/package/qemu/).
 ARG QEMU_VERSION=1:11.1.4+ds-1~bpo13+2
-RUN printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-backports\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' \
-        >/etc/apt/sources.list.d/backports.sources \
-    && apt-get update \
+ARG BACKPORTS_SNAPSHOT=20261217T000000Z
+# Snapshots stay signed, but their Valid-Until passes after a week. apt itself does not
+# retry every HTTP error (e.g. a 503 without a body), hence the loop. The source is
+# removed again: the image itself needs nothing from it.
+RUN printf 'Types: deb\nURIs: https://snapshot.debian.org/archive/debian/%s\nSuites: trixie-backports\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\nCheck-Valid-Until: no\n' \
+        "$BACKPORTS_SNAPSHOT" >/etc/apt/sources.list.d/backports.sources \
+    && retry() { for wait in 10 20 40 80 0; do "$@" && return; sleep "$wait"; done; return 1; } \
+    && retry apt-get -o APT::Update::Error-Mode=any update \
     && apt-get install -y --no-install-recommends e2fsprogs iproute2 nftables zstd \
-    && apt-get install -y --no-install-recommends -t trixie-backports \
+    && retry apt-get install -y --no-install-recommends -t trixie-backports \
         "qemu-system-x86=${QEMU_VERSION}" "qemu-utils=${QEMU_VERSION}" \
-    && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /etc/apt/sources.list.d/backports.sources /var/lib/apt/lists/* \
     && qemu-system-x86_64 --version
 COPY --from=fetch /umoci /usr/local/bin/umoci
 COPY --from=fetch /firecracker /usr/local/bin/firecracker

@@ -1,0 +1,33 @@
+name: qemu-pin
+
+# The image installs a pinned QEMU from a dated Debian snapshot (see the Dockerfile), so
+# nothing else notices when backports has a newer one, e.g. with security fixes. Fails
+# then; it is no check of pull requests.
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qemu-pin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the pinned QEMU with trixie-backports
+        shell: bash
+        run: |
+          pinned=$(sed -n 's/^ARG QEMU_VERSION=//p' Dockerfile)
+          latest=$(curl -fsSL --retry 5 https://deb.debian.org/debian/dists/trixie-backports/main/binary-amd64/Packages.xz \
+            | xz -d | awk '/^Package: /{p=$2} p=="qemu-system-x86" && /^Version: /{print $2}')
+          echo "pinned: $pinned, trixie-backports: $latest"
+          test -n "$pinned" && test -n "$latest"
+          if [ "$pinned" != "$latest" ]; then
+            echo "::error file=Dockerfile::trixie-backports has QEMU $latest, the image pins $pinned. Changes: https://tracker.debian.org/pkg/qemu"
+            exit 1
+          fi

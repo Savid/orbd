@@ -1588,6 +1588,8 @@ fn held_sleeps_wake_in_place_and_are_written_when_needed() {
         );
         eprintln!("crash at {at}: converged to (held, vmm, checkpoints) = {want:?}");
         if op == "pause" {
+            // The state can converge before the restarted agent is back in touch.
+            c.wait_connected(1);
             assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
         }
         wait_progress(&one, before);
