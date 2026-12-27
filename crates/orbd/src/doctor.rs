@@ -146,6 +146,16 @@ fn nested_kvm() -> Result<String, String> {
     Ok(nested)
 }
 
+/// The host's kernel has the fixes for the known guest-to-host escapes.
+#[cfg(target_os = "linux")]
+fn host_kernel() -> Result<String, String> {
+    use crate::host_kernel::{HostKernel, check};
+    match check() {
+        HostKernel::Fixed(release) => Ok(release),
+        HostKernel::Old(why) | HostKernel::Unknown(why) => Err(why),
+    }
+}
+
 /// Linux: forwarded orb traffic gets out of this network namespace, past every firewall
 /// here (`runtime::vm::net::ForwardProbe`): the agent's own check, which needs orbd's
 /// table, so run it where the agent runs (`docker exec <agent> orbd doctor` for one in a
@@ -336,6 +346,8 @@ pub fn run(opts: &DoctorOptions) -> anyhow::Result<bool> {
     r.line(accel(), ACCEL_NAME, true);
     #[cfg(not(target_os = "macos"))]
     r.line(nested_kvm(), "nested KVM", false);
+    #[cfg(target_os = "linux")]
+    r.line(host_kernel(), "host kernel", false);
     if cfg!(target_os = "macos") {
         // Required unless the agent runs QEMU orbs unfenced on purpose.
         // As the agent's flag reads it: `true` (it refuses anything but true or false).

@@ -551,9 +551,14 @@ of the host's KVM to orbs, so agents allow none by default: only one started wit
 `ORBD_NESTED_KVM=true` advertises it, so the coordinator places orb types with `kvm`
 only there (a spawn finding none fails, saying so). An agent without it refuses to
 start such an orb itself (one created there earlier, or one a coordinator sends anyway);
-it still pauses and deletes them. On x86, a QEMU orb whose type has no `kvm`, or any on
-such an agent, sees no VMX or SVM from its next cold boot (a sleeping orb wakes with the
-CPU it slept with). On `docker stop` an agent saves its running VM orbs and
+it still pauses and deletes them. Keep the host's kernel updated, and reboot into it: known
+bugs can let a VM's guest take over its host, through its network packets (CVE-2026-99999)
+or nested virtualization (CVE-2026-53359, CVE-2026-64561). Agents, when they start, and
+`orbd doctor` warn on a kernel without all the fixes: older than 5.15.223, 6.1.190,
+6.6.159, 6.12.113, 6.18.57, 7.2.11 or 7.3, by kernel.org's numbers. Where a distribution
+numbers its own (Ubuntu, RHEL, Proxmox), only doctor says that it cannot tell. On x86, a QEMU orb whose type has no
+`kvm`, or any on such an agent, sees no VMX or SVM from its next cold boot (a sleeping orb
+wakes with the CPU it slept with). On `docker stop` an agent saves its running VM orbs and
 restores them when it starts again,
 so give it time (`--stop-timeout 300`; under systemd, `KillMode=mixed` and
 `TimeoutStopSec=300`). When the host shuts down, systemd stops `docker.service` itself,

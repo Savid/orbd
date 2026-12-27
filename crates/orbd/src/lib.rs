@@ -16,6 +16,8 @@ pub mod cli;
 pub mod config;
 pub mod coordinator;
 pub mod doctor;
+#[cfg(target_os = "linux")]
+pub mod host_kernel;
 pub mod image;
 pub mod model;
 pub mod pki;

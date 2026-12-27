@@ -517,6 +517,15 @@ pub async fn run(
         None => (4 * GIB).max(detect::mem_total().unwrap_or(0) / 10),
     };
     tracing::info!(memory_reserve_gib = memory_reserve / GIB, "memory reserve");
+    #[cfg(target_os = "linux")]
+    if config.runtime.qemu.is_some() || config.runtime.firecracker.is_some() {
+        use crate::host_kernel::{HostKernel, check};
+        match check() {
+            HostKernel::Fixed(_) => {}
+            HostKernel::Old(why) => tracing::warn!("host kernel {why}"),
+            HostKernel::Unknown(why) => tracing::info!("host kernel {why}"),
+        }
+    }
 
     let mut runtimes: HashMap<RuntimeKind, Arc<dyn Runtime>> = HashMap::new();
     if let Some(fake) = &config.runtime.fake {
