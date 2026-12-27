@@ -48,7 +48,7 @@ FROM base AS base-amd64
 # build means sleeping orbs cold-boot once and agents delete their checkpoints:
 # checkpoints restore only on the exact binary. So the version is pinned, and taken (with
 # the few dependencies backports has newer) from a dated snapshot of the archive:
-# backports keeps only its latest version. .github/workflows/qemu-pin.yml fails weekly
+# backports keeps only its latest version. .github/workflows/pins.yml fails weekly
 # when backports has moved on. To bump: set QEMU_VERSION, and BACKPORTS_SNAPSHOT to when
 # its amd64 .deb was first seen, or later (https://snapshot.debian.org/package/qemu/).
 ARG QEMU_VERSION=1:11.1.4+ds-1~bpo13+2

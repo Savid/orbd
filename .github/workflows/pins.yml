@@ -1,0 +1,72 @@
+name: pins
+
+# What the image pins by version and no bot updates: QEMU, Firecracker, umoci and the
+# guest kernel. Nothing else notices when a newer one is out, e.g. with security fixes.
+# Fails then, naming each; it is no check of pull requests.
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pins:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: QEMU is trixie-backports' latest
+        run: |
+          pinned=$(sed -n 's/^ARG QEMU_VERSION=//p' Dockerfile)
+          latest=$(curl -fsSL --retry 5 https://deb.debian.org/debian/dists/trixie-backports/main/binary-amd64/Packages.xz \
+            | xz -d | awk '/^Package: /{p=$2} p=="qemu-system-x86" && /^Version: /{print $2}')
+          echo "pinned: $pinned, trixie-backports: $latest"
+          test -n "$pinned" && test -n "$latest"
+          if [ "$pinned" != "$latest" ]; then
+            echo "::error file=Dockerfile::trixie-backports has QEMU $latest, the image pins $pinned. Changes: https://tracker.debian.org/pkg/qemu"
+            exit 1
+          fi
+      - name: Firecracker and umoci are their latest releases
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          behind=0
+          for repo in firecracker-microvm/firecracker opencontainers/umoci; do
+            pinned=$(grep -oP "github\.com/$repo/releases/download/\K[^/]+" Dockerfile | sort -u)
+            latest=$(gh api "repos/$repo/releases/latest" --jq .tag_name)
+            echo "$repo: pinned: $pinned, latest: $latest"
+            test -n "$pinned" && test -n "$latest"
+            if [ "$pinned" != "$latest" ]; then
+              echo "::error file=Dockerfile::$repo has $latest, the image pins $pinned. Changes: https://github.com/$repo/releases"
+              behind=1
+            fi
+          done
+          exit $behind
+      # Stable kernels come about weekly, so a few releases behind is fine.
+      - name: The guest kernel is recent
+        if: ${{ !cancelled() }}
+        run: |
+          pinned=$(sed -n 's/^KERNEL_VERSION=//p' guest/kernel/build.sh)
+          # A series' first release has no patch number (7.4, then 7.4.1).
+          [[ "$pinned" =~ ^([0-9]+\.[0-9]+)(\.([0-9]+))?$ ]]
+          series=${BASH_REMATCH[1]} patch=${BASH_REMATCH[3]:-0}
+          latest=$(curl -fsSL --retry 5 https://www.kernel.org/releases.json \
+            | jq -r --arg s "$series" '[.releases[] | select(.iseol | not) | .version | select(. == $s or startswith($s + "."))] | unique[]')
+          echo "pinned: $pinned, kernel.org: ${latest:-none in $series}"
+          if [ -z "$latest" ]; then
+            echo "::error file=guest/kernel/build.sh::kernel.org no longer maintains Linux $series, which orbs run ($pinned)"
+            exit 1
+          fi
+          [[ "$latest" =~ ^[0-9]+\.[0-9]+(\.([0-9]+))?$ ]]
+          if [ $((${BASH_REMATCH[2]:-0} - patch)) -ge 4 ]; then
+            echo "::error file=guest/kernel/build.sh::Linux $latest is out, orbs run $pinned. Changes: https://cdn.kernel.org/pub/linux/kernel/v${pinned%%.*}.x/"
+            exit 1
+          fi

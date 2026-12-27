@@ -15,8 +15,9 @@
 # Set ORBD_KERNEL_CACHE to reuse the downloaded tarball (default: ~/.cache/orbd-kernel).
 set -euo pipefail
 
-KERNEL_VERSION=7.3.5
-KERNEL_SHA256=8f293f83d54f0b7b9be56863ebc5e4ea79d73e530b4ae55c572be97ef39f0990
+# .github/workflows/pins.yml fails weekly once this is a few releases behind.
+KERNEL_VERSION=7.3.11
+KERNEL_SHA256=8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e
 KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_VERSION%%.*}.x/linux-${KERNEL_VERSION}.tar.xz"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
