@@ -76,7 +76,7 @@ impl Resolved {
 
 pub fn client() -> Client {
     // reqwest is built without a bundled provider; use ring like the rest of orbd.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::pki::crypto_provider().install_default();
     Client::new(ClientConfig {
         protocol: ClientProtocol::Https,
         platform_resolver: Some(Box::new(linux_native_resolver)),

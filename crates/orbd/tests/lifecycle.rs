@@ -568,16 +568,19 @@ fn sleeping_orbs_do_not_block_new_orbs_on_disk() {
     // Waking a sleeping orb needs only its growth (1 GiB) once its agent reported that
     // the wake frees its memory checkpoint (the fake's restore reads it into memory, as
     // QEMU's does), whose room the next one takes again. Admitted with 2 GiB left; the
-    // next wake, with none left, is refused until an orb sleeps.
+    // next wake, with none left, is refused until an orb sleeps. Both must be reported
+    // first: an unreported one needs its whole 3 GiB.
     wait_until(
         Duration::from_secs(10),
-        "the agent reported what waking amp-asleep-0 frees",
+        "the agent reported what waking amp-asleep-0 and amp-asleep-1 frees",
         || {
             let list = c.admin(&["orb", "list", "--json"]);
             let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap_or_default();
-            v["orbs"].as_array().into_iter().flatten().any(|o| {
-                o["amp_orb_id"] == "amp-asleep-0"
-                    && o["wake_blockers"].as_array().is_some_and(|b| b.is_empty())
+            ["amp-asleep-0", "amp-asleep-1"].iter().all(|id| {
+                v["orbs"].as_array().into_iter().flatten().any(|o| {
+                    o["amp_orb_id"] == *id
+                        && o["wake_blockers"].as_array().is_some_and(|b| b.is_empty())
+                })
             })
         },
     );

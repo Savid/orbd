@@ -123,7 +123,7 @@ pub struct Client {
 impl Client {
     pub fn new(base: &str, key: SecretString) -> anyhow::Result<Self> {
         // reqwest is built without a bundled provider; use ring like the rest of orbd.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::pki::crypto_provider().install_default();
         let http = reqwest::Client::builder()
             .user_agent(concat!("orbd/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))

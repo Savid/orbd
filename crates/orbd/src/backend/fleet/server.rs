@@ -38,7 +38,7 @@ const ENROLL_WINDOW: Duration = Duration::from_secs(60);
 const MAX_CSR_BYTES: usize = 4096;
 
 fn tls_config(inner: &Inner, hosts: &[String]) -> anyhow::Result<Arc<rustls::ServerConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::pki::crypto_provider());
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(inner.ca.cert_der.clone()))?;
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(

@@ -535,7 +535,7 @@ raise it too, e.g. a drop-in `/etc/systemd/system/docker.service.d/orbd.conf` wi
 `[Service]` and `TimeoutStopSec=360`. Orb disk sizes must be at least Amp's image
 (~5 GiB).
 
-The image ships QEMU 11.0 (Debian 13 backports), Firecracker 1.17 and orbd's Linux 7.3
+The image ships QEMU 11.1 (Debian 13 backports), Firecracker 1.17 and orbd's Linux 7.3
 guest kernel; an agent run outside it needs QEMU 9.0 or newer, `ip` and `nft`, `zstd`
 (for archived disks), and Firecracker as `firecracker` on its `PATH` (`orbd doctor`
 checks). Orb types without
@@ -757,7 +757,8 @@ orb_types:
   (`amazonaws.com`, `storage.googleapis.com`, `app.github.dev`,
   `r2.cloudflarestorage.com`, ...). List the names under those instead. The coordinator
   checks this against the list compiled into its build when it loads `orbd.yaml`, not
-  for orbs that exist already. At most 256.
+  for orbs that exist already; the list changes between releases, so a new one can refuse
+  a wildcard an older one took (the coordinator then does not start). At most 256.
 - `ports`: `tcp:<port or range>` or `udp:<port or range>`, for every listed name alike;
   default `[tcp:443]` (add `tcp:80` for plain HTTP, e.g. Debian's mirrors). At most 16.
 - `allow`: destinations by address, `<tcp|udp|any>:<address or CIDR>[:<port or

@@ -26,6 +26,16 @@ const CA_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 /// Backdating for clock skew between coordinator and agents.
 const BACKDATE: Duration = Duration::from_secs(3600);
 
+/// The one TLS crypto provider of orbd: ring, as tonic's `tls-ring` uses.
+///
+/// rustls deprecates it (0.23.48) for its lack of post-quantum key exchange, not for a
+/// flaw. The alternative, aws-lc-rs, adds a second, larger C crypto library to the static
+/// musl builds.
+#[expect(deprecated, reason = "ring is still orbd's TLS provider, see above")]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// The host of an `https://` URL (brackets stripped from IPv6 literals).
 pub fn url_host(url: &str) -> Result<String, String> {
     let uri: tonic::transport::Uri = url.parse().map_err(|e| format!("{url:?}: {e}"))?;
