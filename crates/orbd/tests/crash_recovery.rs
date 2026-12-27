@@ -157,6 +157,59 @@ fn deadlines_cancel_work_and_expire_queued_requests() {
     assert!(c.only_orb("agent-a").running);
 }
 
+/// A pause saving a project snapshot may outlast the standard work budget, but not while
+/// another job waits for the orb: then it is cancelled, and the waiting wake runs.
+#[test]
+fn a_long_snapshot_pause_yields_to_a_waiting_job() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.start_coordinator("");
+    c.start_agent("agent-a", "fake::clone_disk::delay=return(120000)");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let pause = c.dispatch_bg("pause", "amp-1", &[("ORB_SNAPSHOT_ID", "snap-1")]);
+    wait_until(
+        Duration::from_secs(10),
+        "the orb asleep, its disk being copied",
+        || c.only_orb("agent-a").counters.checkpoints == 1,
+    );
+
+    // As if it had run for 5 minutes.
+    c.kill_coordinator();
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    let aged = db
+        .execute(
+            "UPDATE commands SET work_deadline_ms = work_deadline_ms - 300000
+             WHERE status <> 'terminal'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(aged, 1);
+    drop(db);
+    c.start_coordinator("");
+    c.wait_connected(1);
+    // Longer than a few of the coordinator's checks for overdue work.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!pause.is_finished(), "nothing waits: it goes on");
+
+    // 165 s budget → work deadline 125 s after its start, 2 minutes of which are its own:
+    // the pause ends after 5 s.
+    let budget = [("ORBD_DISPATCH_BUDGET_MS", "165000")];
+    let wake = c.dispatch_bg("spawn", "amp-1", &budget);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!pause.is_finished(), "the job can still wait");
+    assert_ok(&wake.join().unwrap(), "the waiting wake");
+    let pause = pause.join().unwrap();
+    assert_ne!(
+        pause.code, 0,
+        "its snapshot was not saved: {}",
+        pause.stderr
+    );
+    let s = c.only_orb("agent-a");
+    assert!(s.running);
+    assert_eq!((s.counters.disk_creates, s.counters.clones), (1, 0));
+    assert_eq!(s.counters.cold_stops, 0, "it slept with its memory");
+}
+
 /// A delete that failed on the agent leaves the orb tombstoned (Amp's spawns are
 /// refused) but not deleted; `orbd orb delete --force` still reaches it.
 #[test]

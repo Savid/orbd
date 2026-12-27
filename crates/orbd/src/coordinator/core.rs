@@ -260,8 +260,7 @@ impl Core {
             return self.reattach(existing, resume_after_log_seq, tx).await;
         }
         let now = unix_ms_now();
-        let used = DISPATCH_BUDGET_MS.saturating_sub(v.remaining_budget_ms.min(DISPATCH_BUDGET_MS));
-        let start = now.saturating_sub(used);
+        let due = Deadlines::from_remaining(v.action.budget(), now, v.remaining_budget_ms);
         let mut req = Req {
             invocation_id: inv,
             offering_id: v.offering_id.clone(),
@@ -270,10 +269,10 @@ impl Core {
             action: v.action.clone(),
             fingerprint: v.fingerprint.clone(),
             seq: 0,
-            start_ms: start,
-            work_deadline_ms: start + WORK_BUDGET_MS,
-            cleanup_deadline_ms: start + CLEANUP_BUDGET_MS,
-            dispatch_deadline_ms: start + DISPATCH_BUDGET_MS,
+            start_ms: due.start_ms,
+            work_deadline_ms: due.work_ms,
+            cleanup_deadline_ms: due.cleanup_ms,
+            dispatch_deadline_ms: due.dispatch_ms,
             status: ReqStatus::Queued,
             operation_id: None,
             result: None,
@@ -855,6 +854,7 @@ impl Core {
             if !available {
                 continue;
             }
+            let due = Deadlines::from_start(JobBudget::STANDARD, now);
             let mut plan = CreatePlan {
                 invocation_id: InvocationId::generate(),
                 new_orb: None,
@@ -865,8 +865,8 @@ impl Core {
                 action: Action::Delete,
                 command_digest: String::new(),
                 fingerprint: None,
-                work_deadline_ms: now + WORK_BUDGET_MS,
-                cleanup_deadline_ms: now + CLEANUP_BUDGET_MS,
+                work_deadline_ms: due.work_ms,
+                cleanup_deadline_ms: due.cleanup_ms,
                 reservation: None,
                 tombstone: None,
                 sealed: None,
@@ -1904,7 +1904,10 @@ impl Core {
 
         // 2. Open commands: cancel at the work deadline, resubmit unconfirmed ones,
         //    reconcile uncertain ones.
-        let open = self.db.call(|c| store::open_commands(c)).await?;
+        let (open, waiting) = self
+            .db
+            .call(|c| Ok((store::open_commands(c)?, store::waiting_deadlines(c)?)))
+            .await?;
         let fleet_jobs = open
             .iter()
             .any(|(_, orb)| matches!(orb.location, Location::Fleet { .. }));
@@ -1915,7 +1918,9 @@ impl Core {
                 orb_id: orb.id,
                 generation: cmd.generation,
             };
-            if now >= cmd.work_deadline_ms {
+            let id = &orb.identity;
+            let waiter = (id.amp_endpoint.to_string(), id.amp_orb_id.to_string());
+            if now >= cmd.work_due_ms(waiting.get(&waiter).copied()) {
                 if cmd.submitted_ms.is_none() {
                     // Provably never delivered: no side effect can exist.
                     let outcome = synthetic_outcome(
@@ -2197,6 +2202,7 @@ impl Core {
         now: u64,
         tx: Option<EventTx>,
     ) -> Result<()> {
+        let due = Deadlines::from_start(action.budget(), now);
         let req = Req {
             invocation_id: InvocationId::generate(),
             offering_id: orb.offering_id.clone(),
@@ -2205,10 +2211,10 @@ impl Core {
             action,
             fingerprint: None,
             seq: 0,
-            start_ms: now,
-            work_deadline_ms: now + WORK_BUDGET_MS,
-            cleanup_deadline_ms: now + CLEANUP_BUDGET_MS,
-            dispatch_deadline_ms: now + DISPATCH_BUDGET_MS,
+            start_ms: due.start_ms,
+            work_deadline_ms: due.work_ms,
+            cleanup_deadline_ms: due.cleanup_ms,
+            dispatch_deadline_ms: due.dispatch_ms,
             status: ReqStatus::Queued,
             operation_id: None,
             result: None,

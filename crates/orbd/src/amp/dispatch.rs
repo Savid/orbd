@@ -3,7 +3,7 @@
 //! the coordinator's local `Dispatch` socket, streams logs to stdout/stderr and exits
 //! with the result.
 
-use crate::model::command::DISPATCH_BUDGET;
+use crate::model::JobBudget;
 use crate::secrets::PermittedGuestEnv;
 use hyper_util::rt::TokioIo;
 use orbd_proto::control::v1 as pb;
@@ -317,20 +317,30 @@ fn handle_status(s: tonic::Status) -> Attempt {
     }
 }
 
-/// `DISPATCH_BUDGET`, optionally lowered (never raised) by `ORBD_DISPATCH_BUDGET_MS`.
-/// The coordinator derives the work and cleanup deadlines from the remaining budget.
-fn dispatch_budget() -> std::time::Duration {
-    std::env::var("ORBD_DISPATCH_BUDGET_MS")
-        .ok()
+/// The budget of a job, as the coordinator's `ReqAction::budget`.
+fn budget(action: Option<&pb::dispatch_request::Action>) -> JobBudget {
+    match action {
+        Some(pb::dispatch_request::Action::Pause(p)) if p.project_snapshot_id.is_some() => {
+            JobBudget::SNAPSHOT_PAUSE
+        }
+        _ => JobBudget::STANDARD,
+    }
+}
+
+/// How long this job may take, optionally lowered (never raised) by
+/// `ORBD_DISPATCH_BUDGET_MS`. The coordinator derives the work and cleanup deadlines
+/// from the remaining budget.
+fn dispatch_budget(action: Option<&pb::dispatch_request::Action>) -> Duration {
+    let whole = budget(action).dispatch;
+    var("ORBD_DISPATCH_BUDGET_MS")
         .and_then(|v| v.parse().ok())
-        .map(std::time::Duration::from_millis)
-        .map_or(DISPATCH_BUDGET, |d| d.min(DISPATCH_BUDGET))
+        .map(Duration::from_millis)
+        .map_or(whole, |d| d.min(whole))
 }
 
 /// Runs one dispatch job from the process environment; returns the exit code.
 pub async fn run_from_env() -> i32 {
     let started = Instant::now();
-    let deadline = started + dispatch_budget();
     let mut job = match build_job() {
         Ok(j) => j,
         Err(e) => {
@@ -339,6 +349,7 @@ pub async fn run_from_env() -> i32 {
             return exit::INVALID;
         }
     };
+    let deadline = started + dispatch_budget(job.request.action.as_ref());
     say(format!(
         "invocation {} for orb {} ({})",
         job.request.invocation_id,
@@ -397,6 +408,27 @@ mod tests {
         assert_eq!(names, ["AMP_URL", "ORB_TOKEN"]);
         assert!(collect_guest_env("AMP_ORB_PROVIDER_TOKEN", get).is_err());
         assert!(collect_guest_env("bad-name", |_| Some("x".into())).is_err());
+    }
+
+    /// The client must allow what the coordinator does: deadlines follow the time the
+    /// client has left.
+    #[test]
+    fn only_a_pause_that_saves_a_snapshot_waits_longer() {
+        use pb::dispatch_request::Action as A;
+        let pause = |id: Option<&str>| {
+            A::Pause(pb::PauseRequest {
+                project_snapshot_id: id.map(str::to_owned),
+            })
+        };
+        let spawn = A::Spawn(pb::SpawnRequest {
+            project_snapshot_id: Some("snap-1".into()),
+            ..Default::default()
+        });
+        let of = |a: &A| budget(Some(a));
+        assert_eq!(of(&pause(Some("snap-1"))), JobBudget::SNAPSHOT_PAUSE);
+        for a in [pause(None), spawn, A::Delete(pb::DeleteRequest {})] {
+            assert_eq!(of(&a), JobBudget::STANDARD, "{a:?}");
+        }
     }
 
     #[test]

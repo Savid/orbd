@@ -609,6 +609,19 @@ async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
     finalize(sh, &receipt, fin, observed, action_name).await
 }
 
+/// Gives back the capacity of an orb that does not run, and the memory it was admitted
+/// for: it takes none of the host's.
+fn release(sh: &Shared, orb: OrbId) {
+    sh.reserved
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&orb);
+    sh.recent_admits
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(_, _, o)| *o != orb);
+}
+
 /// Commits the terminal receipt, then announces it.
 async fn finalize(
     sh: &Arc<Shared>,
@@ -630,12 +643,8 @@ async fn finalize(
         if matches!(outcome.observed.last_known(), StableOrbState::Running) {
             r.insert(orb, receipt.orb.spec.template.resources);
         } else {
-            r.remove(&orb);
-            // Admitted but not running: it takes none of the host's memory.
-            sh.recent_admits
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(_, _, o)| *o != orb);
+            drop(r);
+            release(sh, orb);
         }
     }
     let o2 = outcome.clone();
@@ -1312,6 +1321,9 @@ impl Run {
             && let Some(key) = snapshot_key
         {
             self.check()?;
+            // The copy may take minutes; the orb is asleep already, and one asleep in RAM
+            // would count twice against capacity.
+            release(&self.sh, self.orb().id);
             // An orb asleep in RAM stays held: its disk is copied from the paused VM.
             let held = super::hold::is_held(&*self.rt, self.orb().id);
             self.log("publishing project snapshot");

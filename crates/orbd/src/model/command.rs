@@ -12,12 +12,33 @@ use super::state::OrbState;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Work must finish this long after the dispatch invocation started.
-pub const WORK_BUDGET: Duration = Duration::from_secs(240);
-/// Cleanup (cancellation, cold-stop fallback) must finish by this point.
-pub const CLEANUP_BUDGET: Duration = Duration::from_secs(270);
-/// `orbd dispatch` returns by this point; Amp kills jobs at 300 s.
-pub const DISPATCH_BUDGET: Duration = Duration::from_secs(280);
+/// How long a job may take, each counted from when its dispatch invocation started.
+/// Amp's dispatch contract allows a job five minutes, or ten for a pause that saves a
+/// project snapshot; every budget ends early enough to answer within that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobBudget {
+    /// Work must finish by this point.
+    pub work: Duration,
+    /// Cleanup (cancellation, cold-stop fallback) must finish by this point.
+    pub cleanup: Duration,
+    /// `orbd dispatch` returns by this point.
+    pub dispatch: Duration,
+}
+
+impl JobBudget {
+    pub const STANDARD: Self = Self::within(Duration::from_secs(300));
+    /// A pause that saves a project snapshot: it may copy the orb's whole disk.
+    pub const SNAPSHOT_PAUSE: Self = Self::within(Duration::from_secs(600));
+
+    const fn within(limit: Duration) -> Self {
+        let limit = limit.as_secs();
+        Self {
+            work: Duration::from_secs(limit - 60),
+            cleanup: Duration::from_secs(limit - 30),
+            dispatch: Duration::from_secs(limit - 20),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]

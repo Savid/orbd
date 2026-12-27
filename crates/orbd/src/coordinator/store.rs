@@ -621,6 +621,21 @@ pub fn queue_keys(c: &Connection) -> Result<Vec<(String, String)>> {
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// For each orb with a spawn or delete queued, when the first of them expires. A queued
+/// pause waits for nothing: the orb is being paused already.
+pub fn waiting_deadlines(
+    c: &Connection,
+) -> Result<std::collections::HashMap<(String, String), u64>> {
+    let mut st = c.prepare(
+        "SELECT amp_endpoint, amp_orb_id, MIN(work_deadline_ms) FROM requests
+         WHERE status = 'queued' AND json_extract(action_json, '$.kind') <> 'pause'
+         GROUP BY amp_endpoint, amp_orb_id",
+    )?;
+    Ok(st
+        .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), u(r, 2)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn queue_position(c: &Connection, req: &Req) -> Result<u32> {
     let n: i64 = c.query_row(
         "SELECT COUNT(*) FROM requests WHERE status = 'queued'
