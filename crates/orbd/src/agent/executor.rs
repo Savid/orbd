@@ -925,8 +925,9 @@ impl Run {
     }
 
     /// Writes sleeps held in RAM (oldest first) while the host lacks the memory this
-    /// orb needs (see `hold::make_room`).
-    async fn make_room(&self) -> Result<(), Flow> {
+    /// orb needs, up to `busy_wait` for busy orbs' (None: until the deadline, for an orb
+    /// whose disk is on this host; see `hold::make_room`).
+    async fn make_room(&self, busy_wait: Option<Duration>) -> Result<(), Flow> {
         let need = self.orb().spec.template.resources;
         let short = |freed: u64| {
             self.memory_short_freed(need.memory_bytes, freed).is_some()
@@ -939,7 +940,7 @@ impl Run {
             biased;
             _ = self.ctx.cancel.cancelled() => return Err(Flow::Interrupted),
             _ = tokio::time::sleep_until(self.ctx.work_deadline.into()) => return Err(Flow::Interrupted),
-            n = super::hold::make_room(&self.sh, self.orb().id, short) => n,
+            n = super::hold::make_room(&self.sh, self.orb().id, busy_wait, short) => n,
         };
         if written > 0 {
             self.log(&format!(
@@ -1074,7 +1075,7 @@ impl Run {
                     ));
                 }
                 self.image_not_ready()?;
-                self.make_room().await?;
+                self.make_room(Some(super::hold::NEW_ORB_WAIT)).await?;
                 self.admit()?;
                 self.check()?;
                 if !planned_new {
@@ -1148,7 +1149,7 @@ impl Run {
                 let held = super::hold::is_held(&*self.rt, orb_id);
                 resumed_in_place = held;
                 if !held {
-                    self.make_room().await?;
+                    self.make_room(None).await?;
                 }
                 self.admit_as(held)?;
                 self.progress.start = Some(StartPlan {
@@ -1190,7 +1191,7 @@ impl Run {
                         }));
                     }
                 }
-                self.make_room().await?;
+                self.make_room(None).await?;
                 self.admit()?;
                 self.progress.start = Some(StartPlan {
                     kind: StartKind::ExistingDiskColdBoot,

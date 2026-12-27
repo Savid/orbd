@@ -241,17 +241,25 @@ fn still_held(sh: &Shared, orb: OrbId) -> bool {
         .any(|r| r.held().iter().any(|h| h.orb == orb))
 }
 
-/// How long an admission waits for the commands of held orbs it would write.
-const BUSY_WAIT: Duration = Duration::from_secs(30);
+/// Whether `orb` has a command under way.
+async fn is_busy(sh: &Shared, orb: OrbId) -> bool {
+    let row = sh.db.call(move |c| db::get_orb_claimed(c, orb)).await;
+    matches!(row, Ok(Some((_, true))))
+}
+
+/// How long the admission of a new orb, which can go to another host, waits for the
+/// commands of held orbs it would write (a write that began is waited for).
+pub(super) const NEW_ORB_WAIT: Duration = Duration::from_secs(30);
 
 /// Writes held sleeps, other than `except`'s, oldest first but those of orbs with a
-/// command under way last (a write waits for it, but not past [`BUSY_WAIT`]: publishing
-/// a project snapshot takes minutes), while `short(0)` says the
-/// host lacks memory or capacity for an orb being admitted; none if `short(freed)` with
-/// every other hold written would still say so. Returns how many were written.
+/// command under way last (a write waits for it, and publishing a project snapshot takes
+/// minutes: at most `busy_wait` for all of them, if given), while `short(0)` says the host
+/// lacks memory or capacity for an orb being admitted; none if `short(freed)` with every
+/// other hold written would still say so. Returns how many were written.
 pub(super) async fn make_room(
     sh: &Arc<Shared>,
     except: OrbId,
+    busy_wait: Option<Duration>,
     short: impl Fn(u64) -> bool,
 ) -> usize {
     let mut others: Vec<HeldSleep> = held(sh).into_iter().filter(|h| h.orb != except).collect();
@@ -281,19 +289,26 @@ pub(super) async fn make_room(
             break;
         }
         tracing::info!(orb = %h.orb, for_orb = %except, "writing a sleep held in RAM: an orb being admitted needs the memory");
-        let write = flush(sh, h.orb, "memory");
-        let done = if busy.contains(&h.orb) {
-            let until = *busy_until.get_or_insert_with(|| Instant::now() + BUSY_WAIT);
-            tokio::time::timeout_at(until.into(), write).await
-        } else {
-            Ok(write.await)
-        };
-        match done {
-            Ok(true) => written += 1,
-            Ok(false) => {}
-            // The admission is refused for want of memory, and can go elsewhere.
-            Err(_) => break,
+        let mut write = std::pin::pin!(flush(sh, h.orb, "memory"));
+        if let Some(wait) = busy_wait
+            && busy.contains(&h.orb)
+        {
+            let until = *busy_until.get_or_insert_with(|| Instant::now() + wait);
+            match tokio::time::timeout_at(until.into(), &mut write).await {
+                Ok(done) => {
+                    written += usize::from(done);
+                    continue;
+                }
+                // The admission is refused for want of memory, and can go elsewhere.
+                Err(_) if is_busy(sh, h.orb).await => {
+                    tracing::info!(orb = %h.orb, for_orb = %except, "not waiting longer for a sleep held in RAM: its orb is busy");
+                    break;
+                }
+                // Its command ended: the write is under way.
+                Err(_) => {}
+            }
         }
+        written += usize::from(write.await);
     }
     written
 }
