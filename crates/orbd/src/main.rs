@@ -150,6 +150,10 @@ enum OrbCommand {
         /// Only orbs asleep (or stopped) for at least this many days.
         #[arg(long)]
         asleep_days: Option<u64>,
+        /// Only orbs asleep (or stopped) whose thread is archived in Amp. Needs
+        /// `amp_api_token_file` in the coordinator's configuration.
+        #[arg(long)]
+        archived: bool,
         /// Only orbs named by a warning or error of `orbd status`.
         #[arg(long)]
         problems: bool,
@@ -479,6 +483,7 @@ fn main() -> anyhow::Result<()> {
             agent,
             state,
             asleep_days,
+            archived,
             problems,
             op,
         }) => {
@@ -487,6 +492,7 @@ fn main() -> anyhow::Result<()> {
                 state,
                 asleep_for: asleep_days
                     .map(|d| std::time::Duration::from_secs(d.saturating_mul(86_400))),
+                archived,
                 problems,
             };
             run_cli(&rt, op.json, async {

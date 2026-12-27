@@ -5,6 +5,10 @@
 mod common;
 use common::*;
 use serde_json::Value;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn json(job: &Job, what: &str) -> Value {
     assert_ok(job, what);
@@ -220,4 +224,154 @@ fn a_disconnected_agent_is_reported() {
     assert_eq!(blocker["code"], "backend_unavailable");
     let msg = blocker["message"].as_str().unwrap();
     assert!(msg.starts_with("agent-a is unavailable"), "{msg}");
+}
+
+const API_TOKEN: &str = "amp-api-test-token";
+
+/// Answers one `GET /api/v2/threads/<id>/metadata`: thread ids starting `T-a` are
+/// archived, `T-b` are not, `T-c` make Amp fail, and any other is not found.
+fn answer_metadata(conn: &mut TcpStream, asked: &Mutex<Vec<String>>) {
+    let mut lines = BufReader::new(conn.try_clone().unwrap()).lines();
+    let request = lines.next().unwrap().unwrap();
+    let headers: Vec<String> = lines
+        .map(Result::unwrap)
+        .take_while(|l| !l.is_empty())
+        .collect();
+    let authorized = headers.iter().any(|h| {
+        h.split_once(':').is_some_and(|(k, v)| {
+            k.eq_ignore_ascii_case("authorization") && v.trim() == format!("Bearer {API_TOKEN}")
+        })
+    });
+    let thread = request
+        .strip_prefix("GET /api/v2/threads/")
+        .and_then(|r| r.strip_suffix("/metadata HTTP/1.1"))
+        .unwrap_or_else(|| panic!("unexpected request {request:?}"));
+    asked.lock().unwrap().push(thread.to_owned());
+    let (status, body) = match thread.as_bytes()[2] {
+        _ if !authorized => (401, "{}"),
+        b'a' => (200, r#"{"id":"T","archived":true}"#),
+        b'b' => (200, r#"{"id":"T","archived":false}"#),
+        b'c' => (500, "{}"),
+        _ => (404, "{}"),
+    };
+    let _ = write!(
+        conn,
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// With a token for Amp's API the coordinator shows which sleeping orbs' threads are
+/// archived, and only for those Amp answered; it forgets once the orb is woken, and
+/// deletes nothing. Without one, `--archived` is refused rather than empty.
+#[test]
+fn orbs_of_archived_threads_are_marked() {
+    let id = |first: char| format!("amp-{first}1a206eb-5d0f-72f0-9616-b74d438e2fa5");
+    let (archived, open, broken, hidden, busy) = (id('a'), id('b'), id('c'), id('d'), id('e'));
+    let mut c = Cluster::new(&["agent-a"], 8);
+    c.start_all();
+    for orb in [&broken, &archived, &open, &hidden, &busy] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), "spawn");
+    }
+    for orb in [&broken, &archived, &open, &hidden] {
+        assert_ok(&c.dispatch("pause", orb, &[]), "pause");
+    }
+    let refused = c.admin(&["orb", "list", "--archived"]);
+    assert_eq!(refused.code, 2, "{}", refused.stderr);
+    assert!(refused.stderr.contains("amp_api_token_file"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            answer_metadata(&mut conn, &log);
+        }
+    });
+    c.kill_coordinator();
+    let token = c.root().join("amp-api-token");
+    std::fs::write(&token, format!("{API_TOKEN}\n")).unwrap();
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    assert!(!yaml.contains("amp_url:"), "{yaml}");
+    std::fs::write(
+        &path,
+        format!(
+            "amp_url: {url}\namp_api_token_file: {}\n{yaml}",
+            token.display()
+        ),
+    )
+    .unwrap();
+    c.start_coordinator("");
+    c.wait_connected(1);
+
+    let ids = |c: &Cluster, args: &[&str]| -> Vec<String> {
+        let list = json(&c.admin(args), "orb list");
+        let orbs = list["orbs"].as_array().unwrap();
+        orbs.iter()
+            .map(|o| o["amp_orb_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let by_archived = ["orb", "list", "--archived", "--json"];
+    wait_until(Duration::from_secs(20), "the last thread checked", || {
+        asked.lock().unwrap().len() == 4
+    });
+    wait_until(Duration::from_secs(5), "the archived thread", || {
+        ids(&c, &by_archived) == [archived.clone()]
+    });
+    let list = json(&c.admin(&["orb", "list", "--json"]), "orb list --json");
+    assert_eq!(orb(&list, &archived)["thread_archived"], true);
+    assert_eq!(orb(&list, &open)["thread_archived"], false);
+    for unknown in [&broken, &hidden, &busy] {
+        assert!(orb(&list, unknown)["thread_archived"].is_null(), "{list}");
+    }
+    let threads: Vec<String> = [&broken, &archived, &open, &hidden]
+        .iter()
+        .map(|o| o.replacen("amp-", "T-", 1))
+        .collect();
+    assert_eq!(
+        *asked.lock().unwrap(),
+        threads,
+        "only sleeping orbs' threads"
+    );
+
+    // One thread failed and one is hidden: neither reads as "not archived".
+    let text = c.admin(&["orb", "list", "--archived"]).stdout;
+    assert!(text.contains("not known for 2 other asleep orbs"), "{text}");
+    assert!(text.contains("the last check failed: T-c1a206eb"), "{text}");
+    let text = c.admin(&["orb", "list"]).stdout;
+    let line = text.lines().find(|l| l.starts_with(&archived)).unwrap();
+    assert!(line.ends_with("thread archived"), "{text}");
+    let show = c.admin(&["orb", "show", &archived]).stdout;
+    assert!(show.contains("(archived)"), "{show}");
+    assert!(
+        show.contains(&format!("`orbd orb delete {archived}`")),
+        "{show}"
+    );
+    let status = json(&c.admin(&["status", "--json"]), "status --json");
+    let problem = status["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "orbs_archived")
+        .unwrap_or_else(|| panic!("{status}"));
+    assert_eq!(problem["severity"], "info");
+    let problems = status["problems"].as_array().unwrap();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p["kind"] == "thread_checks_failing"),
+        "{status}"
+    );
+    assert_eq!(problem["amp_orb_ids"], serde_json::json!([archived]));
+
+    // Used again: what Amp said before the wake no longer counts, even once asleep.
+    assert_ok(&c.dispatch("spawn", &archived, &[]), "wake");
+    assert!(ids(&c, &by_archived).is_empty());
+    assert_ok(&c.dispatch("pause", &archived, &[]), "pause again");
+    assert!(ids(&c, &by_archived).is_empty());
+    assert_eq!(ids(&c, &["orb", "list", "--json"]).len(), 5, "none deleted");
+    assert!(!c.logs().contains(API_TOKEN));
 }

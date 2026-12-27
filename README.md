@@ -328,8 +328,8 @@ To see what needs attention, run on the coordinator (e.g. `docker exec orbd orbd
   for days. `orbd status --help` lists the kinds; `--check` exits 6 when one is an error.
 - `orbd orb list`: each orb's state, agent, type and what it holds on disk (its memory
   checkpoint too), with a note when it fails or would not fit on its agent now; filter
-  with `--agent`, `--state`, `--asleep-days` and `--problems` (the orbs `status` warns
-  about).
+  with `--agent`, `--state`, `--asleep-days`, `--archived` (below) and `--problems` (the
+  orbs `status` warns about).
 - `orbd orb show <orb>`: one orb (by Amp id, a unique prefix of one, or its thread id
   `T-<uuid>`): whether it would wake now, its failures since its last success, its latest
   commands and Amp requests, and next steps.
@@ -411,10 +411,31 @@ reports free. A command for the orb cancels an archive in progress. Orbs stopped
 long rarely come back, and the archive and a restore together write about 1.3 times the
 disk, so the setting is worth raising where they often do.
 
-To delete the orbs of archived threads sooner, run a job that checks each orb's thread
-in Amp: `orbd orb list --json` lists every orb's Amp id (`amp-<thread id>`), state,
-agent and what it holds on disk (`--asleep-days 7` narrows it to orbs asleep a week or
-more), and `orbd orb delete <amp orb id>` deletes one the same way. It refuses an orb unless
+To find the orbs of archived threads sooner, give the coordinator a token for Amp's API:
+create a [personal access token](https://ampcode.com/settings/access-tokens) with only
+the scope `amp.api:threads.meta:read`, save it to a file and name that in `orbd.yaml`:
+
+```yaml
+amp_api_token_file: /etc/orbd/tokens/amp-api
+```
+
+The coordinator then asks Amp about the thread of each sleeping orb, at start and every
+15 minutes. `orbd orb list` notes `thread archived` (`--archived` lists only those, and
+`thread_archived` in `--json` is true, false, or null when not known), and `orbd status`
+says how much disk they hold. orbd only reports them and deletes none sooner for it: an
+archived thread can be reopened, and its orb may hold work that was never pushed. A
+thread reopened since the last check still shows as archived until the next one, or until
+its orb gets a job. A token reads the threads its owner sees, so orbs of other people's
+private threads stay unknown. When a check fails, `orbd status` says so, and what was
+known is dropped after an hour. Remove the setting before going back to orbd 0.5.1 or
+older, which refuse to start with it.
+
+Amp can also delete idle orbs itself, archived or not: turn on
+[Idle Orb Cleanup](https://ampcode.com/docs/orbs/self-hosted) for the provider in Amp (3
+to 30 days, off by default). Amp stores the repository's Git work first, though not files
+Git ignores; `orbd orb delete` and the TTL store nothing.
+
+`orbd orb delete <amp orb id>` deletes one the same way as the TTL. It refuses an orb unless
 it was last seen asleep or stopped at least `--min-asleep-mins` ago (default 60), with
 no job from Amp open or started since (finished jobs are kept for about an hour), so an
 orb in use is never deleted.

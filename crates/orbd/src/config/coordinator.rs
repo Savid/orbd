@@ -66,6 +66,10 @@ pub struct CoordinatorConfig {
     pub state_dir: PathBuf,
     #[serde(default = "default_amp_url")]
     pub amp_url: String,
+    /// An Amp personal access token with the scope `amp.api:threads.meta:read`. With it,
+    /// orbd asks Amp which sleeping orbs' threads are archived and shows them in `orbd
+    /// orb list` and `orbd status`; it deletes none for it.
+    pub amp_api_token_file: Option<PathBuf>,
     /// Prometheus listener, e.g. `127.0.0.1:9464`. Disabled when absent.
     pub metrics_listen: Option<SocketAddr>,
     /// Heartbeat interval sent to agents in `Welcome`.
@@ -463,6 +467,18 @@ fn unlike(from: &SpecTemplate, to: &SpecTemplate) -> Option<String> {
     }
 }
 
+/// Whether what is sent to `url` cannot be read on the way: https, or this host.
+fn private_url(url: &str) -> bool {
+    let Ok(uri) = url.parse::<tonic::transport::Uri>() else {
+        return false;
+    };
+    let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+    let loopback = host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    uri.scheme_str() == Some("https") || host == "localhost" || loopback
+}
+
 impl CoordinatorConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let mut cfg: Self = load_yaml(path)?;
@@ -615,6 +631,12 @@ impl CoordinatorConfig {
             crate::pki::url_host(u)
                 .map_err(|e| ConfigError::Invalid(format!("extra_urls: {e}")))?;
         }
+        if self.amp_api_token_file.is_some() && !private_url(&self.amp_url) {
+            return inv(format!(
+                "amp_api_token_file: amp_url {} would send the token unencrypted; use https",
+                self.amp_url
+            ));
+        }
         if self.heartbeat_interval_ms == 0 {
             return inv("heartbeat_interval_ms must be > 0".into());
         }
@@ -765,6 +787,26 @@ mod tests {
         }
         .to_offering()
         .unwrap()
+    }
+
+    #[test]
+    fn a_token_is_only_sent_encrypted_or_to_this_host() {
+        for url in [
+            "https://ampcode.com",
+            "http://127.0.0.1:80",
+            "http://[::1]:80",
+            "http://localhost",
+        ] {
+            assert!(private_url(url), "{url}");
+        }
+        for url in [
+            "http://ampcode.com",
+            "http://127.0.0.1.example",
+            "ampcode.com",
+            "",
+        ] {
+            assert!(!private_url(url), "{url}");
+        }
     }
 
     #[test]

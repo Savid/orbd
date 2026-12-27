@@ -754,6 +754,10 @@ message OrbInfo {
   string backend_id = 19;
   // The orb's agent is an overflow agent.
   bool overflow_agent = 20;
+  // Whether the orb's thread is archived in Amp. Unset when that is not known: the
+  // coordinator has no Amp API token, Amp has not answered lately, the token may not
+  // read the thread, or the orb is not asleep or has a job.
+  optional bool thread_archived = 21;
 }
 
 message DiskUse {
@@ -801,6 +805,10 @@ message OrbRequest {
 
 message ListOrbsResponse {
   repeated OrbInfo orbs = 1;
+  // The coordinator asks Amp which threads are archived (`amp_api_token_file`).
+  bool checks_threads = 2;
+  // Why its last check failed; empty if it did not.
+  string threads_error = 3;
 }
 
 message GetOrbRequest {

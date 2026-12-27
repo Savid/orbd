@@ -556,12 +556,12 @@ async fn cli_version(spec: &ChildSpec) -> Option<String> {
     }
 }
 
-fn read_token(path: &Path) -> anyhow::Result<SecretString> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("read provider token {}", path.display()))?;
+pub(crate) fn read_token(path: &Path) -> anyhow::Result<SecretString> {
+    let raw =
+        std::fs::read_to_string(path).with_context(|| format!("read token {}", path.display()))?;
     let t = raw.trim();
     if t.is_empty() {
-        return Err(anyhow!("provider token file {} is empty", path.display()));
+        return Err(anyhow!("token file {} is empty", path.display()));
     }
     Ok(SecretString::from(t.to_owned()))
 }

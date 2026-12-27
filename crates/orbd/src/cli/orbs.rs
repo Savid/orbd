@@ -13,6 +13,10 @@ pub struct OrbJson {
     pub amp_orb_id: String,
     /// Amp thread of the orb (`T-<uuid>`).
     pub thread_id: String,
+    /// Whether that thread is archived in Amp. Null when not known: the coordinator has
+    /// no `amp_api_token_file`, Amp has not answered lately, the token may not read the
+    /// thread, or the orb is not asleep or has a job.
+    pub thread_archived: Option<bool>,
     /// Internal id: the orb's directory on its agent (`<state_dir>/orbs/<orb_id>`).
     pub orb_id: String,
     /// running, asleep, stopped, uncreated, deleting (a delete started and has not
@@ -143,7 +147,8 @@ fn command(c: &pb::OrbCommand) -> CommandJson {
 
 pub fn thread_id(amp_orb_id: &str) -> String {
     match amp_orb_id.strip_prefix("amp-") {
-        Some(rest) => format!("T-{rest}"),
+        // `amp-<uuid>-tools` is the sandbox of the same thread's agent tools.
+        Some(rest) => format!("T-{}", rest.strip_suffix("-tools").unwrap_or(rest)),
         None => String::new(),
     }
 }
@@ -158,6 +163,7 @@ impl OrbJson {
         Self {
             amp_orb_id: o.amp_orb_id.clone(),
             thread_id: thread_id(&o.amp_orb_id),
+            thread_archived: o.thread_archived,
             orb_id: o.orb_id.clone(),
             state: o.state.clone(),
             stable_state: stable,
@@ -208,6 +214,11 @@ impl OrbJson {
 
     pub fn asleep(&self) -> bool {
         matches!(self.state.as_str(), "asleep" | "stopped")
+    }
+
+    /// Asleep, and its thread is known to be archived.
+    pub fn archived(&self) -> bool {
+        self.asleep() && self.thread_archived == Some(true)
     }
 
     pub fn blocked_by(&self, code: &str) -> bool {
@@ -299,6 +310,9 @@ impl OrbJson {
         if self.queued_requests > 0 {
             n.push(format!("{} queued", self.queued_requests));
         }
+        if self.archived() {
+            n.push("thread archived".into());
+        }
         if self.disk_archived {
             n.push("disk archived".into());
         }
@@ -313,24 +327,34 @@ pub struct ListFilter {
     pub state: Option<String>,
     /// Asleep or stopped for at least this long.
     pub asleep_for: Option<Duration>,
+    /// Only asleep or stopped orbs whose thread is known to be archived.
+    pub archived: bool,
     /// Only orbs named by a problem of `orbd status` of severity warning or error.
     pub problems: bool,
 }
 
-pub async fn fetch(socket: &Path) -> Result<Vec<pb::OrbInfo>, CliError> {
+pub async fn fetch(socket: &Path) -> Result<pb::ListOrbsResponse, CliError> {
     Ok(orbs_client(socket)
         .await?
         .list_orbs(pb::ListOrbsRequest {})
         .await
         .map_err(|s| CliError::from_status(&s, Some("listing orbs")))?
-        .into_inner()
-        .orbs)
+        .into_inner())
 }
 
 pub async fn list(socket: &Path, f: &ListFilter, json: bool) -> Result<String, CliError> {
     let now = unix_ms_now();
-    let all: Vec<OrbJson> = fetch(socket)
-        .await?
+    let listed = fetch(socket).await?;
+    if f.archived && !listed.checks_threads {
+        return Err(CliError::new(
+            Exit::Usage,
+            "the coordinator does not know which threads are archived",
+        )
+        .hint("set `amp_api_token_file` in its configuration"));
+    }
+    let threads_error = Some(listed.threads_error).filter(|e| !e.is_empty());
+    let all: Vec<OrbJson> = listed
+        .orbs
         .iter()
         .map(|o| OrbJson::from_pb(o, now))
         .collect();
@@ -348,6 +372,7 @@ pub async fn list(socket: &Path, f: &ListFilter, json: bool) -> Result<String, C
     } else {
         None
     };
+    let mut unknown = 0;
     let orbs: Vec<OrbJson> = all
         .into_iter()
         .filter(|o| f.agent.as_ref().is_none_or(|a| o.host() == a))
@@ -361,20 +386,37 @@ pub async fn list(socket: &Path, f: &ListFilter, json: bool) -> Result<String, C
                 .is_none_or(|d| o.asleep() && o.state_for_secs >= d.as_secs())
         })
         .filter(|o| named.as_ref().is_none_or(|n| n.contains(&o.amp_orb_id)))
+        .filter(|o| {
+            unknown += usize::from(o.asleep() && o.thread_archived.is_none());
+            !f.archived || o.archived()
+        })
         .collect();
     if json {
         #[derive(Serialize)]
         struct Out {
             now_unix_ms: u64,
+            /// Why the coordinator's last check for archived threads failed; null if it
+            /// did not, or makes none.
+            threads_error: Option<String>,
             orbs: Vec<OrbJson>,
         }
         return Ok(to_json(&Out {
             now_unix_ms: now,
+            threads_error,
             orbs,
         }));
     }
+    // An empty or short list must not read as "nothing else is archived".
+    let mut note = String::new();
+    if f.archived && unknown > 0 {
+        note = format!("not known for {unknown} other asleep orbs");
+        if let Some(e) = threads_error {
+            note.push_str(&format!(" (the last check failed: {e})"));
+        }
+        note.push('\n');
+    }
     if orbs.is_empty() {
-        return Ok("no orbs\n".into());
+        return Ok(format!("no orbs\n{note}"));
     }
     let rows: Vec<Vec<String>> = orbs
         .iter()
@@ -392,12 +434,13 @@ pub async fn list(socket: &Path, f: &ListFilter, json: bool) -> Result<String, C
             ]
         })
         .collect();
-    Ok(table(
+    let table = table(
         &[
             "ORB", "STATE", "FOR", "AGENT", "TYPE", "ARCH", "DISK", "CKPT", "NOTE",
         ],
         &rows,
-    ))
+    );
+    Ok(table + &note)
 }
 
 #[derive(Serialize)]
@@ -471,7 +514,14 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
     let mut out = String::new();
     let mut kv = |k: &str, v: String| out.push_str(&format!("  {k:<11} {v}\n"));
     let ago = |t: u64| age(now.saturating_sub(t));
-    kv("thread", o.thread_id.clone());
+    kv(
+        "thread",
+        match o.thread_archived {
+            Some(true) => format!("{} (archived)", o.thread_id),
+            Some(false) => format!("{} (not archived)", o.thread_id),
+            None => o.thread_id.clone(),
+        },
+    );
     kv(
         "orb id",
         format!("{} (its directory on the agent)", o.orb_id),
@@ -704,7 +754,12 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
             age(t)
         ));
     }
-    if o.asleep() && o.state_for_secs >= 3 * 86_400 {
+    if o.archived() {
+        h.push(format!(
+            "its thread is archived: `orbd orb delete {id}` (once asleep an hour) frees {}. Its files go with it, uncommitted and unpushed work too",
+            o.disk_allocated_bytes.map_or("its disk".into(), gib)
+        ));
+    } else if o.asleep() && o.thread_archived.is_none() && o.state_for_secs >= 3 * 86_400 {
         h.push(format!(
             "asleep for {}: if its thread is archived, `orbd orb delete {id}` frees {}",
             age(o.state_for_secs * 1000),

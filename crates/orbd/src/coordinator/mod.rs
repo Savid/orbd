@@ -197,6 +197,15 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     );
     core.recover().await.context("recovering commands")?;
 
+    let threads = match &config.amp_api_token_file {
+        Some(f) => Some(crate::amp::threads::spawn(
+            &config.amp_url,
+            f.clone(),
+            db_for_admin.clone(),
+            shutdown.clone(),
+        )?),
+        None => None,
+    };
     let core_task = tokio::spawn(core.run(core_rx, shutdown.clone()));
     let socket = config.dispatch_socket();
     let orbs = orbd_proto::control::v1::orbs_server::OrbsServer::new(orbs::OrbsService {
@@ -204,6 +213,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         db: db_for_admin,
         backends: backends_for_admin,
         policy,
+        threads,
     });
     // The admin socket first: once the dispatch socket exists, both accept.
     let admin = serve_unix(

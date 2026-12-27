@@ -1185,7 +1185,7 @@ pub fn running_reservations(c: &Connection) -> Result<std::collections::HashMap<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn fleet(agent: &str) -> Location {
@@ -1197,7 +1197,7 @@ mod tests {
 
     /// An orb on agent-a, recorded `state` by its generation 5 command at
     /// `observed_at`.
-    fn orb(c: &Connection, state: &OrbState, observed_at: u64) -> OrbId {
+    pub(crate) fn orb(c: &Connection, state: &OrbState, observed_at: u64) -> OrbId {
         let id = OrbId::generate();
         let spec = OrbSpec {
             template: SpecTemplate {

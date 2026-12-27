@@ -188,7 +188,13 @@ Problem kinds (stable; `kind` in --json), worst first:
   agent_disk_low      asleep orbs active lately would be refused disk on wake
   orb_undriven        an orb runs with no spawn or pause from Amp for a day (Amp never
                       pauses the orb of a deleted thread)
-  orbs_idle           orbs asleep for --idle-days or more (cleanup candidates)";
+  thread_checks_failing
+                      Amp did not say which threads are archived (only with
+                      amp_api_token_file)
+  orbs_archived       asleep orbs of archived threads (cleanup candidates; only with
+                      amp_api_token_file)
+  orbs_idle           orbs asleep for --idle-days or more, where Amp has not said whether
+                      their thread is archived (cleanup candidates)";
 
 /// Something that needs attention. `kind` is stable (see [`PROBLEM_KINDS_HELP`]).
 #[derive(Clone, Debug, Serialize)]
@@ -316,8 +322,12 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
             .filter(|o| o.asleep())
             .filter_map(|o| o.disk_allocated_bytes)
             .sum();
+        let filter = match on.iter().any(|o| o.archived()) {
+            true => "--archived".to_owned(),
+            false => format!("--asleep-days {days}"),
+        };
         let disk_hint = format!(
-            "delete orbs of archived threads: `orbd orb list --agent {id} --asleep-days {days}` ({} held by asleep orbs there)",
+            "delete orbs of archived threads: `orbd orb list --agent {id} {filter}` ({} held by asleep orbs there)",
             gib(idle_bytes)
         );
         if let (Some(free), Some(reserve)) = (a.disk_free_bytes, a.disk_reserve_bytes)
@@ -498,27 +508,43 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
         }
     }
 
+    let archived: Vec<&OrbJson> = orbs.iter().filter(|o| o.archived()).collect();
+    if !archived.is_empty() {
+        let bytes: u64 = archived.iter().filter_map(|o| o.disk_allocated_bytes).sum();
+        let mut p = Problem::new(
+            Severity::Info,
+            "orbs_archived",
+            format!(
+                "{} asleep orbs of archived threads hold {} on disk ({})",
+                archived.len(),
+                gib(bytes),
+                per_host(&archived)
+            ),
+        )
+        .orbs(archived.iter().map(|o| o.amp_orb_id.as_str()))
+        .hint(
+            "`orbd orb list --archived`; `orbd orb delete <id>` deletes one, uncommitted and unpushed work too"
+                .into(),
+        );
+        p.bytes = Some(bytes);
+        out.push(p);
+    }
+
+    // Those of archived threads are named above; those of open ones are in use.
     let idle: Vec<&OrbJson> = orbs
         .iter()
-        .filter(|o| o.asleep() && o.state_for_secs * 1000 >= idle_ms)
+        .filter(|o| o.asleep() && o.thread_archived.is_none() && o.state_for_secs * 1000 >= idle_ms)
         .collect();
     if !idle.is_empty() {
-        let mut per: BTreeMap<&str, u32> = BTreeMap::new();
-        for o in &idle {
-            *per.entry(o.host()).or_default() += 1;
-        }
         let bytes: u64 = idle.iter().filter_map(|o| o.disk_allocated_bytes).sum();
         let mut p = Problem::new(
             Severity::Info,
             "orbs_idle",
             format!(
-                "{} orbs asleep for {days}d or more hold {} on disk ({}); Amp never deletes the orbs of archived threads",
+                "{} orbs asleep for {days}d or more hold {} on disk ({}); archiving a thread does not delete its orb",
                 idle.len(),
                 gib(bytes),
-                per.iter()
-                    .map(|(a, n)| format!("{a}: {n}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                per_host(&idle)
             ),
         )
         .orbs(idle.iter().map(|o| o.amp_orb_id.as_str()))
@@ -530,6 +556,16 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
     }
     out.sort_by_key(|p| p.severity);
     out
+}
+
+/// `agent-1: 2, agent-2: 1`: how many of `orbs` each host holds.
+fn per_host(orbs: &[&OrbJson]) -> String {
+    let mut per: BTreeMap<&str, u32> = BTreeMap::new();
+    for o in orbs {
+        *per.entry(o.host()).or_default() += 1;
+    }
+    let each: Vec<String> = per.iter().map(|(a, n)| format!("{a}: {n}")).collect();
+    each.join(", ")
 }
 
 fn counts(orbs: &[OrbJson]) -> OrbCounts {
@@ -552,12 +588,27 @@ fn counts(orbs: &[OrbJson]) -> OrbCounts {
 pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String, bool), CliError> {
     let now = unix_ms_now();
     let agents = agents(socket).await?;
-    let orbs: Vec<OrbJson> = fetch(socket)
-        .await?
+    let listed = fetch(socket).await?;
+    let orbs: Vec<OrbJson> = listed
+        .orbs
         .iter()
         .map(|o| OrbJson::from_pb(o, now))
         .collect();
-    let problems = problems(&agents, &orbs, t, now);
+    let mut problems = problems(&agents, &orbs, t, now);
+    if !listed.threads_error.is_empty() {
+        problems.push(
+            Problem::new(
+                Severity::Warning,
+                "thread_checks_failing",
+                format!(
+                    "could not check which threads are archived: {}",
+                    listed.threads_error
+                ),
+            )
+            .hint("checked again every 15 minutes; see `amp_api_token_file`".into()),
+        );
+        problems.sort_by_key(|p| p.severity);
+    }
     let healthy = !problems.iter().any(|p| p.severity == Severity::Error);
     if json {
         #[derive(Serialize)]
@@ -672,6 +723,7 @@ mod tests {
         OrbJson {
             amp_orb_id: id.into(),
             thread_id: String::new(),
+            thread_archived: None,
             orb_id: String::new(),
             state: state.into(),
             stable_state: state.into(),
@@ -821,6 +873,27 @@ mod tests {
                 (Severity::Info, "orbs_idle", vec!["amp-old", "amp-stale"]),
             ]
         );
+        // Known archived: named as such however short its sleep, and not as idle too.
+        let mut orbs = orbs;
+        orbs[2].thread_archived = Some(true);
+        orbs[3].thread_archived = Some(true);
+        let archived = problems(&agents, &orbs, Thresholds::default(), NOW);
+        let info: Vec<_> = kinds(&archived).split_off(archived.len() - 2);
+        assert_eq!(
+            info,
+            [
+                (
+                    Severity::Info,
+                    "orbs_archived",
+                    vec!["amp-old", "amp-recent"]
+                ),
+                (Severity::Info, "orbs_idle", vec!["amp-stale"]),
+            ]
+        );
+        // Known to be in use: no candidate for cleanup.
+        orbs[4].thread_archived = Some(false);
+        let open = problems(&agents, &orbs, Thresholds::default(), NOW);
+        assert!(open.iter().all(|p| p.kind != "orbs_idle"), "{open:?}");
         let undriven = got.iter().find(|p| p.kind == "orb_undriven").unwrap();
         assert!(undriven.message.contains("for 2d"), "{}", undriven.message);
         assert!(undriven.hint.as_ref().unwrap().contains("delete --force"));

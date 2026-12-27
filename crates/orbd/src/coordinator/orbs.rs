@@ -30,6 +30,8 @@ pub struct OrbsService {
     pub(super) db: Db,
     pub(super) backends: HashMap<BackendId, Arc<dyn ComputeBackend>>,
     pub(super) policy: Policy,
+    /// Which threads are archived, when the coordinator asks Amp.
+    pub(super) threads: Option<crate::amp::threads::Threads>,
 }
 
 /// Commands read per orb for its failures and its open command.
@@ -71,7 +73,15 @@ impl Orbs for OrbsService {
         let orbs = self.live().await?;
         let snap = self.snapshot(&orbs, RECENT_COMMANDS).await?;
         let orbs = self.infos(&snap, &orbs).await;
-        Ok(Response::new(pb::ListOrbsResponse { orbs }))
+        Ok(Response::new(pb::ListOrbsResponse {
+            orbs,
+            checks_threads: self.threads.is_some(),
+            threads_error: self
+                .threads
+                .as_ref()
+                .and_then(|t| t.error())
+                .unwrap_or_default(),
+        }))
     }
 
     async fn get_orb(
@@ -479,6 +489,12 @@ impl OrbsService {
                         && q.amp_orb_id == orb.identity.amp_orb_id
                 })
                 .count() as u32;
+            // A job for the orb means its thread is in use, whatever Amp said before.
+            let thread_archived = self
+                .threads
+                .as_ref()
+                .filter(|_| open_command.is_none() && queued_requests == 0)
+                .and_then(|t| t.archived(orb));
             let tmpl = &orb.spec.template;
             let (agent_id, backend_id) = match &orb.location {
                 Location::Fleet { agent_id, .. } => (agent_id.to_string(), String::new()),
@@ -519,6 +535,7 @@ impl OrbsService {
                 },
                 backend_id,
                 overflow_agent: matches!(host, Some(Ok(c)) if c.overflow),
+                thread_archived,
             });
         }
         out
