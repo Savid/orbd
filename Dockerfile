@@ -17,10 +17,10 @@ RUN curl -fsSL -o /umoci https://github.com/opencontainers/umoci/releases/downlo
     && chmod 0755 /umoci
 # Firecracker (release binary only; no jailer). A new build means sleeping Firecracker
 # orbs cold-boot once: checkpoints restore only on the exact binary.
-RUN curl -fsSL -o /tmp/fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz \
-    && echo "06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558  /tmp/fc.tgz" | sha256sum -c \
+RUN curl -fsSL -o /tmp/fc.tgz https://github.com/firecracker-microvm/firecracker/releases/download/v1.19.0/firecracker-v1.19.0-x86_64.tgz \
+    && echo "400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a  /tmp/fc.tgz" | sha256sum -c \
     && tar -xzf /tmp/fc.tgz -C /tmp \
-    && install -m 0755 /tmp/release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64 /firecracker
+    && install -m 0755 /tmp/release-v1.19.0-x86_64/firecracker-v1.19.0-x86_64 /firecracker
 # Amp CLI as baked in; the coordinator runs `amp update` at startup and every 6 h.
 # Empty AMP_VERSION means the current release.
 ARG TARGETARCH

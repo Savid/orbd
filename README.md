@@ -535,7 +535,7 @@ raise it too, e.g. a drop-in `/etc/systemd/system/docker.service.d/orbd.conf` wi
 `[Service]` and `TimeoutStopSec=360`. Orb disk sizes must be at least Amp's image
 (~5 GiB).
 
-The image ships QEMU 11.1 (Debian 13 backports), Firecracker 1.17 and orbd's Linux 7.3
+The image ships QEMU 11.1 (Debian 13 backports), Firecracker 1.19 and orbd's Linux 7.3
 guest kernel; an agent run outside it needs QEMU 9.0 or newer, `ip` and `nft`, `zstd`
 (for archived disks), and Firecracker as `firecracker` on its `PATH` (`orbd doctor`
 checks). Orb types without

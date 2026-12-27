@@ -1,4 +1,4 @@
-//! Typed client for the parts of Firecracker's API (v1.17 OpenAPI spec) orbd uses:
+//! Typed client for the parts of Firecracker's API (v1.19 OpenAPI spec) orbd uses:
 //! HTTP/1.1 over the VMM's unix socket, one connection per request.
 //!
 //! Firecracker runs API requests one at a time: a request waits behind an executing

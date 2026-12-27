@@ -1058,9 +1058,10 @@ impl FirecrackerRuntime {
 
     /// Pauses the vCPUs with no guest I/O instruction left half done.
     ///
-    /// Firecracker 1.17 can acknowledge a pause from a vCPU that handled an MMIO or port
-    /// I/O exit but did not re-enter KVM to finish the instruction (fixed upstream by
-    /// firecracker#6254, unreleased). A snapshot taken then runs that instruction again
+    /// Firecracker before 1.19 (firecracker#6254) can acknowledge a pause from a vCPU that
+    /// handled an MMIO or port I/O exit but did not re-enter KVM to finish the
+    /// instruction. The image has 1.19, where the first pause always does; agents outside
+    /// it may run an older one. A snapshot taken then runs that instruction again
     /// on restore: a written console byte repeats, and a repeated read of the UART's
     /// interrupt register loses the transmit interrupt the first read consumed, so the
     /// guest's serial console never prints again. Firecracker logs each such vCPU;
@@ -1859,7 +1860,7 @@ impl Runtime for FirecrackerRuntime {
     }
 }
 
-/// `firecracker --version`'s first line, e.g. `Firecracker v1.17.0`.
+/// `firecracker --version`'s first line, e.g. `Firecracker v1.19.0`.
 fn version(path: &Path) -> Result<String, String> {
     let out = std::process::Command::new(path)
         .arg("--version")
