@@ -15,7 +15,7 @@ use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::agent_control_client::AgentControlClient;
 use secrecy::SecretString;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -62,15 +62,24 @@ pub(super) fn orb_report_event(row: &db::OrbRow) -> pb::AgentEvent {
 
 // --- connection loop --------------------------------------------------------
 
+/// A session that lasts this long was a good one.
+const SESSION_LASTS: Duration = Duration::from_secs(10);
+
 pub(super) async fn run_loop(sh: &Arc<Shared>) {
     let mut attempt: u32 = 0;
     let mut first = true;
+    let mut since = None;
     while !sh.shutdown.is_cancelled() {
         if !first {
             metrics::counter!("orbd_agent_reconnects_total").increment(1);
         }
         first = false;
-        match connect_once(sh, &mut attempt).await {
+        let ended = connect_once(sh, &mut since).await;
+        // One that ends as soon as it begins would otherwise be tried again at once, forever.
+        if since.take().is_some_and(|t| t.elapsed() > SESSION_LASTS) {
+            attempt = 0;
+        }
+        match ended {
             Ok(()) => {}
             Err(e) => tracing::warn!(
                 coordinator = %sh.identity.coordinator_url,
@@ -94,15 +103,20 @@ pub(super) async fn run_loop(sh: &Arc<Shared>) {
 
 async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     let project_snapshot_keys = sh.db.call(|c| db::list_project_snapshots(c)).await?;
-    let mut runtimes: Vec<_> = sh.runtimes.values().map(|r| r.capabilities()).collect();
-    runtimes.sort_by_key(|c| c.kind.as_str());
+    let highest_epoch = sh.db.call(|c| db::highest_epoch(c)).await?;
+    let mut runtimes: Vec<_> = sh
+        .runtimes
+        .values()
+        .map(|r| (r.capabilities(), r.moves()))
+        .collect();
+    runtimes.sort_by_key(|(c, _)| c.kind.as_str());
     Ok(ev(pb::agent_event::Event::Hello(pb::Hello {
         agent_id: sh.identity.agent_id.0.clone(),
         boot_id: sh.boot_id.clone(),
         protocol_versions: vec![CONTROL_PROTOCOL_VERSION],
         runtimes: runtimes
             .into_iter()
-            .map(|c| pb::RuntimeInfo {
+            .map(|(c, moves)| pb::RuntimeInfo {
                 kind: pb::RuntimeKind::from(c.kind) as i32,
                 version: c.version,
                 memory_preserving_sleep: c.memory_preserving_sleep,
@@ -111,11 +125,16 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                 project_snapshots: c.project_snapshots,
                 arch: pb::Arch::from(c.arch) as i32,
                 egress_policy: c.egress_policy,
+                moves: moves.map(|restore_identity| pb::MoveSupport {
+                    format: crate::bundle::VERSION,
+                    restore_identity,
+                }),
             })
             .collect(),
         capacity: Some(sh.capacity.into()),
         project_snapshot_keys,
         overflow: sh.config.agent.overflow,
+        highest_epoch,
     })))
 }
 
@@ -194,7 +213,8 @@ fn wake_releases(sh: &Shared) -> Vec<pb::WakeRelease> {
     out
 }
 
-async fn connect_once(sh: &Arc<Shared>, attempt: &mut u32) -> anyhow::Result<()> {
+/// Runs one session; `since` is when it was established, if it was.
+async fn connect_once(sh: &Arc<Shared>, since: &mut Option<Instant>) -> anyhow::Result<()> {
     let channel = tokio::select! {
         _ = sh.shutdown.cancelled() => return Ok(()),
         c = sh.identity.mtls_channel() => c?,
@@ -223,7 +243,7 @@ async fn connect_once(sh: &Arc<Shared>, attempt: &mut u32) -> anyhow::Result<()>
     if !sh.db.call(move |c| db::observe_epoch(c, epoch)).await? {
         anyhow::bail!("coordinator epoch {epoch} is stale");
     }
-    *attempt = 0;
+    *since = Some(Instant::now());
     tracing::info!(session_id = %welcome.session_id, epoch, "control session established");
 
     let kill = sh.shutdown.child_token();
@@ -278,8 +298,10 @@ async fn session_loop(
     kill: &CancellationToken,
 ) -> anyhow::Result<()> {
     for r in sh.db.call(|c| db::list_unacked(c)).await? {
-        sh.send_control(completed_event(&r.command.key(), &outcome_of(&r)));
+        sh.send_control_wait(completed_event(&r.command.key(), &outcome_of(&r)))
+            .await;
     }
+    super::moves::reports(sh, None).await?;
     let mut tick = tokio::time::interval(Duration::from_millis(heartbeat_ms.max(50)));
     loop {
         tokio::select! {
@@ -304,6 +326,7 @@ async fn handle_event(sh: &Arc<Shared>, m: pb::CoordinatorEvent) -> anyhow::Resu
         Some(E::Command(d)) => handle_delivery(sh, d).await?,
         Some(E::Cancel(c)) => handle_cancel(sh, c).await?,
         Some(E::Reconcile(r)) => handle_reconcile(sh, r).await?,
+        Some(E::Move(m)) => super::moves::handle(sh, m).await?,
         Some(E::Ack(a)) => {
             if let Some(key) = a.key.as_ref().and_then(|k| CommandKey::try_from(k).ok()) {
                 let op = key.operation_id;
@@ -348,8 +371,12 @@ fn parse_delivery(sh: &Shared, d: &pb::CommandDelivery) -> Result<Parsed, (Failu
             "this agent has no runtime for the orb's execution target".into(),
         ));
     };
-    if let Some(why) = refused_by_policy(&sh.config.agent, &runtime.capabilities(), &command, &orb)
-    {
+    if let Some(why) = refused_by_policy(
+        &sh.config.agent,
+        &runtime.capabilities(),
+        &command.action,
+        &orb,
+    ) {
         return Err((FailureCode::UnsupportedCapability, why.into()));
     }
     let env = PermittedGuestEnv(
@@ -367,17 +394,18 @@ fn parse_delivery(sh: &Shared, d: &pb::CommandDelivery) -> Result<Parsed, (Failu
     Ok(Parsed { command, orb, env })
 }
 
-/// Why this agent's own settings or its orb's runtime (`caps`) refuse `command`,
+/// Why this agent's own settings or its orb's runtime (`caps`) refuse a command to do
+/// `action`,
 /// whatever the coordinator decided (it may be wrong or compromised). Pauses and deletes
 /// are never refused, so orbs created before a setting changed can still be put to sleep
 /// and removed.
-fn refused_by_policy(
+pub(super) fn refused_by_policy(
     agent: &crate::config::agent::AgentSection,
     caps: &crate::runtime::RuntimeCapabilities,
-    command: &crate::model::Command,
+    action: &crate::model::Action,
     orb: &OrbDefinition,
 ) -> Option<&'static str> {
-    let spawn = matches!(command.action, crate::model::Action::Spawn);
+    let spawn = matches!(action, crate::model::Action::Spawn);
     if spawn && agent.refuse_nested_kvm && crate::runtime::needs_nested_kvm(orb) {
         return Some(crate::runtime::NESTED_KVM_REFUSED);
     }
@@ -455,6 +483,7 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
     let new = NewReceipt {
         command: p.command,
         orb: p.orb,
+        orb_exists: d.orb_exists,
         sealed_env,
         work_deadline_unix_ms: work,
         cleanup_deadline_unix_ms: cleanup,
@@ -469,6 +498,8 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
     {
         Decision::Rejected(f) => {
             sh.send_control(rejected_event(key.into(), f.code, f.message));
+            // Maybe because it is not this agent's now, which the coordinator should know.
+            super::moves::reports(sh, Some(orb_id)).await?;
         }
         Decision::Replay(r) => {
             sh.send_control(accepted_event(key.into()));
@@ -612,6 +643,13 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
                 }
                 rows.extend(listed.into_iter().take(RECONCILE_PAGE));
             }
+            // That it is deleted here says nothing of an orb that went to another agent.
+            let mut away = Vec::new();
+            for r in &rows {
+                away.push(db::moved_away(c, r.orb_id)?);
+            }
+            let mut away = away.into_iter();
+            rows.retain(|_| !away.next().expect("one each"));
             Ok((reports, rows, next))
         })
         .await?;
@@ -729,16 +767,18 @@ mod tests {
         let plain = orb(NestedKvmRequirement::NotRequired);
         let spawn = |o: &OrbDefinition| command(o, Action::Spawn);
         assert_eq!(
-            refused_by_policy(&off, &caps(true), &spawn(&kvm), &kvm),
+            refused_by_policy(&off, &caps(true), &spawn(&kvm).action, &kvm),
             Some(crate::runtime::NESTED_KVM_REFUSED)
         );
-        assert!(refused_by_policy(&off, &caps(true), &spawn(&preserved), &preserved).is_some());
+        assert!(
+            refused_by_policy(&off, &caps(true), &spawn(&preserved).action, &preserved).is_some()
+        );
         assert_eq!(
-            refused_by_policy(&off, &caps(true), &spawn(&plain), &plain),
+            refused_by_policy(&off, &caps(true), &spawn(&plain).action, &plain),
             None
         );
         assert_eq!(
-            refused_by_policy(&on, &caps(true), &spawn(&kvm), &kvm),
+            refused_by_policy(&on, &caps(true), &spawn(&kvm).action, &kvm),
             None
         );
         for action in [
@@ -748,7 +788,12 @@ mod tests {
             },
         ] {
             assert_eq!(
-                refused_by_policy(&off, &caps(true), &command(&kvm, action.clone()), &kvm),
+                refused_by_policy(
+                    &off,
+                    &caps(true),
+                    &command(&kvm, action.clone()).action,
+                    &kvm
+                ),
                 None,
                 "{action:?}"
             );
@@ -769,11 +814,11 @@ mod tests {
         restricted.spec_digest = restricted.spec.digest();
         let spawn = command(&restricted, Action::Spawn);
         assert_eq!(
-            refused_by_policy(&agent, &caps(false), &spawn, &restricted),
+            refused_by_policy(&agent, &caps(false), &spawn.action, &restricted),
             Some(crate::runtime::EGRESS_REFUSED)
         );
         assert_eq!(
-            refused_by_policy(&agent, &caps(true), &spawn, &restricted),
+            refused_by_policy(&agent, &caps(true), &spawn.action, &restricted),
             None
         );
         for action in [
@@ -784,7 +829,7 @@ mod tests {
         ] {
             let c = command(&restricted, action);
             assert_eq!(
-                refused_by_policy(&agent, &caps(false), &c, &restricted),
+                refused_by_policy(&agent, &caps(false), &c.action, &restricted),
                 None
             );
         }
@@ -799,7 +844,10 @@ mod tests {
         plain.egress = Some(edited);
         assert_eq!(plain.egress_policy(), None);
         let p = command(&plain, Action::Spawn);
-        assert_eq!(refused_by_policy(&agent, &caps(false), &p, &plain), None);
+        assert_eq!(
+            refused_by_policy(&agent, &caps(false), &p.action, &plain),
+            None
+        );
         // The spec's policy is part of its digest; an unrestricted spec's digest is as
         // before the field existed.
         let mut json = serde_json::to_value(&plain.spec).unwrap();

@@ -282,7 +282,14 @@ image then feeds root-run tar and ext4 tooling on every agent. An agent with
 `images.builder` (macOS) builds in that container instead.
 
 `orbd agent list` and `orbd agent remove <id>`
-manage agents; a removed agent's orbs stay on it, unavailable. `orbd agent list` shows
+manage agents. Removing one is for good: it can never connect again. It is therefore refused
+while orbs that are not deleted are recorded on the agent, it has the only copy of one that is
+being moved, or agents say that it has one; also while it is not known what it has, because it
+has not connected since the coordinator started or the database is from a backup. It lists
+them, and which of them `orbd orb move <orb> --to <agent>` (below) can still move off it (both
+agents must be connected for that). An agent that is dead for good is removed with `--force`:
+its orbs stay recorded on it, and no job for them works any more, a delete neither. Either way
+it says what becomes of unfinished moves. `orbd agent list` shows
 each agent's orbs, its reservations against its capacity, and its disk: free, allocated
 by orbd, reserved and limit (also exported as `orbd_agent_disk_*_bytes` and
 `orbd_reserved_disk_bytes`).
@@ -291,10 +298,10 @@ A new orb goes to the agent with the most room that fits it: the most of whichev
 memory (capacity less running orbs) and its disk (free space less the reserve and running
 orbs' headroom) is scarcer, each as a share of the agent's own. Memory alone would send
 every new orb to the agent with the most free memory however full its disk, and orbs
-never move between agents. An agent started with
+move between agents only when told to (`orbd orb move`). An agent started with
 `ORBD_OVERFLOW=true`, e.g. on a laptop or a workstation that is not always on, gets one only
-when no other agent fits it, since an orb stays on the agent it was created on and cannot
-wake while that host is off. `orbd agent list` marks such agents `(overflow)`.
+when no other agent fits it, since an orb stays on its agent and cannot wake while that
+host is off. `orbd agent list` marks such agents `(overflow)`.
 
 Orbs asleep or stopped on an agent can wake only there, so a new orb, which can go
 anywhere, prefers an agent that still has room to wake the largest of the orbs that went
@@ -353,10 +360,10 @@ To see what needs attention, run on the coordinator (e.g. `docker exec orbd orbd
   `T-<uuid>`): whether it would wake now, its failures since its last success, its latest
   commands and Amp requests, and next steps.
 
-These, `orbd agent list` and `orbd orb pause|delete` (which take an Amp id or thread id,
+These, `orbd agent list` and `orbd orb pause|move|delete|locate|delete-copy` (which take an Amp id or thread id,
 never a prefix) take `--json` for one JSON object on stdout, for scripts and coding
 agents: fields are only added, and errors go to stderr as one JSON object. They exit 1
-when a pause or delete ran and failed or its outcome is unknown, 2 for bad arguments, 3
+when a pause, move or delete ran and failed or its outcome is unknown, 2 for bad arguments, 3
 for an unknown orb, 4 when refused (nothing was done) and 5 when the coordinator or the
 orb's host is unreachable. `orbd orb list` without `--json` is a table now; scripts
 should use `--json`.
@@ -471,6 +478,109 @@ replaced without listing the old one in `retired_token_files`, is never paused b
 and `orbd orb delete --force <amp orb id>` deletes it whatever it is doing, stopping it
 first if it runs. Both queue behind any job Amp has for the orb; a forced delete loses
 the orb's files and processes even if its thread is in use.
+
+`orbd orb move <amp orb id> --to <agent>` moves an orb that is asleep or stopped to another
+agent, e.g. off one that has no room to wake it, and returns once it is there:
+
+- Only `firecracker` orbs, between agents of one architecture that both run an orbd that can
+  move orbs. It is refused, with nothing changed, for a running orb (pause it first), one
+  that is faulted, being deleted or has a job, and when the other agent is away, short of
+  disk, too small for the orb, or does not allow its image or egress policy.
+- The disk always moves (an archived one as it is, but the other agent must have room for all
+  of the disk). The memory checkpoint moves only to an
+  agent that can restore it: the same Firecracker, host kernel release, CPU model, stepping,
+  microcode and flags, and the same state and run directories. To any other, the orb's processes would be lost: the move is
+  refused, saying so, unless you pass `--lose-processes`. A sleep held in RAM is written to
+  disk first.
+- The orb's old agent keeps it until the other one has all of it, checked and on disk. A
+  failure of either agent, the coordinator or the network before then leaves the orb where
+  it was; after then the move is finished as soon as they are back.
+- A job from Amp for the orb cancels a move that is still copying, and the orb wakes where
+  it was. In the short moment after the copy, the job waits and the orb wakes on its new
+  agent. Two waits are longer: a sleep held in RAM that is just being written to disk wakes
+  when that is done, and after a restart of the coordinator during a copy the orb waits until
+  its other agent has thrown away what it got. If that agent is gone for good, `--cancel
+  --old-copy` (below) ends the wait.
+- The data goes through the coordinator, compressed, over connections of its own, at idle
+  CPU and I/O priority and at most `ORBD_MOVE_MIB_S` per agent (default 80, two thirds of a
+  1 Gb/s link; 0: no limit): about a minute per 5 GB of data that does not compress. A copy
+  slower than 256 KiB/s on average is given up. At most 4 orbs are copied at a time.
+- The command says how far it is, and whether the orb could wake on its new agent now. It
+  returns soon after the copy even if the new agent does not answer: `committed; waiting for
+  <agent>`. `orbd orb show` has the phase, bytes, age, last error and next try of a move, and
+  `orbd status` lists those that are stuck.
+- `orbd orb move <amp orb id> --cancel` gives a move up. One that is committed goes back only
+  after the new agent has confirmed that it threw its copy away, and no longer once the orb
+  is there. The old agent must be there and still have its copy, or nothing is changed. While the
+  new agent is away, or keeps failing, `--old-copy` as well goes back without
+  asking it; should the orb have run there, that work is lost.
+- An orb whose memory checkpoint may hold file writes that its disk lacks does not move
+  without it, `--lose-processes` or not: let it wake and sleep again first.
+
+The old agent deletes its copy once the new one has looked at its files and said that it has
+the orb. If the new one is removed before that, the orb goes back to the old copy, unless it was
+used since the move or the coordinator restarted: then the copy is kept, the orb gets no
+commands, and `orbd orb move <amp orb id> --cancel --old-copy` goes back to it, without what
+the orb did since. An orb goes back only once the old agent has looked and said that it still
+has the copy; once it was told to delete it, never by itself.
+
+**Trust.** A move trusts the old agent with what is in the orb, and the new one with the
+orb's secrets. An agent checks everything it receives (names, sizes, the recipe, the egress
+policy, and before a restored VM runs that its devices are those orbd gives it). But
+Firecracker reads a memory checkpoint's state file before that last check, and the CPU state in
+it could have virtualisation exposed to the orb. `ORBD_MOVE_MEMORY=refuse` on an agent closes
+that: it takes no memory from others, and their orbs move there only with `--lose-processes`.
+(`nested=0` for the host's KVM module closes the second part alone.) A hostile old agent can
+keep its copy of an orb whatever it answers, and a hostile new one can destroy the orb. An
+agent cannot get an orb that was not moved to it by saying that it has it.
+
+**Restored backups.** What an orb did is only on its agent, so these are about orbd's own databases. If
+the coordinator's or an agent's was put back from a backup, what they say of an orb may no
+longer fit. orbd then does not guess: the orb gets no commands, nothing is deleted, and
+`orbd status` says what its agent said.
+
+After you put any backup back, connect all agents first, before you use orbs that may have moved
+and before you remove an agent: each says what it has as it connects.
+
+- `orbd orb locate <amp orb id> --on <agent>` settles it. It asks every agent, prints what each
+  has of the orb, with the number of the last command it took and when it was last used, and
+  makes that agent's the orb. It wants `--force` when another agent has a newer copy or cannot
+  be asked (it is away, or its orbd is too old; agents that do not run such orbs do not count),
+  and refuses while another agent runs the orb. Start all agents first.
+- Other copies stay, unused; `orbd status` shows them. `orbd orb delete-copy <amp orb id> --on
+  <agent>` deletes one once the orb's own agent confirms that it has the orb, at least as
+  recent. If there is no copy, it says so, and it leaves files that the agent's records do not
+  explain. It wants `--force` unless the two agents or the coordinator know of the move by
+  which the orb left there: that may be the only copy.
+- An orb whose agent has nothing of it any more is not started on an empty disk. If no other
+  agent has it, `orbd orb delete --force`, or Amp's own delete, lets its thread start over. So
+  does `orbd orb delete --force` if its agent says that it moved the orb to another, once every
+  other agent that is not removed has said that it does not have it, or that it deleted it.
+  `--give-up` with it goes ahead though
+  some of them cannot be asked, or the one it went to is not known in this database: if one of
+  them has the orb, it may still run there.
+- `orbd status` says that the coordinator's database is from a backup, if agents know of a later
+  start of the coordinator, until all of them have connected. It blocks nothing but
+  `orbd agent remove`. A backup from the coordinator's last run has every start, so it is not
+  noticed: that `orbd status` says nothing proves nothing.
+- Agents refuse a coordinator that started before one they have seen, by a number (its epoch)
+  that rises with the clock: this is what keeps them from obeying two coordinators with a copy
+  of the same state directory. They also refuse one put back from a backup if its clock was
+  ahead before. `orbd status` names them. If no other coordinator runs, `orbd agent take-over`,
+  then a restart of the coordinator, has them accept it. orbd does not do so by itself, as two
+  running coordinators would then take the agents from each other in turn. An epoch more than a
+  year ahead is not a clock's: `take-over` leaves such an agent out. Its own record is wrong, or
+  the clock of the coordinator's host is wrong. Check that clock first; if it was far behind,
+  set it right and restart the coordinator. Only otherwise correct the agent's record: stop the
+  agent and run `sqlite3 agent.sqlite "UPDATE meta SET value = '0' WHERE key =
+  'controller_epoch'"` in its state directory.
+- An agent must not be put back to before its orbs last ran: that loses their work. Orbs created
+  after a backup of the coordinator are not known to it, and stay on their agents.
+- *Going back to an orbd that cannot move orbs*: first let every move finish (`orbd status`
+  and `orbd orb list` show none) and delete copies. An older agent does not know which copies
+  it set aside.
+
+orbd never moves an orb by itself.
 
 Amp never deletes project snapshots either: it reuses one for at most 72 hours, then
 names a new one. Amp takes each new snapshot from an orb that may itself have started

@@ -114,6 +114,48 @@ pub struct SnapshotLoad<'a> {
     pub resume_vm: bool,
 }
 
+/// `GET /vm/config`: what of a VM reaches the host, as far as orbd configures it.
+#[derive(Debug, Deserialize)]
+pub struct VmConfig {
+    #[serde(rename = "machine-config")]
+    pub machine: VmMachine,
+    #[serde(default)]
+    pub drives: Vec<VmDrive>,
+    #[serde(default, rename = "network-interfaces")]
+    pub nets: Vec<VmNet>,
+    #[serde(default)]
+    pub vsock: Option<VmVsock>,
+    /// Persistent memory: more files of the host.
+    #[serde(default)]
+    pub pmem: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VmMachine {
+    pub vcpu_count: u32,
+    pub mem_size_mib: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VmDrive {
+    #[serde(default)]
+    pub path_on_host: Option<PathBuf>,
+    #[serde(default)]
+    pub socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VmNet {
+    pub host_dev_name: String,
+    #[serde(default)]
+    pub guest_mac: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VmVsock {
+    pub uds_path: PathBuf,
+}
+
 impl Api {
     /// The API at `socket`, which `server_uid` (Firecracker's) must serve.
     pub fn new(socket: PathBuf, server_uid: u32) -> Self {
@@ -233,6 +275,12 @@ impl Api {
             timeout,
         )
         .await
+    }
+
+    pub async fn vm_config(&self, timeout: Duration) -> Result<VmConfig, ApiError> {
+        let bytes = self.call(Method::GET, "/vm/config", None, timeout).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| ApiError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
     }
 
     pub async fn info(&self, timeout: Duration) -> Result<InstanceInfo, ApiError> {

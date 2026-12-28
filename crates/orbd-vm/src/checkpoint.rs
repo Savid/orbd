@@ -11,9 +11,7 @@
 //! maps a memory file keeps a valid mapping after it is unlinked. What a published
 //! checkpoint may be used for (restored once or many times) is the caller's policy.
 
-use crate::fsutil::{
-    create_private_dir, fsync_dir, move_to_trash, remove_via_trash, rename_durable,
-};
+use crate::fsutil::{create_private_dir, fsync_dir, move_to_trash_as, remove, rename_durable};
 use std::path::{Path, PathBuf};
 
 /// Written last into a checkpoint in progress; its presence marks the save complete.
@@ -22,12 +20,18 @@ pub const MANIFEST: &str = "manifest.json";
 pub struct CheckpointStore {
     dir: PathBuf,
     trash: PathBuf,
+    owner: String,
 }
 
 impl CheckpointStore {
-    /// `trash` must be on the same filesystem as `dir`.
-    pub fn new(dir: PathBuf, trash: PathBuf) -> Self {
-        Self { dir, trash }
+    /// `trash` must be on the same filesystem as `dir`. What goes there is named
+    /// `<owner>-…`, so that whatever deletes all of the owner's finds it.
+    pub fn new(dir: PathBuf, trash: PathBuf, owner: String) -> Self {
+        Self { dir, trash, owner }
+    }
+
+    fn trashed(&self, path: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
+        move_to_trash_as(path, &self.trash, &format!("{}-{name}", self.owner))
     }
 
     pub fn dir(&self) -> &Path {
@@ -88,18 +92,19 @@ impl CheckpointStore {
 
     /// Removes a published checkpoint. Missing is fine.
     pub fn discard(&self, name: &str) -> std::io::Result<()> {
-        remove_via_trash(&self.published(name), &self.trash)
+        self.move_to_trash(name)?.map_or(Ok(()), |t| remove(&t))
     }
 
     /// The first step of [`discard`](Self::discard): renames a published checkpoint into
     /// the trash (one durable step) and returns its path there, or None if it is
     /// missing. Delete that with [`crate::fsutil::remove`].
     pub fn move_to_trash(&self, name: &str) -> std::io::Result<Option<PathBuf>> {
-        move_to_trash(&self.published(name), &self.trash)
+        self.trashed(&self.published(name), name)
     }
 
     /// Removes a save in progress. Missing is fine.
     pub fn discard_tmp(&self, name: &str) -> std::io::Result<()> {
-        remove_via_trash(&self.tmp(name), &self.trash)
+        let trashed = self.trashed(&self.tmp(name), name)?;
+        trashed.map_or(Ok(()), |t| remove(&t))
     }
 }

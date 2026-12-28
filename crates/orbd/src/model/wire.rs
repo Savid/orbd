@@ -589,6 +589,233 @@ impl TryFrom<&pb::CommandOutcome> for CommandOutcome {
     }
 }
 
+// --- moves ------------------------------------------------------------------
+
+impl From<MoveStepKind> for pb::MoveStep {
+    fn from(s: MoveStepKind) -> Self {
+        match s {
+            MoveStepKind::Check => Self::Check,
+            MoveStepKind::Fence => Self::Fence,
+            MoveStepKind::Export => Self::Export,
+            MoveStepKind::Import => Self::Import,
+            MoveStepKind::Activate => Self::Activate,
+            MoveStepKind::Release => Self::Release,
+            MoveStepKind::Discard => Self::Discard,
+            MoveStepKind::Unfence => Self::Unfence,
+            MoveStepKind::Query => Self::Query,
+        }
+    }
+}
+
+fn move_step(v: i32) -> Result<MoveStepKind, WireError> {
+    Ok(match pb::MoveStep::try_from(v) {
+        Ok(pb::MoveStep::Check) => MoveStepKind::Check,
+        Ok(pb::MoveStep::Fence) => MoveStepKind::Fence,
+        Ok(pb::MoveStep::Export) => MoveStepKind::Export,
+        Ok(pb::MoveStep::Import) => MoveStepKind::Import,
+        Ok(pb::MoveStep::Activate) => MoveStepKind::Activate,
+        Ok(pb::MoveStep::Release) => MoveStepKind::Release,
+        Ok(pb::MoveStep::Discard) => MoveStepKind::Discard,
+        Ok(pb::MoveStep::Unfence) => MoveStepKind::Unfence,
+        Ok(pb::MoveStep::Query) => MoveStepKind::Query,
+        _ => return err(format!("move step {v}")),
+    })
+}
+
+fn move_id(s: &str) -> Result<MoveId, WireError> {
+    uuid(s, "move_id", MoveId)
+}
+
+/// `epoch`: the coordinator's, which agents check as for commands.
+pub fn move_order_pb(o: &MoveOrder, epoch: u64) -> Result<pb::MoveOrder, WireError> {
+    let mut m = pb::MoveOrder {
+        move_id: o.id.to_string(),
+        controller_epoch: epoch,
+        step: pb::MoveStep::from(o.step.kind()) as i32,
+        orb: o.definition.as_ref().map(TryInto::try_into).transpose()?,
+        orb_id: o.orb.to_string(),
+        ..Default::default()
+    };
+    match &o.step {
+        MoveStep::Check {
+            bytes,
+            spare,
+            memory,
+        } => (m.bytes, m.spare_bytes, m.memory) = (*bytes, *spare, *memory),
+        MoveStep::Fence {
+            generation,
+            checkpoint,
+            memory,
+            to,
+        } => {
+            m.peer = to.clone();
+            m.generation = *generation;
+            m.checkpoint_generation = checkpoint.as_ref().map(|c| c.generation);
+            m.memory = *memory;
+        }
+        MoveStep::Import(i) => {
+            m.generation = i.generation;
+            m.checkpoint_generation = i.checkpoint.as_ref().map(|c| c.generation);
+            m.next_checkpoint_generation = i.next_checkpoint;
+            m.bytes = i.bytes;
+            m.spare_bytes = i.spare;
+            m.peer = i.from.clone();
+        }
+        MoveStep::Release { leftover } => {
+            m.leftover = leftover.is_some();
+            m.peer = leftover.clone().unwrap_or_default();
+        }
+        MoveStep::Export
+        | MoveStep::Activate
+        | MoveStep::Discard
+        | MoveStep::Unfence
+        | MoveStep::Query => {}
+    }
+    Ok(m)
+}
+
+impl TryFrom<&pb::MoveOrder> for MoveOrder {
+    type Error = WireError;
+    fn try_from(m: &pb::MoveOrder) -> Result<Self, WireError> {
+        let checkpoint = m
+            .checkpoint_generation
+            .map(|generation| SleepCheckpointRef { generation });
+        let kind = move_step(m.step)?;
+        let orb = orb_id(&m.orb_id)?;
+        let definition: Option<OrbDefinition> =
+            m.orb.as_ref().map(TryInto::try_into).transpose()?;
+        if definition.as_ref().is_some_and(|d| d.id != orb)
+            || kind.needs_definition() && definition.is_none()
+        {
+            return err("move order without its orb");
+        }
+        Ok(Self {
+            id: move_id(&m.move_id)?,
+            orb,
+            definition,
+            step: match kind {
+                MoveStepKind::Check => MoveStep::Check {
+                    bytes: m.bytes,
+                    spare: m.spare_bytes,
+                    memory: m.memory,
+                },
+                MoveStepKind::Fence => MoveStep::Fence {
+                    generation: m.generation,
+                    checkpoint,
+                    memory: m.memory,
+                    to: m.peer.clone(),
+                },
+                MoveStepKind::Export => MoveStep::Export,
+                MoveStepKind::Import => MoveStep::Import(Import {
+                    generation: m.generation,
+                    checkpoint,
+                    next_checkpoint: m.next_checkpoint_generation,
+                    bytes: m.bytes,
+                    spare: m.spare_bytes,
+                    from: m.peer.clone(),
+                }),
+                MoveStepKind::Activate => MoveStep::Activate,
+                MoveStepKind::Release => MoveStep::Release {
+                    leftover: m.leftover.then(|| m.peer.clone()),
+                },
+                MoveStepKind::Discard => MoveStep::Discard,
+                MoveStepKind::Unfence => MoveStep::Unfence,
+                MoveStepKind::Query => MoveStep::Query,
+            },
+        })
+    }
+}
+
+const HOLDINGS: [(Holding, pb::MoveHolding); 9] = [
+    (Holding::Nothing, pb::MoveHolding::Nothing),
+    (Holding::Orb, pb::MoveHolding::Orb),
+    (Holding::Deleted, pb::MoveHolding::Deleted),
+    (Holding::Fenced, pb::MoveHolding::Fenced),
+    (Holding::Partial, pb::MoveHolding::Partial),
+    (Holding::Staged, pb::MoveHolding::Staged),
+    (Holding::Released, pb::MoveHolding::Released),
+    (Holding::Unclear, pb::MoveHolding::Unclear),
+    (Holding::NoDisk, pb::MoveHolding::NoDisk),
+];
+
+fn held_pb(h: &Held, orb: OrbId) -> pb::MoveHeld {
+    let holding = HOLDINGS.iter().find(|(a, _)| *a == h.holding);
+    pb::MoveHeld {
+        holding: holding.expect("listed").1 as i32,
+        move_id: h.move_id.map(|i| i.to_string()).unwrap_or_default(),
+        peer: h.peer.clone(),
+        observation: Some(pb::OrbObservation {
+            orb_id: orb.to_string(),
+            generation: h.generation,
+            state: h.state.as_ref().map(Into::into),
+        }),
+        took: h.took,
+        checked: h.checked,
+        last_used_unix_ms: h.last_used_ms,
+        dropped: h.dropped,
+    }
+}
+
+fn held(h: &pb::MoveHeld) -> Result<Held, WireError> {
+    let holding = HOLDINGS.iter().find(|(_, b)| *b as i32 == h.holding);
+    let seen = h.observation.as_ref();
+    Ok(Held {
+        holding: holding
+            .ok_or_else(|| WireError(format!("move holding {}", h.holding)))?
+            .0,
+        move_id: match h.move_id.as_str() {
+            "" => None,
+            id => Some(move_id(id)?),
+        },
+        peer: h.peer.clone(),
+        generation: seen.map_or(0, |o| o.generation),
+        state: seen
+            .and_then(|o| o.state.as_ref())
+            .map(TryInto::try_into)
+            .transpose()?,
+        took: h.took,
+        checked: h.checked,
+        last_used_ms: h.last_used_unix_ms,
+        dropped: h.dropped,
+    })
+}
+
+impl From<&MoveReport> for pb::MoveReport {
+    fn from(r: &MoveReport) -> Self {
+        let fenced = r.result.as_ref().copied().unwrap_or_default();
+        Self {
+            move_id: r.id.to_string(),
+            orb_id: r.orb.to_string(),
+            step: pb::MoveStep::from(r.step) as i32,
+            failure: r.result.as_ref().err().map(Into::into),
+            next_checkpoint_generation: fenced.next_checkpoint,
+            bytes: fenced.bytes,
+            unpacked_bytes: fenced.unpacked,
+            held: r.held.as_ref().map(|h| held_pb(h, r.orb)),
+        }
+    }
+}
+
+impl TryFrom<&pb::MoveReport> for MoveReport {
+    type Error = WireError;
+    fn try_from(r: &pb::MoveReport) -> Result<Self, WireError> {
+        Ok(Self {
+            id: move_id(&r.move_id)?,
+            orb: orb_id(&r.orb_id)?,
+            step: move_step(r.step)?,
+            result: match &r.failure {
+                Some(f) => Err(f.try_into()?),
+                None => Ok(Fenced {
+                    next_checkpoint: r.next_checkpoint_generation,
+                    bytes: r.bytes,
+                    unpacked: r.unpacked_bytes,
+                }),
+            },
+            held: r.held.as_ref().map(held).transpose()?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

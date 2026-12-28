@@ -105,7 +105,7 @@ fn a_stuck_orb_is_visible_and_explained() {
         "AMP REQUESTS",
         "spawn failed: InsufficientMemory",
         "NEXT",
-        "orbs never move to another agent",
+        "Move it to an agent with room (`orbd orb move <id> --to <agent>`",
     ] {
         assert!(
             show.stdout.contains(want),

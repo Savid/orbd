@@ -2,10 +2,11 @@
 //! `join_tokens`). The database is the source of truth; the backend keeps a cache of
 //! `agents` in its in-memory state, updated only after a commit.
 
-use crate::model::unix_ms_now;
+use crate::coordinator::removal::{self, Abilities, Ties};
+use crate::model::{Location, unix_ms_now};
 use crate::pki::{self, Ca};
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tonic::Status;
 
 pub struct AgentRow {
@@ -170,11 +171,43 @@ pub fn renewed(
     )? == 1)
 }
 
-/// Removes an agent for good and revokes its outstanding tokens. Returns false if
-/// neither an agent nor a token exists for the id.
-pub fn remove(c: &mut Connection, agent_id: &str) -> Result<bool> {
+/// Whether an agent may connect with this key.
+pub fn is_active(c: &Connection, agent_id: &str, key_sha256: &str) -> Result<bool> {
+    let sql = "SELECT 1 FROM agents WHERE id = ?1 AND key_sha256 = ?2 AND removed_ms IS NULL";
+    Ok(c.prepare_cached(sql)?.exists([agent_id, key_sha256])?)
+}
+
+pub fn is_removed(c: &Connection, agent_id: &str) -> Result<bool> {
+    let sql = "SELECT 1 FROM agents WHERE id = ?1 AND removed_ms IS NOT NULL";
+    Ok(c.prepare_cached(sql)?.exists([agent_id])?)
+}
+
+pub enum Removal {
+    /// Neither an agent nor a token exists for the id.
+    Unknown,
+    /// Orbs would be lost with it: nothing was changed.
+    Refused(Ties),
+    Removed(Ties),
+}
+
+/// Removes an agent for good and revokes its outstanding tokens; without `force` only if no
+/// orb is lost by that. `at` is the agent as orbs name it.
+pub fn remove(
+    c: &mut Connection,
+    agent_id: &str,
+    at: &Location,
+    can: &Abilities,
+    force: bool,
+) -> Result<Removal> {
     let now = unix_ms_now() as i64;
-    let tx = c.transaction()?;
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let ties = match is_removed(&tx, agent_id)? {
+        true => Ties::default(),
+        false => removal::ties(&tx, at, can)?,
+    };
+    if !force && (!ties.held.is_empty() || ties.unknown.is_some()) {
+        return Ok(Removal::Refused(ties));
+    }
     let agents = tx.execute(
         "UPDATE agents SET removed_ms = ?2 WHERE id = ?1 AND removed_ms IS NULL",
         params![agent_id, now],
@@ -186,5 +219,8 @@ pub fn remove(c: &mut Connection, agent_id: &str) -> Result<bool> {
     )?;
     let known = agents + tokens > 0 || registered(&tx, agent_id)?;
     tx.commit()?;
-    Ok(known)
+    Ok(match known {
+        true => Removal::Removed(ties),
+        false => Removal::Unknown,
+    })
 }

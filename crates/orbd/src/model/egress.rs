@@ -206,6 +206,45 @@ impl DomainPattern {
     }
 }
 
+impl EgressPolicy {
+    /// What of this policy `other` allows too, entry by entry: never more than either.
+    pub fn within(&self, other: &Self) -> Self {
+        let ports = |a: (u16, u16), b: (u16, u16)| b.0 <= a.0 && a.1 <= b.1;
+        let every = (1, u16::MAX);
+        let domain = |d: &&DomainPattern| {
+            other
+                .domains
+                .iter()
+                .any(|o| match (d.wildcard, o.wildcard) {
+                    (false, _) => o.matches(&d.name),
+                    (true, true) => o.name == d.name || o.matches(&d.name),
+                    (true, false) => false,
+                })
+        };
+        let rule = |r: &&EgressRule| {
+            other.allow.iter().any(|o| {
+                (o.proto == EgressProto::Any || o.proto == r.proto)
+                    && o.prefix <= r.prefix
+                    && u32::from(r.net) & mask(o.prefix) == u32::from(o.net)
+                    && ports(r.ports.unwrap_or(every), o.ports.unwrap_or(every))
+            })
+        };
+        let port = |p: &&PortRule| {
+            let same = |o: &&PortRule| o.proto == p.proto;
+            other
+                .ports
+                .iter()
+                .filter(same)
+                .any(|o| ports(p.ports, o.ports))
+        };
+        Self {
+            domains: self.domains.iter().filter(domain).cloned().collect(),
+            ports: self.ports.iter().filter(port).copied().collect(),
+            allow: self.allow.iter().filter(rule).copied().collect(),
+        }
+    }
+}
+
 impl std::fmt::Display for DomainPattern {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.wildcard {
@@ -608,5 +647,42 @@ mod tests {
             assert_eq!(normalize_name(s).as_deref(), Some(*s), "{s}");
             assert!(s.contains('.'), "{s}");
         }
+    }
+
+    /// What two policies both allow, never more than either.
+    #[test]
+    fn a_policy_within_another() {
+        let spec = policy(
+            &["example.com", "*.example.org"],
+            Some(&["tcp:443", "tcp:8000-8100"]),
+            &["tcp:10.0.0.0/8:80", "any:192.168.2.0/24"],
+        )
+        .unwrap();
+        assert_eq!(spec.within(&spec), spec);
+        let wide = policy(
+            &[
+                "example.com",
+                "a.example.org",
+                "*.b.example.org",
+                "*.example.com",
+                "other.net",
+            ],
+            Some(&["tcp:443", "tcp:8050", "tcp:1-65535", "udp:443"]),
+            &[
+                "tcp:10.1.0.0/16:80",
+                "tcp:10.1.0.0/16",
+                "udp:10.0.0.1:80",
+                "udp:192.168.2.9:53",
+                "any:192.168.0.0/16",
+            ],
+        )
+        .unwrap();
+        let both = policy(
+            &["example.com", "a.example.org", "*.b.example.org"],
+            Some(&["tcp:443", "tcp:8050"]),
+            &["tcp:10.1.0.0/16:80", "udp:192.168.2.9:53"],
+        )
+        .unwrap();
+        assert_eq!(wide.within(&spec), both);
     }
 }

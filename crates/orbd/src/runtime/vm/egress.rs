@@ -285,6 +285,26 @@ pub fn read_applied(orb_dir: &Path) -> Result<Option<Applied>, String> {
     }
 }
 
+/// Checks the policy file of an orb moved here from another host and writes it to
+/// `orb_dir` with a mark of this host. The file is the source's word: it allows no more
+/// than `spec`, what the orb was created with, if that is restricted.
+pub fn import_applied(
+    file: &[u8],
+    spec: Option<&EgressPolicy>,
+    orb_dir: &Path,
+) -> Result<(), String> {
+    let from: Applied = serde_json::from_slice(file).map_err(|e| format!("egress policy: {e}"))?;
+    let applied = Applied {
+        policy: match spec {
+            Some(s) => from.policy.within(s),
+            None => from.policy,
+        },
+        mark: new_mark(None),
+    };
+    super::fsutil::write_json_atomic(&orb_dir.join(POLICY_FILE), &applied)
+        .map_err(|e| format!("egress policy: {e}"))
+}
+
 /// Whether the recipe in `orb_dir` restricts the orb ([`net::NetBackend::RestrictedTap`]).
 fn recipe_restricted(orb_dir: &Path) -> Result<bool, String> {
     let path = orb_dir.join("vm.json");

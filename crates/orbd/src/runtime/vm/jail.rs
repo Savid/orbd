@@ -335,7 +335,7 @@ const NEXT: &str = "next";
 /// of a deleted orb (whose escaped processes might still run).
 fn allocate(dir: &Path, orb: OrbId) -> Result<u32, String> {
     let _g = ALLOCATION.lock().unwrap_or_else(|e| e.into_inner());
-    super::create_private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    super::create_private_dir_durable(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let owner = orb.to_string();
     let mut next = std::fs::read_to_string(dir.join(NEXT))
         .ok()

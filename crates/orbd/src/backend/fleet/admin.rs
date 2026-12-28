@@ -1,6 +1,8 @@
 //! `orbd.control.v1.Admin` (local unix socket): join tokens and the agent registry.
 
-use super::{Inner, registry};
+use super::Inner;
+use super::registry::{self, Removal};
+use crate::coordinator::epoch;
 use crate::coordinator::store::{self, PoolUse};
 use crate::model::{AgentId, unix_ms_now};
 use crate::pki::{self, JoinToken};
@@ -105,23 +107,94 @@ impl Admin for AdminService {
                     orbs: used.orbs,
                     running_orbs: used.running,
                     overflow: s.hello.as_ref().is_some_and(|h| h.overflow),
+                    refused_epoch: s.refused.unwrap_or_default(),
+                    heard: s.heard(),
+                    missing_start: s.missing_start,
                 }
             })
             .collect();
-        Ok(Response::new(pb::ListAgentsResponse { agents }))
+        Ok(Response::new(pb::ListAgentsResponse {
+            agents,
+            restored_unix_ms: st.restored.unwrap_or_default(),
+            checks_removal: true,
+        }))
+    }
+
+    async fn take_over(
+        &self,
+        _: Request<pb::TakeOverRequest>,
+    ) -> Result<Response<pb::TakeOverResponse>, Status> {
+        let now = unix_ms_now();
+        let refused: Vec<(String, u64)> = self
+            .0
+            .lock()
+            .agents
+            .iter()
+            .filter(|(_, s)| !s.removed)
+            .filter_map(|(id, s)| Some((id.to_string(), s.refused?)))
+            .collect();
+        let (refused, wrong): (Vec<_>, Vec<_>) = refused
+            .into_iter()
+            .partition(|(_, seen)| epoch::plausible(*seen, now));
+        let ids = |v: Vec<(String, u64)>| v.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let wrong = ids(wrong);
+        let Some(seen) = refused.iter().map(|(_, e)| *e).max() else {
+            return Err(Status::failed_precondition(match wrong.is_empty() {
+                true => "no agent refuses this coordinator: nothing was changed".into(),
+                false => format!(
+                    "nothing was changed: {} for an epoch that no coordinator's clock can have \
+                     given: the agent's own record is wrong, or this host's clock is (README, \"Restored backups\")",
+                    match wrong.len() {
+                        1 => format!("only {} refuses this coordinator,", wrong[0]),
+                        _ => format!("{} refuse this coordinator, each", wrong.join(", ")),
+                    }
+                ),
+            }));
+        };
+        self.0
+            .db
+            .call(move |c| Ok(epoch::take_over(c, seen, now).map_err(|e| format!("{e:#}"))))
+            .await
+            .map_err(internal)?
+            .map_err(Status::failed_precondition)?;
+        tracing::warn!(
+            seen,
+            "an operator has this coordinator go above every other one at its next start"
+        );
+        Ok(Response::new(pb::TakeOverResponse {
+            agent_ids: ids(refused),
+            implausible_agent_ids: wrong,
+        }))
     }
 
     async fn remove_agent(
         &self,
         request: Request<pb::RemoveAgentRequest>,
     ) -> Result<Response<pb::RemoveAgentResponse>, Status> {
-        let id = AgentId::new(request.into_inner().agent_id);
-        if !self.0.remove(&id).await.map_err(internal)? {
-            return Err(Status::not_found(format!(
+        let r = request.into_inner();
+        let id = AgentId::new(r.agent_id);
+        match self.0.remove(&id, r.force).await.map_err(internal)? {
+            Removal::Unknown => Err(Status::not_found(format!(
                 "no agent or join token for {id}"
-            )));
+            ))),
+            Removal::Refused(t) => {
+                let first = match t.held.is_empty() {
+                    true => "Connect it first (all agents, if the database is from a backup)",
+                    false => "Move or delete them first",
+                };
+                Err(Status::failed_precondition(format!(
+                    "{id} was not removed: that is for good, it can never connect again, and what \
+                     only it has would be lost:\n  {}\n{first}. If the agent is dead for good, \
+                     `orbd agent remove {id} --force` removes it all the same: orbs recorded on \
+                     it stay so, and no job for them works any more",
+                    lines(&t).join("\n  ")
+                )))
+            }
+            Removal::Removed(t) => Ok(Response::new(pb::RemoveAgentResponse {
+                lost: lines(&t),
+                moves: t.others,
+            })),
         }
-        Ok(Response::new(pb::RemoveAgentResponse {}))
     }
 }
 
@@ -146,6 +219,37 @@ fn status(s: Status) -> anyhow::Error {
     anyhow::anyhow!("{}", s.message())
 }
 
+/// What removing an agent costs, a line for each orb, and what is not known.
+fn lines(t: &crate::coordinator::removal::Ties) -> Vec<String> {
+    let unknown = t.unknown.iter();
+    let unknown = unknown.map(|why| format!("not known: whether it has other orbs; {why}"));
+    t.held.iter().cloned().chain(unknown).collect()
+}
+
+/// `orbd agent take-over`: returns what to do next.
+pub async fn cli_take_over(socket: &std::path::Path) -> anyhow::Result<String> {
+    let r = client(socket)
+        .await?
+        .take_over(pb::TakeOverRequest {})
+        .await
+        .map_err(status)?
+        .into_inner();
+    let mut out = format!(
+        "restart the coordinator now: from then on {} accept{} it, and no coordinator that \
+         started before",
+        r.agent_ids.join(", "),
+        if r.agent_ids.len() == 1 { "s" } else { "" }
+    );
+    if !r.implausible_agent_ids.is_empty() {
+        out += &format!(
+            ". Still not: {}, with an epoch that no coordinator's clock can have given, or this host's \
+             clock is wrong",
+            r.implausible_agent_ids.join(", ")
+        );
+    }
+    Ok(out)
+}
+
 /// Creates a join token; returns it as one line.
 pub async fn cli_join_token(
     socket: &std::path::Path,
@@ -165,13 +269,72 @@ pub async fn cli_join_token(
     Ok(r.into_inner().token)
 }
 
-pub async fn cli_remove(socket: &std::path::Path, agent_id: &str) -> anyhow::Result<()> {
-    client(socket)
-        .await?
+/// `orbd agent remove`: returns what became of the orbs the agent had to do with, one line
+/// each.
+pub async fn cli_remove(
+    socket: &std::path::Path,
+    agent_id: &str,
+    force: bool,
+) -> anyhow::Result<Vec<String>> {
+    let mut client = client(socket).await?;
+    // One that was not restarted since this binary was replaced removes at once.
+    let agents = client
+        .list_agents(pb::ListAgentsRequest {})
+        .await
+        .map_err(status)?
+        .into_inner();
+    let mut unchecked = Vec::new();
+    if !agents.checks_removal {
+        let orbs = crate::cli::orbs_client(socket)
+            .await?
+            .list_orbs(pb::ListOrbsRequest {})
+            .await
+            .map_err(status)?
+            .into_inner();
+        unchecked = unchecked_orbs(&orbs.orbs, agent_id);
+        if !unchecked.is_empty() && !force {
+            anyhow::bail!(
+                "{agent_id} was not removed: the coordinator runs an older orbd, and these orbs \
+                 would be lost with the agent:\n  {}\nRestart the coordinator, or pass --force \
+                 if the agent is dead for good",
+                unchecked.join("\n  ")
+            );
+        }
+    }
+    let r = client
         .remove_agent(pb::RemoveAgentRequest {
             agent_id: agent_id.to_owned(),
+            force,
         })
         .await
-        .map_err(status)?;
-    Ok(())
+        .map_err(status)?
+        .into_inner();
+    Ok([unchecked, r.lost, r.moves].concat())
+}
+
+/// The orbs on `agent_id`, for a coordinator that does not look itself.
+fn unchecked_orbs(orbs: &[pb::OrbInfo], agent_id: &str) -> Vec<String> {
+    let on = orbs.iter().filter(|o| o.agent_id == agent_id);
+    on.map(|o| format!("{}: {}", o.amp_orb_id, o.state))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cli_looks_for_orbs_where_the_coordinator_does_not() {
+        let orb = |id: &str, on: &str| pb::OrbInfo {
+            amp_orb_id: id.into(),
+            agent_id: on.into(),
+            state: "asleep".into(),
+            ..Default::default()
+        };
+        let orbs = [orb("amp-1", "a"), orb("amp-2", "b")];
+        assert_eq!(unchecked_orbs(&orbs, "a"), ["amp-1: asleep"]);
+        assert!(unchecked_orbs(&orbs, "c").is_empty());
+        // As an older one answers.
+        assert!(!pb::ListAgentsResponse::default().checks_removal);
+    }
 }

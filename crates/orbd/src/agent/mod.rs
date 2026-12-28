@@ -17,6 +17,8 @@
 //!   a graceful stop.
 //! * [`archive`]: compresses the disks of orbs stopped and unused for
 //!   `ORBD_ARCHIVE_AFTER_HOURS`.
+//! * [`moves`]: hands stopped orbs to other agents and takes theirs, as the coordinator
+//!   orders.
 //! * The egress flow log (`ORBD_FLOW_LOG`, [`crate::runtime::vm::flowlog`]) runs on a
 //!   thread of its own, naming orbs from the network index and this agent's records.
 //! * On a Linux VM agent, the DNS proxy of orbs with restricted egress
@@ -33,7 +35,7 @@
 //! `agent::pause::after_stop`, `agent::pause::after_snapshot`, `agent::delete::after_stop`,
 //! `agent::delete::after_delete` (each after a runtime side effect, before the terminal
 //! commit) and `agent::terminal_committed` (result durable, Completed not yet sent).
-//! The fake runtime adds `fake::<method>::after_effect`.
+//! The fake runtime adds `fake::<method>::after_effect`. [`moves`] lists its own.
 
 mod archive;
 mod checkpoint_age;
@@ -45,6 +47,7 @@ mod hold;
 mod identity;
 mod logs;
 mod maintenance;
+mod moves;
 mod session;
 
 use crate::config::agent::AgentConfig;
@@ -122,6 +125,8 @@ pub(crate) struct Shared {
     pub tasks: TaskTracker,
     /// The image pipeline, when VM runtimes use it (for garbage collection).
     pub images: Option<crate::image::ImageStore>,
+    /// Orbs being sent to or fetched from other agents.
+    pub transfers: moves::Transfers,
     /// Signalled after an orb was deleted: its base may now be unused.
     pub orb_deleted: tokio::sync::Notify,
     /// Project snapshots deleted since the last heartbeat, which tells the coordinator.
@@ -137,6 +142,17 @@ impl Shared {
             && s.ctrl.try_send(ev).is_err()
         {
             s.kill.cancel();
+        }
+    }
+
+    /// The same for many at once: waits for room in the queue.
+    pub(crate) async fn send_control_wait(&self, ev: pb::AgentEvent) {
+        let ctrl = {
+            let g = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map(|s| s.ctrl.clone())
+        };
+        if let Some(ctrl) = ctrl {
+            let _ = ctrl.send(ev).await; // fails only once the session is over
         }
     }
 
@@ -213,12 +229,13 @@ impl Shared {
         self.held_memory_bytes().saturating_add(pending)
     }
 
-    /// Disk committed but not written yet: what the holds have committed, restores
-    /// running, and room for the largest archived orb's restore.
+    /// Disk committed but not written yet: what the holds have committed, restores and
+    /// imports of orbs running, and room for the largest archived orb's restore.
     pub(crate) fn disk_committed(&self) -> u64 {
         let in_flight: u64 = self.runtimes.values().map(|r| r.disk_in_flight()).sum();
         self.holds_committed()
             .saturating_add(in_flight)
+            .saturating_add(self.transfers.disk_in_flight())
             .saturating_add(self.archive_restore_max.load(Ordering::Relaxed))
     }
 
@@ -240,6 +257,30 @@ impl Shared {
             .or_default()
             .clone()
     }
+}
+
+/// Deletes, in the background, what deletions of an earlier agent left in the trash: orbs'
+/// disks among it, which must not stay once the orb is deleted or lives elsewhere.
+fn empty_trash(trash: std::path::PathBuf) {
+    let old: Vec<_> = std::fs::read_dir(&trash)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    tracing::info!(entries = old.len(), "emptying the trash");
+    tokio::task::spawn_blocking(move || {
+        for path in old {
+            if let Err(e) = orbd_vm::fsutil::remove(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %path.display(), error = %e, "emptying the trash");
+            }
+        }
+    });
 }
 
 /// Every minute until shutdown: cuts console logs that grew too long
@@ -486,6 +527,25 @@ fn acquire_lock(path: &std::path::Path) -> anyhow::Result<nix::fcntl::Flock<std:
         .map_err(|(_, e)| anyhow::anyhow!("another agent holds {}: {e}", path.display()))
 }
 
+/// Removes what a crash or power cut in the middle of a write left behind: unfinished files
+/// of `write_atomic` in uids/ and net/, and the empty directories by which moves check that
+/// orbs/ takes a rename. Nothing refers to any of them.
+fn remove_leftovers(state_dir: &std::path::Path) {
+    let named = |dir: &str, is: fn(&str) -> bool| {
+        let all = std::fs::read_dir(state_dir.join(dir)).into_iter().flatten();
+        all.flatten()
+            .filter(move |e| e.file_name().to_str().is_some_and(is))
+            .map(|e| e.path())
+    };
+    let unfinished = |n: &str| n.starts_with('.') && n.ends_with(".tmp");
+    for p in named("uids", unfinished).chain(named("net", unfinished)) {
+        let _ = std::fs::remove_file(p);
+    }
+    for p in named("orbs", |n| n.starts_with(".check-")) {
+        let _ = std::fs::remove_dir(p); // only if empty
+    }
+}
+
 /// Runs the agent until `stop` is cancelled (SIGTERM), then drains: running
 /// memory-preserving orbs are checkpointed and restored at the next start, so they
 /// survive the agent's process tree being killed (e.g. a container stop). Orbs also
@@ -497,8 +557,14 @@ pub async fn run(
     stop: CancellationToken,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.agent.state_dir)?;
+    // Its own entry too: another agent deletes its copy of an orb once it is in there. The
+    // parent may not be readable to this agent, which then did not create it either.
+    if let Some(parent) = config.agent.state_dir.canonicalize()?.parent() {
+        let _ = orbd_vm::fsutil::fsync_dir(parent);
+    }
     std::fs::create_dir_all(&config.agent.run_dir)?;
     let _lock = acquire_lock(&config.agent.run_dir.join("agent.lock"))?;
+    remove_leftovers(&config.agent.state_dir);
     let first_init = !config.db_path().exists();
     let key = SecretKey::load_or_create(&config.agent.secret_key_file, first_init)?;
     let db = db::Db::open(&config.db_path())?;
@@ -659,6 +725,7 @@ pub async fn run(
         logs: Arc::new(logs::LogQueue::new(256)),
         tasks: TaskTracker::new(),
         images: image_store,
+        transfers: Default::default(),
         orb_deleted: tokio::sync::Notify::new(),
         deleted_snapshots: Mutex::default(),
     });
@@ -668,6 +735,8 @@ pub async fn run(
         start_flow_log(&shared, socket);
     }
 
+    empty_trash(shared.config.agent.state_dir.join("trash"));
+    moves::recover(&shared).await?;
     // Ready (Hello) only after interrupted work is requeued and drained orbs restored.
     executor::recover(&shared).await?;
     tokio::spawn(executor::watch(shared.clone()));
@@ -775,6 +844,28 @@ fn start_flow_log(sh: &Arc<Shared>, socket: crate::runtime::vm::flowlog::Socket)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_leftovers_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |p: &str| dir.path().join(p);
+        remove_leftovers(dir.path()); // of an agent that never ran
+        for d in ["uids", "net", "orbs/.check-1", "orbs/.check-2/x", "orbs/a"] {
+            std::fs::create_dir_all(at(d)).unwrap();
+        }
+        let gone = ["uids/.next.tmp", "uids/.7.tmp", "net/.3.tmp"];
+        let kept = ["uids/next", "uids/7", "net/3", "net/3.tmp", "orbs/.a.tmp"];
+        for f in gone.iter().chain(&kept) {
+            std::fs::write(at(f), "x").unwrap();
+        }
+        remove_leftovers(dir.path());
+        for f in gone.iter().chain(&["orbs/.check-1"]) {
+            assert!(!at(f).exists(), "{f}");
+        }
+        for f in kept.iter().chain(&["orbs/.check-2/x", "orbs/a"]) {
+            assert!(at(f).exists(), "{f}");
+        }
+    }
 
     #[test]
     fn measure_splits_orbs_and_their_checkpoints() {

@@ -110,25 +110,6 @@ fn req_row(row: &Row) -> rusqlite::Result<Req> {
     })
 }
 
-// --- meta ----------------------------------------------------------------------------
-
-/// Durably increments and returns the controller epoch.
-pub fn bump_epoch(c: &mut Connection) -> Result<u64> {
-    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
-        "INSERT INTO meta(key, value) VALUES ('controller_epoch', 1)
-         ON CONFLICT(key) DO UPDATE SET value = value + 1",
-        [],
-    )?;
-    let v: i64 = tx.query_row(
-        "SELECT value FROM meta WHERE key = 'controller_epoch'",
-        [],
-        |r| r.get(0),
-    )?;
-    tx.commit()?;
-    Ok(v as u64)
-}
-
 // --- reads ---------------------------------------------------------------------------
 
 pub fn get_orb_by_identity(c: &Connection, ep: &str, orb: &str) -> Result<Option<OrbRecord>> {
@@ -177,6 +158,51 @@ fn reserve_for(c: &Connection, orb: OrbId, state: &OrbState) -> Result<()> {
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// Records what an orb is as its move, or an agent that is ahead of this database, says.
+pub fn observe(
+    c: &Connection,
+    orb: OrbId,
+    state: &OrbState,
+    generation: u64,
+    at_ms: u64,
+) -> Result<()> {
+    let obs = VersionedObservation {
+        state: state.clone(),
+        generation,
+        observed_at_unix_ms: at_ms,
+    };
+    c.execute(
+        "UPDATE orbs SET observation_json = ?2, observation_generation = ?3 WHERE id = ?1",
+        params![orb.to_string(), js(&obs), generation as i64],
+    )?;
+    reserve_for(c, orb, state)
+}
+
+/// Records `orb` as deleted without a command: no agent has it any more.
+pub fn give_up_orb(c: &mut Connection, orb: OrbId, now: u64) -> Result<()> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(rec) = get_orb(&tx, orb)? else {
+        bail!("orb {orb} is gone");
+    };
+    if open_command(&tx, orb)?.is_some() || super::moves::holding_move(&tx, orb)?.is_some() {
+        bail!("orb {orb} was used meanwhile");
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO delete_tombstones(amp_endpoint, amp_orb_id, orb_id, created_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            rec.identity.amp_endpoint.as_str(),
+            rec.identity.amp_orb_id.as_str(),
+            orb.to_string(),
+            now as i64
+        ],
+    )?;
+    let deleted = OrbState::known(StableOrbState::Deleted);
+    observe(&tx, orb, &deleted, rec.observation.generation, now)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -290,6 +316,8 @@ pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {
            AND NOT EXISTS (SELECT 1 FROM commands m
                            WHERE m.orb_id = o.id AND m.status <> 'terminal')
            AND NOT EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
+           AND NOT EXISTS (SELECT 1 FROM moves v
+                           WHERE v.orb_id = o.id AND v.phase <> 'releasing')
            AND NOT EXISTS (SELECT 1 FROM requests r
                            WHERE r.amp_endpoint = o.amp_endpoint
                              AND r.amp_orb_id = o.amp_orb_id
@@ -474,6 +502,7 @@ pub fn prune_retired_unstarted(
             "SELECT o.id FROM orbs o
              WHERE o.retired_ms IS NOT NULL AND o.retired_ms < ?1
                AND EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
+               AND NOT EXISTS (SELECT 1 FROM moves v WHERE v.orb_id = o.id)
                AND NOT EXISTS (SELECT 1 FROM commands m WHERE m.orb_id = o.id
                                  AND m.status <> 'terminal')
                AND NOT EXISTS (SELECT 1 FROM commands m WHERE m.orb_id = o.id
@@ -583,6 +612,14 @@ pub fn retire_orb(c: &Connection, orb: OrbId) -> Result<()> {
     Ok(())
 }
 
+/// Whether the orb has been started: its agent has a disk for it, and is not to make one.
+pub fn has_disk(orb: &OrbRecord) -> bool {
+    !matches!(
+        orb.observation.state.last_known(),
+        StableOrbState::Uncreated | StableOrbState::Deleted
+    )
+}
+
 pub fn is_tombstoned(c: &Connection, orb: OrbId) -> Result<bool> {
     Ok(c.query_row(
         "SELECT 1 FROM delete_tombstones WHERE orb_id = ?1",
@@ -599,6 +636,7 @@ pub fn is_tombstoned(c: &Connection, orb: OrbId) -> Result<bool> {
 pub const BY_AMP: &str = "amp";
 const BY_SPAWN: &str = "spawn:";
 const BY_OPERATOR: &str = "operator:";
+const GIVING_UP: &str = ":give-up";
 
 /// [`BY_AMP`] for a delete a spawn starts itself, to finish one of Amp's that failed.
 pub fn by_spawn(spawn: InvocationId) -> String {
@@ -610,10 +648,15 @@ pub fn by_operator(orb: OrbId) -> String {
     format!("{BY_OPERATOR}{orb}")
 }
 
+/// The same for a delete that also gives up an orb which may be on agents that cannot be asked.
+pub fn by_operator_giving_up(orb: OrbId) -> String {
+    format!("{BY_OPERATOR}{orb}{GIVING_UP}")
+}
+
 /// Whether the job `by` was meant for another orb than `orb`.
 pub fn meant_for_another(by: Option<&str>, orb: OrbId) -> bool {
     by.and_then(|b| b.strip_prefix(BY_OPERATOR))
-        .is_some_and(|id| id != orb.to_string())
+        .is_some_and(|id| id.strip_suffix(GIVING_UP).unwrap_or(id) != orb.to_string())
 }
 
 /// What may be done about an orb whose delete failed.
@@ -997,6 +1040,9 @@ pub fn create_command(c: &mut Connection, p: &CreatePlan) -> Result<()> {
             ],
         )?;
     } else {
+        if super::moves::holding_move(&tx, p.orb_id)?.is_some() {
+            bail!("orb {} is being moved", p.orb_id);
+        }
         let n = tx.execute(
             "UPDATE orbs SET last_issued_generation = ?2 WHERE id = ?1 AND last_issued_generation = ?3",
             params![p.orb_id.to_string(), p.generation as i64, p.prev_generation as i64],
@@ -1866,7 +1912,7 @@ pub(crate) mod tests {
     #[test]
     fn refused_hosts_are_where_incarnations_that_never_started_were() {
         let c = crate::coordinator::db::test_connection();
-        c.execute_batch("DROP TRIGGER orbs_identity_immutable")
+        c.execute_batch("DROP TRIGGER orbs_identity_immutable; DROP TRIGGER orbs_location_moves")
             .unwrap();
         let uncreated = OrbState::known(StableOrbState::Uncreated);
         let retire_at = |id: OrbId, at: u64, agent: &str| {

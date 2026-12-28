@@ -529,7 +529,7 @@ fn memory_checkpoints_older_than_the_max_age_are_dropped() {
     assert!(!new.bootstraps.last().unwrap().cold_boot);
 }
 
-/// An orb stays on its recorded agent for life: while that agent is offline its jobs
+/// An orb stays on its recorded agent unless told to move: while that agent is offline its jobs
 /// fail fast instead of being re-placed, and it resumes there once the agent is back.
 /// New orbs go to agents with room; with no room anywhere, spawns are refused.
 #[test]

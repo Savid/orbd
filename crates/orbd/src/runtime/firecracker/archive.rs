@@ -13,9 +13,9 @@
 //! fsynced, checked (`zstd -t`) and renamed into place before the disk is removed; a
 //! restore the same way round. With both present the disk wins (the archive, written
 //! from it, is removed). Leftover `.tmp` files are removed when the runtime starts,
-//! before anything can be writing them. `zstd` only reads and writes bytes (it never
-//! interprets the guest's filesystem), so it runs as the agent; an archive runs at idle
-//! CPU and I/O priority.
+//! before anything can be writing them. `zstd` compresses as the agent, at idle CPU and I/O
+//! priority; an archive may come from another agent (`moves`), so it is unpacked in the
+//! orb's jail, through a pipe that takes no more than the disk's size.
 //!
 //! Neither takes the filesystem below the agent's disk reserve: an archive is stopped
 //! (the disk left as it was) when the free space would go below it or when it would not
@@ -118,18 +118,6 @@ pub(super) fn recover(state_dir: &Path) {
     }
 }
 
-/// Lowers the calling process's CPU and I/O priority to idle (in a child, before exec).
-fn idle_priority() -> std::io::Result<()> {
-    // SAFETY: plain syscalls on the calling process; failures leave the priority as is.
-    #[cfg(target_os = "linux")]
-    unsafe {
-        nix::libc::setpriority(nix::libc::PRIO_PROCESS, 0, 19);
-        // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT).
-        nix::libc::syscall(nix::libc::SYS_ioprio_set, 1, 0, 3 << 13);
-    }
-    Ok(())
-}
-
 /// Whether the state directory's filesystem clones files (reflinks), probed once.
 fn reflinks(state_dir: &Path) -> bool {
     static PROBED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -174,6 +162,18 @@ impl FirecrackerRuntime {
     fn zstd(&self) -> Result<PathBuf, RuntimeError> {
         on_path(Path::new("zstd"))
             .ok_or_else(|| RuntimeError::Unsupported("zstd is not installed".into()))
+    }
+
+    /// `zstd` for the orb's archive: in the orb's jail, with no files but its own.
+    fn unpacker(&self, orb: OrbId) -> Result<tokio::process::Command, RuntimeError> {
+        let zstd = self.zstd()?;
+        let Some((jailer, ids)) = self.jail.as_ref().zip(self.jail_ids(orb)?) else {
+            return Ok(tokio::process::Command::new(zstd));
+        };
+        let failed = |e: String| RuntimeError::Other(format!("zstd in the orb's jail: {e}"));
+        let jail = jailer.tool_jail(ids, &zstd, Vec::new()).map_err(failed)?;
+        crate::runtime::vm::disktools::jailed_command(&jail, &zstd)
+            .map_err(|e| failed(e.to_string()))
     }
 
     /// The orb's archive, if its disk is archived (an archive and no disk).
@@ -371,7 +371,7 @@ impl FirecrackerRuntime {
         {
             return Ok(j.clone());
         }
-        let zstd = self.zstd()?;
+        let zstd = self.unpacker(orb)?;
         let dir = self.orb_paths(orb).dir;
         let info: ArchiveInfo = read_json(&dir.join(ARCHIVE_META))
             .map_err(io_err)?
@@ -407,7 +407,7 @@ impl FirecrackerRuntime {
         let (restores, this) = (self.restores.clone(), job.clone());
         tokio::spawn(async move {
             let started = Instant::now();
-            let r = restore_files(&zstd, &dir, &tmp, info.disk_bytes, &cancel).await;
+            let r = restore_files(zstd, &dir, &tmp, info.disk_bytes, &cancel).await;
             match &r {
                 Ok(()) => {
                     metrics::counter!("orbd_agent_disk_restores_total").increment(1);
@@ -470,8 +470,13 @@ async fn compress(
         .stdout(output.try_clone().map_err(io_err)?)
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    // SAFETY: idle_priority only makes syscalls on the child itself.
-    unsafe { cmd.pre_exec(idle_priority) };
+    // SAFETY: idle_thread only makes syscalls on the child itself.
+    unsafe {
+        cmd.pre_exec(|| {
+            crate::runtime::vm::idle_thread();
+            Ok(())
+        })
+    };
     // Not `output()`: it would pipe stdout (the archive) into memory.
     let child = cmd
         .spawn()
@@ -535,74 +540,129 @@ async fn compress(
 }
 
 /// Decompresses `dir`'s archive into the sparse file `tmp`, then renames it into place
-/// as the disk (unless cancelled first) and removes the archive.
+/// as the disk (unless cancelled first) and removes the archive. `zstd` only gets the
+/// archive's bytes and a pipe for the disk's, of which no more than `disk_bytes` are taken:
+/// the archive may be another agent's.
 async fn restore_files(
-    zstd: &Path,
+    mut zstd: tokio::process::Command,
     dir: &Path,
     tmp: &Path,
     disk_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
-    let (archive, disk) = (dir.join(ARCHIVE), dir.join("disk.raw"));
-    let _ = std::fs::remove_file(tmp);
-    let input = std::fs::File::open(&archive).map_err(|e| e.to_string())?;
-    let child = tokio::process::Command::new(zstd)
-        .args(["-d", "-q", "-f", "--sparse", "-o"])
-        .arg(tmp)
-        .stdin(input)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("zstd: {e}"))?
-        .wait_with_output();
-    let out = tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = std::fs::remove_file(tmp);
-            return Err("cancelled".into());
-        }
-        o = child => o.map_err(|e| format!("zstd: {e}"))?,
-    };
-    let (t, d, c) = (tmp.to_owned(), dir.to_owned(), cancel.clone());
-    let finished = tokio::task::spawn_blocking(move || {
-        if !out.status.success() {
-            return Err(std::io::Error::other(format!(
-                "zstd: {} {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        use std::os::unix::fs::PermissionsExt;
-        let f = std::fs::OpenOptions::new().write(true).open(&t)?;
-        let len = f.metadata()?.len();
-        if len > disk_bytes {
-            return Err(std::io::Error::other(format!(
-                "the restored disk has {len} bytes, the archive says {disk_bytes}"
-            )));
-        }
-        // A trailing run of zeros is a hole zstd may not extend the file over.
-        f.set_len(disk_bytes)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.sync_all()?;
-        if c.is_cancelled() {
-            return Err(std::io::Error::other("cancelled"));
-        }
-        std::fs::rename(&t, d.join("disk.raw"))?;
-        fsync_dir(&d)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    if let Err(e) = finished {
-        let _ = std::fs::remove_file(tmp);
-        return Err(e.to_string());
+    use std::os::unix::fs::OpenOptionsExt;
+    use tokio::io::AsyncReadExt;
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
     }
-    let _ = disk;
+    let _ = std::fs::remove_file(tmp);
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)
+        .map_err(|e| e.to_string())?;
+    let run = async {
+        let input = std::fs::File::open(dir.join(ARCHIVE)).map_err(|e| e.to_string())?;
+        let mut child = zstd
+            .args(["-d", "-q", "-c"])
+            .stdin(input)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("zstd: {e}"))?;
+        let from = child.stdout.take().expect("piped").into_owned_fd();
+        let from = std::fs::File::from(from.map_err(|e| e.to_string())?);
+        let c = cancel.clone();
+        let copy = tokio::task::spawn_blocking(move || unpack(from, output, disk_bytes, &c));
+        // Both ends: zstd ends when its pipe closes, the copy when zstd does.
+        // What it complains of is the archive's doing too: enough for a message, then its
+        // pipe closes.
+        let mut said = child.stderr.take().expect("piped").take(4096);
+        let mut err = Vec::new();
+        let (copied, _, out) = tokio::join!(
+            copy,
+            async {
+                let _ = said.read_to_end(&mut err).await;
+                drop(said);
+            },
+            child.wait()
+        );
+        let status = out.map_err(|e| format!("zstd: {e}"))?;
+        let copied = copied.map_err(|e| e.to_string())?;
+        if let Err(e) = &copied {
+            return Err(e.to_string());
+        }
+        if !status.success() {
+            return Err(format!(
+                "zstd: {status} {}",
+                String::from_utf8_lossy(&err).trim()
+            ));
+        }
+        let (t, d, c) = (tmp.to_owned(), dir.to_owned(), cancel.clone());
+        blocking(move || {
+            if c.is_cancelled() {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            std::fs::rename(&t, d.join("disk.raw"))?;
+            fsync_dir(&d)
+        })
+        .await
+        .map_err(|e| e.to_string())
+    };
+    if let Err(e) = run.await {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
     crate::crash_point!("firecracker::restore_disk::after_rename");
     for f in [ARCHIVE, ARCHIVE_META] {
         let _ = std::fs::remove_file(dir.join(f));
     }
     let _ = fsync_dir(dir);
     Ok(())
+}
+
+/// Writes what `from` yields to `to`, of `size` bytes in the end and with holes where it is
+/// zero, durably. Err if it yields more.
+fn unpack(
+    mut from: std::fs::File,
+    to: std::fs::File,
+    size: u64,
+    cancel: &CancellationToken,
+) -> std::io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::FileExt;
+    to.set_len(size)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut at = 0u64;
+    loop {
+        let mut n = 0;
+        while n < buf.len() {
+            match from.read(&mut buf[n..])? {
+                0 => break,
+                r => n += r,
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        if n == 0 {
+            break;
+        }
+        if at + n as u64 > size {
+            return Err(std::io::Error::other(format!(
+                "the archive holds more than its disk's {size} bytes"
+            )));
+        }
+        for (i, block) in buf[..n].chunks(64 << 10).enumerate() {
+            if block.iter().any(|b| *b != 0) {
+                to.write_all_at(block, at + (i as u64 * (64 << 10)))?;
+            }
+        }
+        at += n as u64;
+    }
+    to.sync_all()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -639,7 +699,7 @@ mod tests {
         assert!(st.success());
         std::fs::remove_file(&disk).unwrap();
         restore_files(
-            &zstd,
+            tokio::process::Command::new(&zstd),
             d,
             &d.join("disk.raw.t.tmp"),
             64 << 20,
@@ -663,9 +723,15 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         assert!(
-            restore_files(&zstd, d, &d.join("disk.raw.t.tmp"), 64 << 20, &cancel)
-                .await
-                .is_err()
+            restore_files(
+                tokio::process::Command::new(&zstd),
+                d,
+                &d.join("disk.raw.t.tmp"),
+                64 << 20,
+                &cancel
+            )
+            .await
+            .is_err()
         );
         assert!(d.join(ARCHIVE).exists() && !disk.exists() && !d.join("disk.raw.t.tmp").exists());
     }
@@ -713,7 +779,7 @@ mod tests {
         assert!(n > 8 << 20 && n < 9 << 20, "compressed to {n} bytes");
         std::fs::remove_file(&disk).unwrap();
         restore_files(
-            &zstd,
+            tokio::process::Command::new(&zstd),
             d,
             &d.join("disk.raw.t.tmp"),
             data.len() as u64,
@@ -733,6 +799,38 @@ mod tests {
             compress(&zstd, &disk, &tmp, u64::MAX, 0, &cancelled).await,
             Err(RuntimeError::Cancelled)
         ));
+    }
+
+    /// An archive that unpacks to more than its disk is stopped there, and leaves nothing.
+    #[tokio::test]
+    async fn an_archive_bigger_than_its_disk_is_refused() {
+        let Some(zstd) = on_path(Path::new("zstd")) else {
+            eprintln!("skipped: no zstd");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // 256 MiB of one byte are a few KiB packed.
+        std::fs::write(d.join("big"), vec![b'x'; 256 << 20]).unwrap();
+        let st = std::process::Command::new(&zstd)
+            .args(["-q", "--rm", "-o"])
+            .arg(d.join(ARCHIVE))
+            .arg(d.join("big"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let tmp = d.join("disk.raw.t.tmp");
+        let e = restore_files(
+            tokio::process::Command::new(&zstd),
+            d,
+            &tmp,
+            8 << 20,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("more than its disk"), "{e}");
+        assert!(!tmp.exists() && !d.join("disk.raw").exists() && d.join(ARCHIVE).exists());
     }
 
     /// Startup recovery: leftover temporaries go, and so does an archive beside its disk.

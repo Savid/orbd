@@ -2,7 +2,8 @@
 //!
 //! Client certificates are optional at the TLS layer (enrolling agents have none yet)
 //! but always chain-verified when presented. `Session` and `Renew` then require one
-//! naming an active agent with its registered key; `Enroll` is the only call without.
+//! naming an active agent with its registered key, as do `SendOrb` and `FetchOrb`;
+//! `Enroll` is the only call without.
 
 use super::{AgentSlot, Inner, MISSED_HEARTBEATS, registry};
 use crate::config::coordinator::CoordinatorConfig;
@@ -254,6 +255,29 @@ impl Service {
     }
 }
 
+impl Service {
+    /// The active agent that makes `request`: its certificate is current and for the key
+    /// it is registered with.
+    fn agent_of<T>(&self, request: &Request<T>) -> Result<AgentId, Status> {
+        let (id, cert) = client_cert(request)?;
+        if cert.not_after_ms <= unix_ms_now() {
+            return Err(denied(&id, "certificate expired"));
+        }
+        let agent = AgentId::new(id.clone());
+        let active = self
+            .inner
+            .lock()
+            .agents
+            .get(&agent)
+            .is_some_and(|s| !s.removed && s.key_sha256 == cert.key_sha256);
+        if !active {
+            return Err(denied(&id, "not an active agent with this key"));
+        }
+        Ok(agent)
+    }
+}
+
+type OrbStream = Pin<Box<dyn Stream<Item = Result<pb::OrbPart, Status>> + Send>>;
 type SessionStream = Pin<Box<dyn Stream<Item = Result<pb::CoordinatorEvent, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -291,9 +315,16 @@ impl AgentControl for Service {
             )));
         }
         let agent = AgentId::new(cert_agent);
+        inner
+            .hear_epoch(&agent, &cert.key_sha256, hello.highest_epoch)
+            .await
+            .map_err(|e| Status::failed_precondition(format!("{e:#}")))?;
         let Some((sid, cancel, rx)) = inner.open_session(&agent, &cert.key_sha256, hello) else {
             return Err(denied(agent.as_str(), "not an active agent with this key"));
         };
+        if let Err(e) = inner.all_heard().await {
+            tracing::error!(error = %format!("{e:#}"), "recording that every agent has connected");
+        }
         metrics::counter!("orbd_fleet_messages_total", "type" => "hello").increment(1);
         tracing::info!(%agent, session = %sid, "agent session opened");
 
@@ -326,6 +357,32 @@ impl AgentControl for Service {
         Ok(Response::new(Box::pin(
             UnboundedReceiverStream::new(rx).map(Ok),
         )))
+    }
+
+    async fn send_orb(
+        &self,
+        request: Request<Streaming<pb::OrbPart>>,
+    ) -> Result<Response<pb::SendOrbResponse>, Status> {
+        let agent = self.agent_of(&request)?;
+        self.inner
+            .transfers
+            .send(&agent, request.into_inner())
+            .await?;
+        Ok(Response::new(pb::SendOrbResponse {}))
+    }
+
+    type FetchOrbStream = OrbStream;
+
+    async fn fetch_orb(
+        &self,
+        request: Request<pb::FetchOrbRequest>,
+    ) -> Result<Response<Self::FetchOrbStream>, Status> {
+        let agent = self.agent_of(&request)?;
+        let parts = self
+            .inner
+            .transfers
+            .fetch(&agent, &request.into_inner().move_id)?;
+        Ok(Response::new(Box::pin(parts)))
     }
 
     async fn enroll(

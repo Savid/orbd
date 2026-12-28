@@ -159,6 +159,13 @@ pub struct ArchiveInfo {
     pub restoring: bool,
 }
 
+/// An orb as [`crate::bundle`] carries it (see [`Runtime::export`]).
+#[derive(Clone, Debug)]
+pub struct Export {
+    pub meta: serde_json::Value,
+    pub files: Vec<crate::bundle::Source>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogStream {
     Stdout,
@@ -336,6 +343,76 @@ pub trait Runtime: Send + Sync {
         key: &ProjectSnapshotKey,
         ctx: &OpContext,
     ) -> Result<ProjectSnapshotRef, RuntimeError>;
+
+    /// Whether the runtime can hand its orbs to other agents and take theirs
+    /// ([`export`](Self::export) and the imports below): `Some` of an identity, equal
+    /// between two hosts that can restore each other's memory checkpoints (empty: none
+    /// can).
+    fn moves(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the orb's disk itself is there, whole, and not only what is kept beside it:
+    /// another agent's copy may be deleted on that word.
+    fn has_disk(&self, _orb: OrbId) -> bool {
+        true
+    }
+
+    /// The files that make up a stopped orb, with its checkpoint `checkpoint` if given
+    /// (an error if it cannot be restored), and the runtime's description of it, for
+    /// [`crate::bundle`]. The orb must stay as it is while they are read; the caller (its
+    /// fence, see `agent::moves`) sees to that. An archived disk is exported as it is.
+    async fn export(
+        &self,
+        _orb: &OrbDefinition,
+        _checkpoint: Option<&SleepCheckpointRef>,
+        _ctx: &OpContext,
+    ) -> Result<Export, RuntimeError> {
+        Err(RuntimeError::Unsupported("moving orbs".into()))
+    }
+
+    /// Judges the header of an export received for `orb`, before any of its data is
+    /// written. It comes from another host: nothing in it is trusted.
+    fn check_import(
+        &self,
+        _orb: &OrbDefinition,
+        _checkpoint: Option<&SleepCheckpointRef>,
+        _header: &crate::bundle::Header,
+    ) -> Result<(), String> {
+        Err("this runtime takes no orbs from other hosts".into())
+    }
+
+    /// Checks the files received in `dir/files` and turns them, in `dir`, into the orb as
+    /// this host would hold it, durably, claiming what it needs of the host. The orb does
+    /// not exist here until [`publish_import`](Self::publish_import). A checkpoint this
+    /// host cannot restore is an error.
+    async fn stage_import(
+        &self,
+        _orb: &OrbDefinition,
+        _checkpoint: Option<&SleepCheckpointRef>,
+        _header: crate::bundle::Header,
+        _dir: &std::path::Path,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Unsupported("moving orbs".into()))
+    }
+
+    /// Makes the orb staged in `dir` exist, atomically and durably. Safe to call again
+    /// after a crash. `NotFound` if there is neither a staged orb nor the orb.
+    async fn publish_import(
+        &self,
+        _orb: OrbId,
+        _dir: &std::path::Path,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Unsupported("moving orbs".into()))
+    }
+
+    /// Gives up what [`stage_import`](Self::stage_import) claimed for an orb that never
+    /// became one here. What is in the orb's place is removed only if it was put there by
+    /// [`publish_import`](Self::publish_import) (`placed`). Idempotent; the caller removes
+    /// `dir`.
+    async fn discard_import(&self, _orb: OrbId, _placed: bool) -> Result<(), RuntimeError> {
+        Ok(())
+    }
 
     /// Removes everything for the orb. Idempotent.
     async fn delete(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError>;

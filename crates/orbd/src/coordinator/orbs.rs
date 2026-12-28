@@ -32,6 +32,7 @@ pub struct OrbsService {
     pub(super) policy: Policy,
     /// Which threads are archived, when the coordinator asks Amp.
     pub(super) threads: Option<crate::amp::threads::Threads>,
+    pub(super) moves: super::moves::Views,
 }
 
 /// Commands read per orb for its failures and its open command.
@@ -64,6 +65,8 @@ struct Snapshot {
     own: HashMap<OrbId, Resources>,
     /// What is left of each orb whose delete failed.
     failed_deletes: HashMap<OrbId, DeleteLeft>,
+    /// Where orbs being moved are going.
+    moving_to: HashMap<OrbId, String>,
 }
 
 #[tonic::async_trait]
@@ -155,7 +158,13 @@ impl Orbs for OrbsService {
         let r = request.into_inner();
         let min_asleep = (!r.force).then(|| Duration::from_secs(r.min_asleep_secs));
         let message = self
-            .job(&r.amp_orb_id, OperatorJob::Delete { min_asleep })
+            .job(
+                &r.amp_orb_id,
+                OperatorJob::Delete {
+                    min_asleep,
+                    give_up: r.give_up,
+                },
+            )
             .await?;
         Ok(Response::new(pb::DeleteOrbResponse { message }))
     }
@@ -167,6 +176,52 @@ impl Orbs for OrbsService {
         let r = request.into_inner();
         let message = self.job(&r.amp_orb_id, OperatorJob::Pause).await?;
         Ok(Response::new(pb::PauseOrbResponse { message }))
+    }
+
+    async fn move_orb(
+        &self,
+        request: Request<pb::MoveOrbRequest>,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        let r = request.into_inner();
+        if r.to_agent.is_empty() {
+            return Err(Status::invalid_argument("which agent to move it to?"));
+        }
+        let amp_orb_id = self.named(&r.amp_orb_id).await?;
+        self.ask(|reply| Msg::MoveOrb {
+            amp_orb_id,
+            to: crate::model::AgentId::new(r.to_agent),
+            lose_processes: r.lose_processes,
+            reply,
+        })
+        .await
+    }
+
+    async fn cancel_move(
+        &self,
+        request: Request<pb::CancelMoveRequest>,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        let r = request.into_inner();
+        let amp_orb_id = self.named(&r.amp_orb_id).await?;
+        self.ask(|reply| Msg::CancelMove {
+            amp_orb_id,
+            old_copy: r.old_copy,
+            reply,
+        })
+        .await
+    }
+
+    async fn delete_copy(
+        &self,
+        request: Request<pb::CopyRequest>,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        self.copy(request.into_inner(), true).await
+    }
+
+    async fn locate(
+        &self,
+        request: Request<pb::CopyRequest>,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        self.copy(request.into_inner(), false).await
     }
 }
 
@@ -391,6 +446,7 @@ impl OrbsService {
                     pools,
                     own: store::running_reservations(c)?,
                     failed_deletes,
+                    moving_to: super::moves::moving_to(c)?,
                 })
             })
             .await
@@ -484,6 +540,12 @@ impl OrbsService {
                     }
                 }
             }
+            let doubt = |v: &pb::OrbMove| v.phase.is_empty() && !v.problem.is_empty();
+            let views = self.moves.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = views.get(&orb.id).filter(|v| doubt(v)) {
+                wake_blockers.push(blocker(FailureCode::BackendUnavailable, v.problem.clone()));
+            }
+            drop(views);
             let mut failures = failing(&outcomes(orb, *created, commands, &snap.requests));
             let failures_since_success = failures.len() as u32;
             failures.truncate(MAX_FAILURES);
@@ -547,6 +609,13 @@ impl OrbsService {
                     .failed_deletes
                     .get(&orb.id)
                     .map(|left| *left == DeleteLeft::Finish),
+                moving_to: snap.moving_to.get(&orb.id).cloned().unwrap_or_default(),
+                r#move: self
+                    .moves
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&orb.id)
+                    .cloned(),
             });
         }
         out
@@ -592,9 +661,43 @@ impl OrbsService {
         }
     }
 
-    /// Runs `job` on the orb named exactly by `query` (see [`resolve_exact`]) through
-    /// the coordinator and waits for its result message.
-    async fn job(&self, query: &str, job: OperatorJob) -> Result<String, Status> {
+    /// Sends the core a request about a move and waits for its answer.
+    async fn ask(
+        &self,
+        msg: impl FnOnce(super::moves::MoveReply) -> Msg,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.core
+            .send(msg(reply))
+            .await
+            .map_err(|_| Status::unavailable("coordinator is shutting down"))?;
+        let message = answer.await.map_err(|_| {
+            Status::unknown(
+                "the coordinator stopped or failed meanwhile: it gives a move up, or finishes \
+                 it if the orb had arrived (`orbd orb show` says where it is)",
+            )
+        })??;
+        Ok(Response::new(pb::MoveOrbResponse { message }))
+    }
+
+    async fn copy(
+        &self,
+        r: pb::CopyRequest,
+        delete: bool,
+    ) -> Result<Response<pb::MoveOrbResponse>, Status> {
+        let amp_orb_id = self.named(&r.amp_orb_id).await?;
+        self.ask(|reply| Msg::Copy {
+            amp_orb_id,
+            agent: crate::model::AgentId::new(r.agent_id),
+            delete,
+            force: r.force,
+            reply,
+        })
+        .await
+    }
+
+    /// The Amp id of the orb named exactly by `query` (see [`resolve_exact`]).
+    async fn named(&self, query: &str) -> Result<AmpOrbId, Status> {
         let live = self.live().await?;
         let id = match resolve_exact(&live, query) {
             Some((o, _, _)) => o.identity.amp_orb_id.0.clone(),
@@ -604,8 +707,14 @@ impl OrbsService {
                 ))
             })?,
         };
-        let amp_orb_id = AmpOrbId::parse(&id)
-            .map_err(|_| Status::invalid_argument(format!("{query:?} is not an orb id")))?;
+        AmpOrbId::parse(&id)
+            .map_err(|_| Status::invalid_argument(format!("{query:?} is not an orb id")))
+    }
+
+    /// Runs `job` on the orb `query` names (see [`Self::named`]) through the coordinator
+    /// and waits for its result message.
+    async fn job(&self, query: &str, job: OperatorJob) -> Result<String, Status> {
+        let amp_orb_id = self.named(query).await?;
         let (tx, mut rx) = mpsc::channel(64);
         self.core
             .send(Msg::OperatorJob {

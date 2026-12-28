@@ -17,6 +17,50 @@ pub struct Db {
 /// version is refused (delete the state directory to start over).
 const SCHEMA_VERSION: i64 = 2;
 
+/// Moves of orbs between agents (see `super::moves`). Added after version 2 without a new
+/// version, at every open: an older orbd opens the database too. It ignores moves, and
+/// still refuses to change an orb's location.
+///
+/// A location changes only together with the move that explains it: from its source to
+/// its target once `committed`, and back only if the target turned out not to have the
+/// orb (`aborting`).
+///
+/// `epochs`: the epoch of each start (see `super::epoch`), added in the same way.
+const MOVES: &str = r#"
+CREATE TABLE IF NOT EXISTS epochs (epoch INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS moves (
+    id TEXT PRIMARY KEY,
+    orb_id TEXT NOT NULL REFERENCES orbs(id),
+    source_json TEXT NOT NULL,
+    target_json TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN
+        ('fencing', 'copying', 'committed', 'releasing', 'aborting')),
+    -- The orb's observation before the move, for the way back.
+    observation_json TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    -- The orb's last command at the commit: more since, and it was used at the target.
+    generation INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
+DROP TRIGGER IF EXISTS orbs_identity_immutable;
+CREATE TRIGGER orbs_identity_immutable
+BEFORE UPDATE OF id, amp_endpoint, amp_orb_id, offering_id, spec_json, spec_digest
+ON orbs
+BEGIN
+    SELECT RAISE(ABORT, 'orb offering and spec are immutable');
+END;
+CREATE TRIGGER IF NOT EXISTS orbs_location_moves
+BEFORE UPDATE OF location_json ON orbs
+WHEN NOT EXISTS (SELECT 1 FROM moves m WHERE m.orb_id = OLD.id AND (
+    m.phase = 'committed' AND m.source_json = OLD.location_json
+        AND m.target_json = NEW.location_json
+    OR m.phase = 'aborting' AND m.target_json = OLD.location_json
+        AND m.source_json = NEW.location_json))
+BEGIN
+    SELECT RAISE(ABORT, 'orb location changes only by a move');
+END;
+"#;
+
 const SCHEMA: &str = r#"
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
@@ -143,11 +187,16 @@ CREATE INDEX join_tokens_agent ON join_tokens (agent_id);
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with(path, SCHEMA, SCHEMA_VERSION)
+        Self::open_and(path, SCHEMA, SCHEMA_VERSION, MOVES)
     }
 
     /// Opens a database with its own schema (backend-private stores, e.g. Boat's).
     pub(crate) fn open_with(path: &Path, schema: &str, version: i64) -> Result<Self> {
+        Self::open_and(path, schema, version, "")
+    }
+
+    /// `always`: run at every open, after the schema exists.
+    fn open_and(path: &Path, schema: &str, version: i64, always: &str) -> Result<Self> {
         let mut conn =
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -155,6 +204,12 @@ impl Db {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         migrate(&mut conn, path, schema, version)?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(always)?;
+        if !always.is_empty() && tx.prepare("SELECT generation FROM moves").is_err() {
+            tx.execute_batch("ALTER TABLE moves ADD COLUMN generation INTEGER")?;
+        }
+        tx.commit()?;
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("orbd-db".into())
@@ -189,6 +244,7 @@ pub(crate) fn test_connection() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", "ON").unwrap();
     conn.execute_batch(SCHEMA).unwrap();
+    conn.execute_batch(MOVES).unwrap();
     conn
 }
 

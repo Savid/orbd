@@ -145,7 +145,7 @@ impl<'a> DiskTools<'a> {
 
 /// `program` in `jail`, with a plain PATH.
 #[cfg(target_os = "linux")]
-fn jailed_command(
+pub(crate) fn jailed_command(
     jail: &orbd_vm::jail::Jail,
     program: &Path,
 ) -> std::io::Result<tokio::process::Command> {
@@ -158,7 +158,7 @@ fn jailed_command(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn jailed_command(
+pub(crate) fn jailed_command(
     _jail: &orbd_vm::jail::Jail,
     _program: &Path,
 ) -> std::io::Result<tokio::process::Command> {

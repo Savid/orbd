@@ -18,7 +18,7 @@ use crate::secrets::{PermittedGuestEnv, SecretKey};
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -70,6 +70,27 @@ pub enum Msg {
         job: OperatorJob,
         tx: EventTx,
     },
+    /// `orbd orb move`: moves a stopped orb to another agent (see `super::moves`).
+    MoveOrb {
+        amp_orb_id: AmpOrbId,
+        to: AgentId,
+        lose_processes: bool,
+        reply: super::moves::MoveReply,
+    },
+    /// `orbd orb move --cancel`.
+    CancelMove {
+        amp_orb_id: AmpOrbId,
+        old_copy: bool,
+        reply: super::moves::MoveReply,
+    },
+    /// `orbd orb locate`, or `delete-copy`.
+    Copy {
+        amp_orb_id: AmpOrbId,
+        agent: AgentId,
+        delete: bool,
+        force: bool,
+        reply: super::moves::MoveReply,
+    },
     HookFinished {
         hook: Hook,
         result: std::result::Result<(), String>,
@@ -83,6 +104,8 @@ pub enum OperatorJob {
     /// it whatever it is doing.
     Delete {
         min_asleep: Option<Duration>,
+        /// Also an orb that agents which cannot be asked may have.
+        give_up: bool,
     },
 }
 
@@ -100,9 +123,15 @@ pub struct Core {
     last_reconcile: HashMap<OperationId, Instant>,
     /// Orbs an idle reclaim was attempted for, and when (retried at most hourly).
     last_reclaim: HashMap<OrbId, Instant>,
-    policy: Policy,
+    pub(super) policy: Policy,
     ticks: u64,
     waker: Option<Waker>,
+    pub(super) moves: HashMap<MoveId, super::moves::Live>,
+    pub(super) strays: HashMap<OrbId, super::strays::Stray>,
+    /// Orbs that agents list and this database does not know, as after a backup was put back.
+    pub(super) unknown_orbs: HashSet<(Location, OrbId)>,
+    /// How the moves are, for operators; renewed every second.
+    pub move_views: super::moves::Views,
 }
 
 /// Placement and lifecycle policy from the coordinator config.
@@ -114,7 +143,7 @@ pub struct Policy {
     pub idle_orb_ttl: Option<Duration>,
 }
 
-enum Step {
+pub(super) enum Step {
     /// Request finished without a command; look at the next queued request.
     Finished,
     /// A command now occupies the orb.
@@ -124,7 +153,7 @@ enum Step {
 
 type Refusal = CommandFailure;
 
-fn refuse(code: FailureCode, message: impl Into<String>) -> Refusal {
+pub(super) fn refuse(code: FailureCode, message: impl Into<String>) -> Refusal {
     CommandFailure {
         code,
         message: message.into(),
@@ -147,6 +176,10 @@ impl Core {
     ) -> Self {
         Self {
             waker: None,
+            moves: HashMap::new(),
+            strays: HashMap::new(),
+            unknown_orbs: HashSet::new(),
+            move_views: Default::default(),
             db,
             key,
             epoch,
@@ -180,6 +213,7 @@ impl Core {
                 self.start_reconcile(cmd.operation_id);
             }
         }
+        self.recover_moves().await?;
         for (ep, orb) in self.db.call(|c| store::queue_keys(c)).await? {
             self.evaluate(&ep, &orb).await;
         }
@@ -237,6 +271,53 @@ impl Core {
                     let _ = tx
                         .send(Err(GrpcStatus::unavailable("coordinator internal error")))
                         .await;
+                }
+            }
+            Msg::MoveOrb {
+                amp_orb_id,
+                to,
+                lose_processes,
+                reply,
+            } => {
+                // An error drops `reply`, which its caller sees.
+                if let Err(err) = self.start_move(amp_orb_id, to, lose_processes, reply).await {
+                    tracing::error!(error = %format!("{err:#}"), "moving an orb failed");
+                }
+            }
+            Msg::CancelMove {
+                amp_orb_id,
+                old_copy,
+                reply,
+            } => {
+                let r = match self.orb_named(&amp_orb_id).await {
+                    Ok(Ok(orb)) => self.cancel_move(orb, old_copy, reply).await,
+                    Ok(Err(status)) => {
+                        let _ = reply.send(Err(status));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(err) = r {
+                    tracing::error!(error = %format!("{err:#}"), "cancelling a move failed");
+                }
+            }
+            Msg::Copy {
+                amp_orb_id,
+                agent,
+                delete,
+                force,
+                reply,
+            } => {
+                let r = match self.orb_named(&amp_orb_id).await {
+                    Ok(Ok(orb)) => self.order_copy(orb, agent, delete, force, reply).await,
+                    Ok(Err(status)) => {
+                        let _ = reply.send(Err(status));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(err) = r {
+                    tracing::error!(error = %format!("{err:#}"), "an order about a copy of an orb failed");
                 }
             }
             Msg::HookFinished { hook, result } => {
@@ -408,7 +489,7 @@ impl Core {
 
     /// Best-effort delivery to a connected client. Disconnected clients are dropped;
     /// accepted work never depends on them.
-    fn send_event(&mut self, inv: InvocationId, ev: pb::DispatchEvent) {
+    pub(super) fn send_event(&mut self, inv: InvocationId, ev: pb::DispatchEvent) {
         if let Some(tx) = self.subs.get(&inv)
             && let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Ok(ev))
         {
@@ -449,7 +530,7 @@ impl Core {
 
     /// Starts, attaches or finishes queued requests for one orb identity, FIFO. Infra
     /// errors leave the queue untouched; the next tick retries.
-    async fn evaluate(&mut self, ep: &str, orb: &str) {
+    pub(super) async fn evaluate(&mut self, ep: &str, orb: &str) {
         loop {
             match self.evaluate_head(ep, orb).await {
                 Ok(true) => continue,
@@ -498,7 +579,11 @@ impl Core {
             }
             return Ok(false);
         }
-        match self.start(&head).await? {
+        let step = match self.job_while_moving(&head).await? {
+            Some(step) => step,
+            None => self.start(&head).await?,
+        };
+        match step {
             Step::Finished => Ok(true),
             Step::Started | Step::Waiting => Ok(false),
         }
@@ -527,13 +612,18 @@ impl Core {
         self.finish_req(req, result).await
     }
 
-    async fn finish_plain(&mut self, req: &Req, status: Status, msg: &str) -> Result<Step> {
+    pub(super) async fn finish_plain(
+        &mut self,
+        req: &Req,
+        status: Status,
+        msg: &str,
+    ) -> Result<Step> {
         self.finish_req(req, StoredResult::plain(status, msg))
             .await?;
         Ok(Step::Finished)
     }
 
-    async fn finish_refused(
+    pub(super) async fn finish_refused(
         &mut self,
         req: &Req,
         orb: Option<&OrbRecord>,
@@ -1015,7 +1105,7 @@ impl Core {
     }
 
     /// `refusal`: placement found no host. None: carry on as without `wake:`.
-    async fn hold(
+    pub(super) async fn hold(
         &mut self,
         head: &Req,
         orb: Option<&OrbRecord>,
@@ -1046,7 +1136,7 @@ impl Core {
         }
     }
 
-    async fn candidates(
+    pub(super) async fn candidates(
         &self,
         backend: &Arc<dyn ComputeBackend>,
         req: PlacementRequest,
@@ -1064,7 +1154,7 @@ impl Core {
         }
     }
 
-    async fn pool_used(
+    pub(super) async fn pool_used(
         &self,
         cand: &PlacementCandidate,
         exclude: Option<OrbId>,
@@ -1453,7 +1543,7 @@ impl Core {
     }
 
     /// The room `cand` keeps for waking the orbs recently asleep or stopped on it (they
-    /// cannot wake anywhere else): what the largest of their wakes needs, resource by
+    /// wake nowhere else unless an operator moves them): what the largest of their wakes needs, resource by
     /// resource ([`wake_demand`], with what the host reports each wake frees), computed
     /// by the database. Not for orbs being deleted, faulted, retired, asleep longer than
     /// [`WAKE_ROOM_RECENT`], or archived (their agent already keeps the largest archived
@@ -1548,14 +1638,8 @@ impl Core {
                 work_remaining_ms: cmd.work_deadline_ms.saturating_sub(now),
                 cleanup_remaining_ms: cmd.cleanup_deadline_ms.saturating_sub(now),
             },
-            orb: OrbDefinition {
-                id: orb.id,
-                identity: orb.identity.clone(),
-                offering_id: orb.offering_id.clone(),
-                spec: orb.spec.clone(),
-                spec_digest: orb.spec_digest.clone(),
-                egress: current_egress(&self.offerings, &orb),
-            },
+            orb: self.definition(&orb),
+            orb_exists: store::has_disk(&orb),
             location: orb.location.clone(),
             secrets,
         };
@@ -1713,6 +1797,8 @@ impl Core {
         orbs: Vec<(OrbId, u64, OrbState)>,
     ) -> Result<()> {
         for (orb, generation, state) in orbs {
+            self.copy_reported(&location, orb, generation, &state)
+                .await?;
             let (loc, st, now) = (location.clone(), state.clone(), unix_ms_now());
             let replaced = self
                 .db
@@ -1787,6 +1873,9 @@ impl Core {
                 self.complete(key, outcome, true).await?;
             }
             BackendEvent::ReconcileNeeded { key } => self.start_reconcile(key.operation_id),
+            BackendEvent::Removing { location, reply } => {
+                let _ = reply.send(self.said_to_be_on(&location).await?);
+            }
             BackendEvent::Removed { location } => {
                 // Its host will never run, or answer for, what it was sent: those commands
                 // end failed, the orbs as last recorded, so a spawn of one that never
@@ -1811,6 +1900,7 @@ impl Core {
                     );
                     self.complete(key, outcome, false).await?;
                 }
+                self.moves_host_changed(&location).await?;
             }
             BackendEvent::AvailabilityChanged {
                 location,
@@ -1831,8 +1921,12 @@ impl Core {
                             self.submit_command(cmd.operation_id).await;
                         }
                     }
-                    self.reconcile_location(location);
+                    self.reconcile_location(location.clone());
                 }
+                self.moves_host_changed(&location).await?;
+            }
+            BackendEvent::Move { location, report } => {
+                self.move_reported(location, report).await?;
             }
             BackendEvent::OrbsObserved { location, orbs } => {
                 self.orbs_reported(location, orbs).await?;
@@ -2107,7 +2201,10 @@ impl Core {
             self.finish_req(&req, result).await?;
         }
 
-        // 4. Housekeeping and metrics.
+        // 4. Moves: repeat unanswered orders, give up what stalls.
+        self.tick_moves().await;
+
+        // 5. Housekeeping and metrics.
         if self.ticks.is_multiple_of(600) {
             let cutoff = now.saturating_sub(3_600_000);
             self.db.call(move |c| store::gc(c, cutoff)).await?;
@@ -2174,7 +2271,11 @@ impl Core {
             .retain(|_, t| t.elapsed() < Duration::from_secs(3600));
         let idle = self.db.call(move |c| store::idle_orbs(c, cutoff)).await?;
         for orb in idle {
-            if self.last_reclaim.contains_key(&orb.id) {
+            let unclear = self
+                .strays
+                .get(&orb.id)
+                .is_some_and(|s| s.problem.is_some());
+            if unclear || self.last_reclaim.contains_key(&orb.id) {
                 continue;
             }
             self.last_reclaim.insert(orb.id, Instant::now());
@@ -2188,7 +2289,9 @@ impl Core {
                 "deleting orb asleep past the idle TTL"
             );
             metrics::counter!("orbd_idle_orbs_reclaimed_total").increment(1);
-            self.queue_job(&orb, ReqAction::Delete, now, None).await?;
+            let by = store::by_operator(orb.id);
+            self.queue_job(&orb, ReqAction::Delete, by, now, None)
+                .await?;
         }
         Ok(())
     }
@@ -2214,21 +2317,21 @@ impl Core {
     ) -> Result<()> {
         let now = unix_ms_now();
         let min_asleep = match job {
-            OperatorJob::Delete { min_asleep } => min_asleep,
+            OperatorJob::Delete { min_asleep, .. } => min_asleep,
             OperatorJob::Pause => None,
         };
         let cutoff = min_asleep.map(|m| now.saturating_sub(m.as_millis() as u64));
-        let mut endpoints: Vec<AmpEndpointId> = self
-            .offerings
-            .values()
-            .map(|o| o.amp_endpoint.clone())
-            .collect();
-        endpoints.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        endpoints.dedup();
+        let endpoints = self.endpoints();
         // A forced delete also takes an orb whose earlier delete did not finish (it has a
         // tombstone but is not deleted): Amp's next spawn finishes only a delete of Amp's own
         // ([`DeleteLeft`]).
-        let force = matches!(job, OperatorJob::Delete { min_asleep: None });
+        let force = matches!(
+            job,
+            OperatorJob::Delete {
+                min_asleep: None,
+                ..
+            }
+        );
         let id = amp_orb_id.clone();
         let (orbs, idle) = self
             .db
@@ -2295,15 +2398,33 @@ impl Core {
                 _ => "pausing",
             }
         );
-        self.queue_job(&orb, action, now, Some(tx)).await
+        let by = match job {
+            OperatorJob::Delete { give_up: true, .. } => store::by_operator_giving_up(orb.id),
+            _ => store::by_operator(orb.id),
+        };
+        self.queue_job(&orb, action, by, now, Some(tx)).await
+    }
+
+    /// Every Amp endpoint an orb may belong to.
+    pub(super) fn endpoints(&self) -> Vec<AmpEndpointId> {
+        let mut endpoints: Vec<AmpEndpointId> = self
+            .offerings
+            .values()
+            .map(|o| o.amp_endpoint.clone())
+            .collect();
+        endpoints.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        endpoints.dedup();
+        endpoints
     }
 
     /// Queues a pause or delete request for `orb`, and only for this incarnation of it
-    /// ([`store::by_operator`]), and starts it if the orb is free. With `tx`, the caller follows it like a dispatch.
+    /// ([`store::by_operator`]), and starts it if the orb is free. With `tx`, the caller
+    /// follows it like a dispatch.
     async fn queue_job(
         &mut self,
         orb: &OrbRecord,
         action: ReqAction,
+        by: String,
         now: u64,
         tx: Option<EventTx>,
     ) -> Result<()> {
@@ -2314,7 +2435,7 @@ impl Core {
             amp_endpoint: orb.identity.amp_endpoint.clone(),
             amp_orb_id: orb.identity.amp_orb_id.clone(),
             action,
-            fingerprint: Some(store::by_operator(orb.id)),
+            fingerprint: Some(by),
             seq: 0,
             start_ms: due.start_ms,
             work_deadline_ms: due.work_ms,
@@ -2360,7 +2481,7 @@ fn js<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("serializable")
 }
 
-fn gib(bytes: u64) -> String {
+pub(super) fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / GIB as f64)
 }
 
@@ -2368,8 +2489,8 @@ fn gib(bytes: u64) -> String {
 /// better): the scarcer of its free memory (capacity less running orbs) and its usable
 /// disk (filesystem free space less the reserve and running orbs' headroom), each as a
 /// fraction of the host's own (in millionths). By memory alone, the host with the most
-/// free memory took every new orb however full its disk was, and orbs cannot move
-/// between hosts; this way a host whose disk is filling up takes fewer, while memory
+/// free memory took every new orb however full its disk was, and orbs only move between
+/// hosts when an operator says so; this way a host whose disk is filling up takes fewer, while memory
 /// still decides between hosts whose disks have room. Shares, not bytes: hosts fill
 /// evenly, rather than the biggest taking orbs until it is as empty as the others.
 pub(super) fn room_score(cand: &PlacementCandidate, used: &store::PoolUse) -> u64 {
@@ -2820,7 +2941,7 @@ fn limiting(refusals: &[(String, Vec<(FailureCode, String)>)]) -> FailureCode {
 /// placed or spilled) has it now, which its agent applies from the orb's next launch on.
 /// None for an unrestricted orb, and for one whose orb type is gone (renamed) or no
 /// longer has `egress`: its agent then keeps the policy it last applied.
-fn current_egress(
+pub(super) fn current_egress(
     offerings: &HashMap<OfferingId, Offering>,
     orb: &OrbRecord,
 ) -> Option<crate::model::EgressPolicy> {

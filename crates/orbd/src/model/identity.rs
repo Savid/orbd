@@ -106,6 +106,10 @@ uuid_id!(
     InvocationId
 );
 uuid_id!(
+    /// Id of one move of an orb from one agent to another.
+    MoveId
+);
+uuid_id!(
     /// Allocation id recorded before an external backend creates anything.
     AllocationId
 );

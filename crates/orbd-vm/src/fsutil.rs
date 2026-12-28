@@ -15,6 +15,13 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         .create(dir)
 }
 
+/// [`create_private_dir`], and `dir` is there after a power cut too: syncing what is in a
+/// directory does not promise the directory's own entry.
+pub fn create_private_dir_durable(dir: &Path) -> std::io::Result<()> {
+    create_private_dir(dir)?;
+    fsync_dir(parent(dir))
+}
+
 pub fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
@@ -76,18 +83,17 @@ pub fn remove_via_trash(path: &Path, trash: &Path) -> std::io::Result<()> {
 /// The first step of [`remove_via_trash`]: renames `path` into `trash` under a unique
 /// name and returns that name (None if `path` is missing). Delete it with [`remove`].
 pub fn move_to_trash(path: &Path, trash: &Path) -> std::io::Result<Option<PathBuf>> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    move_to_trash_as(path, trash, &name)
+}
+
+/// The same under a name that starts with `name` and a dash.
+pub fn move_to_trash_as(path: &Path, trash: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
     if std::fs::symlink_metadata(path).is_err() {
         return Ok(None);
     }
     std::fs::create_dir_all(trash)?;
-    let name = format!(
-        "{}-{}",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let dest = trash.join(name);
+    let dest = trash.join(format!("{name}-{}", uuid::Uuid::new_v4().simple()));
     rename_durable(path, &dest)?;
     Ok(Some(dest))
 }

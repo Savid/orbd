@@ -59,6 +59,7 @@ mod api;
 mod archive;
 mod guest;
 mod hold;
+mod moves;
 
 use super::vm::checkpoints::{Checkpoints, MANIFEST, remove_trashed};
 use super::vm::fsutil::write_json_atomic;
@@ -69,8 +70,8 @@ use super::vm::jail::{self, Ids, Jailer};
 use super::vm::net::{self, NetAttachment};
 use super::vm::process::{self, CpuIdentity, KernelIdentity, LaunchKind, Process, VmmIdentity};
 use super::vm::{
-    OrbLocks, SAVES, adopt_net, bounded, copy_disk, create_private_dir, file_digest, io_err, log,
-    log_tail, machine_id, on_path, publish_project,
+    OrbLocks, SAVES, adopt_net, bounded, copy_disk, create_private_dir, create_private_dir_durable,
+    file_digest, io_err, log, log_tail, machine_id, on_path, publish_project,
 };
 use super::{
     ArchiveInfo, CheckpointInfo, FlushOutcome, GuestControl, HeldSleep, OpContext, Runtime,
@@ -297,7 +298,7 @@ impl FirecrackerRuntime {
             RuntimeError::Other(format!("firecracker runtime: {what}: {e}"))
         };
         for d in ["orbs", "projects", "staging", "trash"] {
-            create_private_dir(&state_dir.join(d)).map_err(|e| other(d, &e))?;
+            create_private_dir_durable(&state_dir.join(d)).map_err(|e| other(d, &e))?;
         }
         let fc_run = run_dir.join("firecracker");
         std::fs::create_dir_all(&fc_run).map_err(|e| other("run dir", &e))?;
@@ -1283,10 +1284,18 @@ impl FirecrackerRuntime {
     /// The checkpoint's manifest, if this host can restore it exactly.
     fn restorable(&self, orb: OrbId, generation: u64) -> Result<CheckpointManifest, RuntimeError> {
         let dir = self.checkpoints(orb).published(generation);
+        self.restorable_in(&dir, &self.read_recipe(orb)?)
+    }
+
+    /// [`restorable`](Self::restorable) of the checkpoint in `dir`, of an orb of `recipe`.
+    fn restorable_in(
+        &self,
+        dir: &Path,
+        recipe: &VmRecipe,
+    ) -> Result<CheckpointManifest, RuntimeError> {
         let m: CheckpointManifest = read_json(&dir.join(MANIFEST))
             .map_err(io_err)?
             .ok_or_else(|| RuntimeError::CheckpointIncompatible("manifest missing".into()))?;
-        let recipe = self.read_recipe(orb)?;
         let bad = |why: String| Err(RuntimeError::CheckpointIncompatible(why));
         if m.machine.firecracker != self.firecracker {
             return bad(format!(
@@ -1383,6 +1392,12 @@ impl FirecrackerRuntime {
             Err(e) => Err(e),
         };
         if let Err(e) = loaded {
+            self.kill(orb.id, &proc).await?;
+            return Err(e);
+        }
+        if dir.join(moves::IMPORTED).exists()
+            && let Err(e) = self.expected_vm(orb.id, &recipe, &api).await
+        {
             self.kill(orb.id, &proc).await?;
             return Err(e);
         }
@@ -1750,6 +1765,7 @@ impl Runtime for FirecrackerRuntime {
             log(ctx, "removing disk and checkpoints");
         }
         remove_via_trash(&dir, &self.trash()).map_err(io_err)?;
+        super::vm::purge_trashed(&self.trash(), orb).map_err(io_err)?;
         let _ = self.clear_held(orb);
         self.clear_run(orb);
         match &self.jail {
@@ -1764,6 +1780,53 @@ impl Runtime for FirecrackerRuntime {
 
     fn guest(&self) -> &dyn GuestControl {
         self
+    }
+
+    fn moves(&self) -> Option<String> {
+        Some(self.restore_identity())
+    }
+
+    async fn export(
+        &self,
+        orb: &OrbDefinition,
+        checkpoint: Option<&SleepCheckpointRef>,
+        ctx: &OpContext,
+    ) -> Result<super::Export, RuntimeError> {
+        let _lock = bounded(ctx, self.locks.lock(orb.id)).await?;
+        self.export_locked(orb.id, checkpoint).await
+    }
+
+    fn check_import(
+        &self,
+        orb: &OrbDefinition,
+        checkpoint: Option<&SleepCheckpointRef>,
+        header: &crate::bundle::Header,
+    ) -> Result<(), String> {
+        moves::check(orb, checkpoint, header).map(|_| ())
+    }
+
+    async fn stage_import(
+        &self,
+        orb: &OrbDefinition,
+        checkpoint: Option<&SleepCheckpointRef>,
+        header: crate::bundle::Header,
+        dir: &Path,
+    ) -> Result<(), RuntimeError> {
+        self.stage_moved(orb, checkpoint, header, dir).await
+    }
+
+    async fn publish_import(&self, orb: OrbId, dir: &Path) -> Result<(), RuntimeError> {
+        let _lock = self.locks.lock(orb).await;
+        self.publish_moved(orb, dir)
+    }
+
+    fn has_disk(&self, orb: OrbId) -> bool {
+        moves::has_disk(&self.orb_paths(orb).dir)
+    }
+
+    async fn discard_import(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
+        let _lock = self.locks.lock(orb).await;
+        self.discard_moved(orb, placed).await
     }
 
     fn held(&self) -> Vec<HeldSleep> {

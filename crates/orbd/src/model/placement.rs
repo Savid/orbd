@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 /// Where an orb lives. Committed (with its resource reservation) before anything is
 /// created, and never changed automatically afterwards — not when the agent is
-/// offline, not when the first execution fails, not when a disk is missing.
+/// offline, not when the first execution fails, not when a disk is missing. Only a move
+/// (`coordinator::moves`), which brings the orb's disk along, changes it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Location {

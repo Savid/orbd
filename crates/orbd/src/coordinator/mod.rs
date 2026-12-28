@@ -6,15 +6,21 @@
 //!   database from another orbd version is refused (delete the state directory).
 //! * `store` — typed queries and the multi-statement transactions.
 //! * `core` — the single actor owning admission, queueing, delivery and results.
+//! * `moves` — moving a stopped orb from one agent to another; `strays`: orbs whose agents
+//!   say something else than this database.
 //! * `service` — the tonic `Dispatch` service (validation only).
 //! * `orbs` — the tonic `Orbs` admin service and the `orbd orb` CLI.
 
 mod core;
 pub(crate) mod db;
+pub(crate) mod epoch;
 mod logs;
+mod moves;
 pub mod orbs;
+pub(crate) mod removal;
 mod service;
 pub(crate) mod store;
+mod strays;
 mod types;
 mod wake;
 
@@ -91,7 +97,9 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     )?);
     let ca = crate::pki::Ca::load_or_create(&state_dir.join("pki"), first_init)?;
     let db = db::Db::open(&config.db_path())?;
-    let epoch = db.call(store::bump_epoch).await?;
+    let epoch = db
+        .call(|c| epoch::bump(c, crate::model::unix_ms_now()))
+        .await?;
     tracing::info!(epoch, "coordinator controller epoch");
 
     if let Some(listen) = config.metrics_listen {
@@ -196,6 +204,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
             .map(|w| wake::Waker::start(w, core_tx.clone())),
     );
     core.recover().await.context("recovering commands")?;
+    let moves = core.move_views.clone();
 
     let threads = match &config.amp_api_token_file {
         Some(f) => Some(crate::amp::threads::spawn(
@@ -214,6 +223,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         backends: backends_for_admin,
         policy,
         threads,
+        moves,
     });
     // The admin socket first: once the dispatch socket exists, both accept.
     let admin = serve_unix(

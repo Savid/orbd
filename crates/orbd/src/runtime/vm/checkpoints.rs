@@ -29,7 +29,7 @@ impl Checkpoints {
     pub fn new(orb: OrbId, dir: PathBuf, trash: PathBuf) -> Self {
         Self {
             orb,
-            store: CheckpointStore::new(dir, trash),
+            store: CheckpointStore::new(dir, trash, orb.to_string()),
         }
     }
 
@@ -365,7 +365,10 @@ mod tests {
         publish(&cps, 6, false);
         let trashed = cps.trash(6).unwrap().expect("moved");
         assert!(
-            trashed.join("consumed").exists(),
+            trashed.join("consumed").exists()
+                && trashed
+                    .file_name()
+                    .is_some_and(|n| { n.to_string_lossy().starts_with(&format!("{}-", cps.orb)) }),
             "consumed before it moved"
         );
         assert!(on_disk(&dir).is_empty());

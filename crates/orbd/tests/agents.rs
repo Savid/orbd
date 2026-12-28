@@ -198,7 +198,10 @@ fn removed_agent_cannot_connect_and_keeps_its_orbs() {
         "agent-a"
     };
 
-    assert_ok(&c.admin(&["agent", "remove", home]), "agent remove");
+    assert_ok(
+        &c.admin(&["agent", "remove", home, "--force"]),
+        "agent remove",
+    );
     c.wait_connected(1);
     let list = c.admin(&["agent", "list"]);
     assert!(

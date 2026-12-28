@@ -104,6 +104,8 @@ pub struct CommandDelivery {
     pub controller_epoch: u64,
     pub budget: ExecutionBudget,
     pub orb: OrbDefinition,
+    /// It was started before: its host is not to make a new disk for it.
+    pub orb_exists: bool,
     pub location: Location,
     pub secrets: CommandSecrets,
 }
@@ -199,6 +201,18 @@ pub enum BackendEvent {
     Removed {
         location: Location,
     },
+    /// The host is about to be removed: which orbs it has, by what hosts have said, each with
+    /// its name (see `coordinator::removal`)?
+    Removing {
+        location: Location,
+        reply: tokio::sync::mpsc::UnboundedSender<Vec<(String, String)>>,
+    },
+    /// A host's answer to a [`MoveOrder`](crate::model::MoveOrder), or what it still
+    /// holds of a move as it connects.
+    Move {
+        location: Location,
+        report: crate::model::MoveReport,
+    },
     /// Orb states observed outside any command (a VM that exited on its own).
     OrbsObserved {
         location: Location,
@@ -224,6 +238,19 @@ pub struct OrbDiskUse {
 pub struct WakeRelease {
     pub checkpoint_generation: u64,
     pub bytes: u64,
+}
+
+/// A host as a party to a move of an orb (see `coordinator::moves`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MoveHost {
+    /// Removed for good: it will never answer, or run, anything again.
+    pub removed: bool,
+    pub connected: bool,
+    /// Whether it has the runtime asked about, as it said when it last connected; None if it
+    /// has not since this process started.
+    pub runs: Option<bool>,
+    /// Set if it said then that it can move orbs of that runtime.
+    pub support: Option<crate::model::MoveSupport>,
 }
 
 #[async_trait]
@@ -273,6 +300,46 @@ pub trait ComputeBackend: Send + Sync {
     fn host_absence(&self, _location: &Location) -> Option<std::time::Duration> {
         None
     }
+
+    /// The host at `location` as a party to moves of orbs of `target`. None if there is no
+    /// such host, or the backend cannot move orbs.
+    fn move_host(&self, _location: &Location, _target: &ExecutionTarget) -> Option<MoveHost> {
+        None
+    }
+
+    /// All of them.
+    fn move_hosts(&self, _target: &ExecutionTarget) -> Vec<(Location, MoveHost)> {
+        Vec::new()
+    }
+
+    /// Sends one step of a move to a host. Like `submit`, no proof that it arrived; it
+    /// answers with [`BackendEvent::Move`].
+    fn move_order(
+        &self,
+        _location: &Location,
+        _order: crate::model::MoveOrder,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Invalid("orbs cannot be moved here".into()))
+    }
+
+    /// Lets the host at `from` send an orb to the one at `to`, for this move only, until
+    /// `close_transfer`.
+    fn open_transfer(
+        &self,
+        _id: crate::model::MoveId,
+        _from: &Location,
+        _to: &Location,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Invalid("orbs cannot be moved here".into()))
+    }
+
+    /// Bytes, and parts, an open transfer has passed on.
+    fn transfer_progress(&self, _id: crate::model::MoveId) -> (u64, u64) {
+        (0, 0)
+    }
+
+    /// Ends a transfer, finished or not. Idempotent.
+    fn close_transfer(&self, _id: crate::model::MoveId) {}
 
     /// What waking each orb at `location` would free on its disk, by orb id, as the
     /// location last reported it ([`WakeRelease`]). Empty when it reports none.

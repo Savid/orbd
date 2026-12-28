@@ -602,7 +602,10 @@ fn an_orb_that_never_started_moves_only_when_its_host_cannot_take_it() {
     assert_eq!(waiting.code, 75, "{}", waiting.stderr);
     assert!(c.fake_orbs("agent-b").is_empty());
     // Removed for good: amp-2, never started, is placed on agent-b.
-    assert_ok(&c.admin(&["agent", "remove", "agent-a"]), "agent remove");
+    assert_ok(
+        &c.admin(&["agent", "remove", "agent-a", "--force"]),
+        "agent remove",
+    );
     assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2 placed anew");
     assert!(c.fake_orb("agent-b", "amp-2").running);
     assert_eq!(
@@ -661,7 +664,10 @@ fn a_removed_agents_commands_end_and_its_unstarted_orbs_move() {
     c.kill_agent("agent-a");
     c.start_agent("agent-b", "");
     c.wait_connected(1);
-    assert_ok(&c.admin(&["agent", "remove", "agent-a"]), "agent remove");
+    assert_ok(
+        &c.admin(&["agent", "remove", "agent-a", "--force"]),
+        "agent remove",
+    );
     let ended = job.join().unwrap();
     assert_ne!(ended.code, 0, "{}", ended.stdout);
     assert!(ended.stderr.contains("removed"), "{}", ended.stderr);

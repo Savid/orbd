@@ -47,6 +47,27 @@ pub struct CpuIdentity {
     pub flags_sha256: String,
 }
 
+/// What else two hosts must share for one to restore a guest saved on the other: the
+/// kernel's release (its KVM) and the CPU's family, model, stepping and microcode. Not
+/// part of [`CpuIdentity`], which would make a host refuse its own checkpoints after an
+/// update.
+pub fn restore_host() -> Vec<String> {
+    let release = nix::sys::utsname::uname()
+        .map(|u| u.release().to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let field = |name: &str| {
+        cpuinfo
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim() == name)
+            .map(|(_, v)| v.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let cpu = ["cpu family", "model", "stepping", "microcode"].map(field);
+    std::iter::once(release).chain(cpu).collect()
+}
+
 impl CpuIdentity {
     pub fn host() -> Self {
         let (model, flags) = sys::cpu();

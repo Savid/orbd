@@ -71,6 +71,8 @@ pub(crate) enum Work {
         super::maintenance::Task,
         tokio::sync::oneshot::Sender<super::maintenance::Outcome>,
     ),
+    /// A step of a move of the orb between agents (see `moves`).
+    Move(Box<crate::model::MoveOrder>),
     /// Liveness check of an orb holding a reservation (see [`watch`]).
     Check(Box<OrbDefinition>),
 }
@@ -166,7 +168,7 @@ pub(crate) async fn recover(sh: &Arc<Shared>) -> anyhow::Result<()> {
 /// At startup: an orb recorded asleep on a checkpoint the host no longer has (a sleep
 /// held in RAM whose VMM went with the agent, without a drain) is recorded as the host
 /// has it, so it is reported and handled as such.
-async fn record_lost_sleep(
+pub(super) async fn record_lost_sleep(
     sh: &Shared,
     id: OrbId,
     observed: &Result<RuntimeObservation, RuntimeError>,
@@ -332,8 +334,8 @@ pub(crate) fn enqueue(sh: &Arc<Shared>, orb: OrbId, op: OperationId) {
 }
 
 pub(crate) fn enqueue_work(sh: &Arc<Shared>, orb: OrbId, work: Work) {
-    // A command goes ahead of an archive of the orb's disk (see `archive`).
-    if matches!(work, Work::Op(_))
+    // A command, or a move, goes ahead of an archive of the orb's disk (see `archive`).
+    if matches!(work, Work::Op(_) | Work::Move(_))
         && let Some(t) = sh
             .archiving
             .lock()
@@ -368,6 +370,10 @@ async fn actor(sh: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Work>) {
             Work::Op(op) => op,
             Work::Maintenance(orb, task, done) => {
                 let _ = done.send(super::maintenance::run(&sh, &orb, task).await);
+                continue;
+            }
+            Work::Move(order) => {
+                super::moves::run(&sh, &order).await;
                 continue;
             }
             Work::Check(orb) => {

@@ -22,6 +22,7 @@ pub mod admin;
 pub(crate) mod capabilities;
 mod registry;
 mod server;
+mod transfer;
 
 use super::{
     Availability, BackendError, BackendEvent, BackendHandle, CancelRequest, CapabilityError,
@@ -30,10 +31,12 @@ use super::{
 };
 use crate::config::coordinator::{CoordinatorConfig, FLEET_BACKEND};
 use crate::coordinator::db::Db;
+use crate::coordinator::epoch;
+use crate::coordinator::removal::Abilities;
 use crate::model::wire;
 use crate::model::{
     AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
-    Resources,
+    Resources, unix_ms_now,
 };
 use crate::pki::Ca;
 use async_trait::async_trait;
@@ -71,7 +74,20 @@ struct Inner {
     state: Mutex<State>,
     control_tx: mpsc::UnboundedSender<BackendEvent>,
     log_tx: mpsc::Sender<BackendEvent>,
+    /// Contents of orbs on their way between two agents.
+    transfers: transfer::Transfers,
     shutdown: CancellationToken,
+}
+
+/// How long the core may take to say what agents have.
+const CORE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether the agent at `at` was removed for good, by the database.
+pub(crate) fn is_removed(c: &rusqlite::Connection, at: &Location) -> anyhow::Result<bool> {
+    match at {
+        Location::Fleet { agent_id, .. } => registry::is_removed(c, agent_id.as_str()),
+        Location::External { .. } => Ok(false),
+    }
 }
 
 #[derive(Default)]
@@ -81,6 +97,8 @@ struct State {
     /// Operation id -> key, learned from submits and agent messages; needed because
     /// `LogChunk` carries only the operation id. Removed on acknowledge/reject.
     op_keys: HashMap<OperationId, CommandKey>,
+    /// When the database was found to be an old one, until every agent has connected since.
+    restored: Option<u64>,
 }
 
 struct AgentSlot {
@@ -93,6 +111,10 @@ struct AgentSlot {
     hello: Option<pb::Hello>,
     heartbeat: Option<(pb::Heartbeat, Instant)>,
     unavailable_reason: String,
+    /// It refuses this coordinator: the higher epoch it has seen.
+    refused: Option<u64>,
+    /// It has seen a start of the coordinator that the database does not know.
+    missing_start: bool,
     /// Project snapshot keys the agent holds: from its Hello, plus later publications.
     snapshots: HashSet<String>,
 }
@@ -117,8 +139,15 @@ impl AgentSlot {
             hello: None,
             heartbeat: None,
             unavailable_reason: String::new(),
+            refused: None,
+            missing_start: false,
             snapshots: HashSet::new(),
         }
+    }
+
+    /// It has said what it holds since the coordinator started.
+    fn heard(&self) -> bool {
+        self.hello.is_some() && self.refused.is_none()
     }
 }
 
@@ -132,7 +161,10 @@ impl FleetBackend {
         controller_epoch: u64,
         shutdown: CancellationToken,
     ) -> anyhow::Result<(BackendHandle, admin::AdminService)> {
-        let mut state = State::default();
+        let mut state = State {
+            restored: db.call(|c| epoch::restored(c)).await?,
+            ..Default::default()
+        };
         for row in db.call(|c| registry::load(c)).await? {
             state
                 .agents
@@ -150,6 +182,7 @@ impl FleetBackend {
             state: Mutex::new(state),
             control_tx,
             log_tx,
+            transfers: Default::default(),
             shutdown: shutdown.clone(),
         });
         server::serve(inner.clone(), config).await?;
@@ -249,6 +282,7 @@ impl Inner {
         slot.snapshots = hello.project_snapshot_keys.iter().cloned().collect();
         slot.hello = Some(hello);
         slot.unavailable_reason.clear();
+        slot.refused = None;
         let _ = tx.send(pb::CoordinatorEvent {
             event: Some(pb::coordinator_event::Event::Welcome(pb::Welcome {
                 session_id: id.to_string(),
@@ -273,12 +307,88 @@ impl Inner {
         Some((id, cancel, rx))
     }
 
-    /// Revokes `agent` (durably first) and ends its live session.
-    async fn remove(&self, agent: &AgentId) -> anyhow::Result<bool> {
-        let id = agent.as_str().to_owned();
-        if !self.db.call(move |c| registry::remove(c, &id)).await? {
-            return Ok(false);
+    /// What an agent that connects says of the epochs it has seen (see `coordinator::epoch`).
+    /// Err: it would refuse this coordinator.
+    async fn hear_epoch(&self, agent: &AgentId, key_sha256: &str, seen: u64) -> anyhow::Result<()> {
+        if seen == 0 || seen == self.controller_epoch {
+            return Ok(());
         }
+        let (id, key, now) = (
+            agent.as_str().to_owned(),
+            key_sha256.to_owned(),
+            unix_ms_now(),
+        );
+        let (active, missing) = self
+            .db
+            .call(move |c| {
+                let active = registry::is_active(c, &id, &key)?;
+                Ok((active, active && epoch::heard(c, seen, now)?))
+            })
+            .await?;
+        if !active {
+            return Ok(()); // refused for that
+        }
+        let mut st = self.lock();
+        if missing && st.restored.is_none() {
+            st.restored = Some(now);
+            tracing::warn!(%agent, seen, "an agent knows of a later start of the coordinator than this database, which is from a backup; orbs may have moved since: connect every agent before using them");
+        }
+        let refuses = seen > self.controller_epoch;
+        if let Some(slot) = st.agents.get_mut(agent) {
+            slot.missing_start = missing;
+            slot.refused = refuses.then_some(seen);
+        }
+        if !refuses {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "agent {agent} has seen a coordinator with a higher epoch ({seen}, this one has {}); \
+             see `orbd status` on the coordinator",
+            self.controller_epoch
+        )
+    }
+
+    /// Once every agent has connected, it no longer matters that the database is an old one:
+    /// each has said what it holds.
+    async fn all_heard(&self) -> anyhow::Result<()> {
+        {
+            let mut st = self.lock();
+            let silent = |s: &AgentSlot| !s.removed && !s.heard();
+            if st.restored.is_none() || st.agents.values().any(silent) {
+                return Ok(());
+            }
+            st.restored = None;
+        }
+        self.db.call(|c| epoch::all_heard(c)).await
+    }
+
+    /// Revokes `agent` (durably first) and ends its live session.
+    async fn remove(&self, agent: &AgentId, force: bool) -> anyhow::Result<registry::Removal> {
+        let (id, at) = (agent.as_str().to_owned(), self.location(agent));
+        let mut can = self.abilities(agent);
+        // What agents have said of orbs is known to the core only.
+        let (reply, mut said) = mpsc::unbounded_channel();
+        self.emit(BackendEvent::Removing {
+            location: at.clone(),
+            reply,
+        });
+        match tokio::time::timeout(CORE_TIMEOUT, said.recv()).await {
+            Ok(Some(said)) => can.said = said,
+            _ => can.unknown = Some("the coordinator does not say what is on it".into()),
+        }
+        let done = self
+            .db
+            .call(move |c| registry::remove(c, &id, &at, &can, force))
+            .await?;
+        if !matches!(done, registry::Removal::Removed(_)) {
+            return Ok(done);
+        }
+        self.revoke(agent);
+        self.all_heard().await?;
+        Ok(done)
+    }
+
+    fn revoke(&self, agent: &AgentId) {
         let mut st = self.lock();
         if let Some(slot) = st.agents.get_mut(agent) {
             slot.removed = true;
@@ -298,7 +408,32 @@ impl Inner {
         }
         Self::update_connected_gauge(&st);
         tracing::info!(%agent, "agent removed");
-        Ok(true)
+    }
+
+    fn abilities(&self, agent: &AgentId) -> Abilities {
+        let st = self.lock();
+        let slot = st.agents.get(agent);
+        let unknown = match slot {
+            Some(s) if !s.heard() => Some("it has not connected since the coordinator started"),
+            Some(_) if st.restored.is_some() => {
+                Some("the coordinator's database is from a backup (`orbd status`)")
+            }
+            _ => None,
+        };
+        let runtimes = slot
+            .and_then(|s| s.hello.as_ref())
+            .map(|h| h.runtimes.as_slice())
+            .unwrap_or_default();
+        Abilities {
+            said: Vec::new(),
+            unknown: unknown.map(str::to_owned),
+            connected: slot.is_some_and(|s| s.session.is_some()),
+            moves: runtimes
+                .iter()
+                .filter(|r| r.moves.is_some())
+                .map(|r| r.kind)
+                .collect(),
+        }
     }
 
     /// Ends session `sid` if it is still the current one.
@@ -473,6 +608,10 @@ impl Inner {
                     _ => return Err(wire::WireError(format!("cancel status {}", c.status))),
                 }
             }
+            E::Move(r) => self.emit(BackendEvent::Move {
+                location: self.location(agent),
+                report: (&r).try_into()?,
+            }),
             // Unsolicited: an orb the agent saw stop outside any command.
             E::Reconcile(r) if r.correlation_id.is_empty() => {
                 self.emit(BackendEvent::OrbsObserved {
@@ -519,6 +658,7 @@ fn event_type(ev: &pb::agent_event::Event) -> &'static str {
         E::Completed(_) => "completed",
         E::CancelResult(_) => "cancel_result",
         E::Reconcile(_) => "reconcile",
+        E::Move(_) => "move",
     }
 }
 
@@ -643,6 +783,7 @@ impl ComputeBackend for FleetBackend {
             }),
         };
         let msg = pb::CommandDelivery {
+            orb_exists: delivery.orb_exists,
             command: Some((&delivery.command).into()),
             controller_epoch: delivery.controller_epoch,
             orb: Some((&delivery.orb).try_into().map_err(to_bytes_err)?),
@@ -783,6 +924,75 @@ impl ComputeBackend for FleetBackend {
             return None;
         }
         slot.heartbeat.as_ref().map(|(_, at)| at.elapsed())
+    }
+
+    fn move_host(&self, location: &Location, target: &ExecutionTarget) -> Option<super::MoveHost> {
+        let ExecutionTarget::Fleet { runtime } = target else {
+            return None;
+        };
+        let kind = pb::RuntimeKind::from(*runtime) as i32;
+        let agent = self.inner.agent_of(location).ok()?;
+        let st = self.inner.lock();
+        let slot = st.agents.get(&agent)?;
+        let hello = slot.hello.as_ref();
+        let runtime = hello.and_then(|h| h.runtimes.iter().find(|r| r.kind == kind));
+        Some(super::MoveHost {
+            removed: slot.removed,
+            connected: slot.session.is_some(),
+            runs: hello.map(|_| runtime.is_some()),
+            support: runtime
+                .and_then(|r| r.moves.as_ref())
+                .map(|m| crate::model::MoveSupport {
+                    format: m.format,
+                    restore_identity: m.restore_identity.clone(),
+                }),
+        })
+    }
+
+    fn move_hosts(&self, target: &ExecutionTarget) -> Vec<(Location, super::MoveHost)> {
+        let agents: Vec<AgentId> = self.inner.lock().agents.keys().cloned().collect();
+        let at = |agent_id| Location::Fleet {
+            backend_id: self.id().clone(),
+            agent_id,
+        };
+        let all = agents.into_iter().map(at);
+        all.filter_map(|l| self.move_host(&l, target).map(|h| (l, h)))
+            .collect()
+    }
+
+    fn move_order(
+        &self,
+        location: &Location,
+        order: crate::model::MoveOrder,
+    ) -> Result<(), BackendError> {
+        let agent = self.inner.agent_of(location)?;
+        let order =
+            wire::move_order_pb(&order, self.inner.controller_epoch).map_err(to_bytes_err)?;
+        self.inner.send_to(
+            &agent,
+            pb::CoordinatorEvent {
+                event: Some(pb::coordinator_event::Event::Move(order)),
+            },
+        )
+    }
+
+    fn open_transfer(
+        &self,
+        id: crate::model::MoveId,
+        from: &Location,
+        to: &Location,
+    ) -> Result<(), BackendError> {
+        let (from, to) = (self.inner.agent_of(from)?, self.inner.agent_of(to)?);
+        self.inner.transfers.open(id, from, to);
+        Ok(())
+    }
+
+    fn transfer_progress(&self, id: crate::model::MoveId) -> (u64, u64) {
+        self.inner.transfers.progress(id).unwrap_or_default()
+    }
+
+    fn close_transfer(&self, id: crate::model::MoveId) {
+        self.inner.transfers.close(id);
     }
 
     fn wake_releases(
