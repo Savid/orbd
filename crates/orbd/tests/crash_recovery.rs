@@ -6,6 +6,48 @@ mod common;
 use common::*;
 use std::time::Duration;
 
+fn db(c: &Cluster) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db
+}
+
+/// The delete commands the coordinator ever made, of old incarnations too.
+fn deletes(c: &Cluster) -> u32 {
+    db(c)
+        .query_row(
+            "SELECT COUNT(*) FROM commands WHERE json_extract(action_json, '$.kind') = 'delete'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// A coordinator serving two orb types and an agent whose fake runtime has `failpoints`,
+/// with amp-1 running on it.
+fn one_orb(failpoints: &str) -> Cluster {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.serve_orb_types("");
+    c.start_coordinator("");
+    c.start_agent("agent-a", failpoints);
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    c
+}
+
+/// The type amp-1 is swapped to.
+const BIG: [(&str, &str); 1] = [("ORB_TYPE", "fake-4vcpu-4gb")];
+
+/// amp-1 was swapped: a new orb of the new type runs, and the old one's disk is gone.
+fn assert_swapped(c: &Cluster, old: orbd::model::OrbId) {
+    assert_ne!(c.orb_id("amp-1"), old);
+    let disks = c.fake_orbs("agent-a").iter().filter(|o| o.disk).count();
+    assert_eq!(disks, 1, "the old disk is gone");
+    let new = c.fake_orb("agent-a", "amp-1");
+    assert!(new.running && new.counters.disk_creates == 1);
+    assert_eq!(c.orb_rows()[0].3, "fake-4vcpu-4gb");
+}
+
 /// Identical spawn retries (Amp re-claims a job when a provider dies) attach to one
 /// operation; a different command for the same orb waits its turn instead of
 /// overlapping.
@@ -175,8 +217,7 @@ fn a_long_snapshot_pause_yields_to_a_waiting_job() {
 
     // As if it had run for 5 minutes.
     c.kill_coordinator();
-    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
-    let aged = db
+    let aged = db(&c)
         .execute(
             "UPDATE commands SET work_deadline_ms = work_deadline_ms - 300000
              WHERE status <> 'terminal'",
@@ -184,7 +225,6 @@ fn a_long_snapshot_pause_yields_to_a_waiting_job() {
         )
         .unwrap();
     assert_eq!(aged, 1);
-    drop(db);
     c.start_coordinator("");
     c.wait_connected(1);
     // Longer than a few of the coordinator's checks for overdue work.
@@ -210,8 +250,8 @@ fn a_long_snapshot_pause_yields_to_a_waiting_job() {
     assert_eq!(s.counters.cold_stops, 0, "it slept with its memory");
 }
 
-/// A delete that failed on the agent leaves the orb tombstoned (Amp's spawns are
-/// refused) but not deleted; `orbd orb delete --force` still reaches it.
+/// A delete that failed on the agent leaves the orb tombstoned but not deleted; `orbd orb
+/// delete --force` still reaches it.
 #[test]
 fn forced_delete_finishes_an_orb_whose_delete_failed() {
     let mut c = Cluster::new(&["agent-a"], 2);
@@ -237,6 +277,298 @@ fn forced_delete_finishes_an_orb_whose_delete_failed() {
     assert_ok(&forced, "forced delete of a tombstoned orb");
     let s = c.only_orb("agent-a");
     assert!(!s.running && !s.disk, "deleted");
+}
+
+/// The spawn of a swapped orb that arrives while the old one is still being deleted waits
+/// for the delete, also through a crash of the agent in the middle of it, and then starts a
+/// new orb of the new type. The two never exist together.
+#[test]
+fn a_swaps_spawn_waits_for_the_delete() {
+    for crash in [false, true] {
+        let mut c = Cluster::new(&["agent-a"], 2);
+        c.serve_orb_types("");
+        c.start_coordinator("");
+        c.start_agent("agent-a", "fake::delete::delay=return(3000)");
+        c.wait_connected(1);
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+        let old = c.orb_id("amp-1");
+        let delete = c.dispatch_bg("delete", "amp-1", &[]);
+        c.wait_open_command("amp-1");
+        let swap = c.dispatch_bg("spawn", "amp-1", &[("ORB_TYPE", "fake-4vcpu-4gb")]);
+        wait_until(Duration::from_secs(10), "the spawn queued", || {
+            c.admin(&["orb", "show", "amp-1", "--json"])
+                .stdout
+                .contains("\"queued\"")
+        });
+        assert!(c.only_orb("agent-a").disk, "still being deleted");
+        assert_eq!(c.orb_id("amp-1"), old);
+        if crash {
+            c.kill_agent("agent-a");
+            c.start_agent("agent-a", "");
+        }
+        assert_ok(&delete.join().unwrap(), "delete");
+        assert_ok(&swap.join().unwrap(), "swap");
+        assert_ne!(c.orb_id("amp-1"), old);
+        let orbs = c.fake_orbs("agent-a");
+        assert_eq!(orbs.len(), 2);
+        assert_eq!(orbs.iter().filter(|o| o.disk).count(), 1, "one disk left");
+        let new = c.fake_orb("agent-a", "amp-1");
+        assert!(new.running);
+        assert_eq!((new.counters.disk_creates, new.counters.boots), (1, 1));
+    }
+}
+
+/// A spawn that follows a failed delete of Amp's deletes the old orb first, once, and only
+/// then starts a new one: the thread is not stuck, and while the old orb cannot be deleted
+/// nothing else starts. The job's log and its refusal say so.
+#[test]
+fn a_spawn_after_a_failed_delete_deletes_the_old_orb_first() {
+    let c = one_orb("fake::delete=3*return");
+    let old = c.orb_id("amp-1");
+    assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "delete fails");
+    assert_eq!(deletes(&c), 1);
+
+    for sent in [2, 3] {
+        let refused = c.dispatch("spawn", "amp-1", &BIG);
+        assert_eq!(refused.code, 1, "{}", refused.stderr);
+        for part in [
+            "OrbDeleted",
+            "could not be deleted (",
+            "injected",
+            "orbd orb show amp-1",
+        ] {
+            assert!(refused.stderr.contains(part), "{part}: {}", refused.stderr);
+        }
+        assert_eq!(deletes(&c), sent, "one delete per spawn");
+        assert_eq!(c.orb_id("amp-1"), old);
+        assert!(c.only_orb("agent-a").disk, "nothing new beside the old orb");
+    }
+
+    let swap = c.dispatch("spawn", "amp-1", &BIG);
+    assert_ok(&swap, "swap");
+    let told = "deleting: Amp deleted this thread's old orb, but that failed";
+    assert!(swap.stderr.contains(told), "{}", swap.stderr);
+    assert_swapped(&c, old);
+}
+
+/// One delete per spawn whatever the clock says: here every command looks older than the
+/// spawn, as after the clock stepped back.
+#[test]
+fn a_spawn_sends_one_delete_whatever_the_clock_says() {
+    let c = one_orb("fake::delete=return;fake::delete::delay=1*off->return(1500)");
+    assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "delete fails");
+    let budget = [("ORBD_DISPATCH_BUDGET_MS", "50000")];
+    let spawn = c.dispatch_bg("spawn", "amp-1", &budget);
+    c.wait_open_command("amp-1");
+    db(&c)
+        .execute("UPDATE commands SET created_ms = 1", [])
+        .unwrap();
+    let refused = spawn.join().unwrap();
+    assert_eq!(deletes(&c), 2, "{}", refused.stderr);
+    assert!(refused.stderr.contains("OrbDeleted"), "{}", refused.stderr);
+}
+
+/// The spawn was sent before the delete ahead of it in the queue started. When that delete
+/// fails, the spawn still tries its own.
+#[test]
+fn a_spawn_queued_behind_a_delete_that_fails_sends_its_own() {
+    let c = one_orb("fake::delete=1*return;fake::checkpoint_and_stop::delay=return(3000)");
+    let old = c.orb_id("amp-1");
+    let pause = c.dispatch_bg("pause", "amp-1", &[]);
+    c.wait_open_command("amp-1");
+    let queued = |n: u32| {
+        wait_until(Duration::from_secs(2), "the job queued", || {
+            let sql = "SELECT COUNT(*) FROM requests WHERE status = 'queued'";
+            db(&c).query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap() == n
+        });
+    };
+    let delete = c.dispatch_bg("delete", "amp-1", &[]);
+    queued(1);
+    let swap = c.dispatch_bg("spawn", "amp-1", &BIG);
+    queued(2);
+    assert_ok(&pause.join().unwrap(), "pause");
+    assert_ne!(delete.join().unwrap().code, 0, "delete fails");
+    assert_ok(&swap.join().unwrap(), "swap");
+    assert_eq!(deletes(&c), 2);
+    assert_swapped(&c, old);
+}
+
+/// An orb that may still be in use is not deleted by its thread's next message: one paused
+/// since Amp's delete failed, one whose failed delete an operator asked for, and one whose
+/// delete an older version sent without recording who asked. The spawn is refused, says
+/// why, and the disk stays until a forced delete.
+#[test]
+fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
+    for (case, why, cause) in [
+        (
+            "paused since",
+            "it was paused after that",
+            "work deadline exceeded",
+        ),
+        ("operator", "did not come from Amp", "injected"),
+        ("unknown", "no record of who asked", "injected"),
+    ] {
+        let failpoints = ["", "fake::delete=1*return"][usize::from(cause == "injected")];
+        let mut c = one_orb(failpoints);
+        let old = c.orb_id("amp-1");
+        let failed = match case {
+            // The agent is gone before it gets the delete, and stays away past its work
+            // deadline (3 s after its start): the orb runs on, untouched.
+            "paused since" => {
+                c.signal_agent("agent-a", "STOP");
+                let budget = [("ORBD_DISPATCH_BUDGET_MS", "43000")];
+                let delete = c.dispatch_bg("delete", "amp-1", &budget);
+                c.wait_open_command("amp-1");
+                c.kill_agent("agent-a");
+                std::thread::sleep(Duration::from_secs(4));
+                c.start_agent("agent-a", "");
+                c.wait_connected(1);
+                delete.join().unwrap()
+            }
+            "operator" => c.admin(&["orb", "delete", "amp-1", "--force"]),
+            _ => c.dispatch("delete", "amp-1", &[]),
+        };
+        assert_ne!(failed.code, 0, "{case}: delete fails");
+        match case {
+            "paused since" => {
+                assert!(c.only_orb("agent-a").running, "{}", failed.stderr);
+                assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+                assert_eq!(c.only_orb("agent-a").counters.checkpoints, 1);
+            }
+            "unknown" => {
+                let sql = "UPDATE commands SET fingerprint = NULL WHERE fingerprint = 'amp'";
+                assert_eq!(db(&c).execute(sql, []).unwrap(), 1);
+            }
+            _ => {}
+        }
+        let before = c.only_orb("agent-a");
+        for _ in 0..2 {
+            let refused = c.dispatch("spawn", "amp-1", &BIG);
+            assert_eq!(refused.code, 1, "{case}: {}", refused.stderr);
+            for part in [why, cause, "orbd orb delete --force amp-1"] {
+                assert!(
+                    refused.stderr.contains(part),
+                    "{case}: {part}: {}",
+                    refused.stderr
+                );
+            }
+        }
+        assert_eq!(deletes(&c), 1, "{case}: no further delete");
+        assert_eq!(c.orb_id("amp-1"), old);
+        let after = c.only_orb("agent-a");
+        assert!(after.disk, "{case}: the disk is still there");
+        assert_eq!(after.running, before.running, "{case}");
+
+        let forced = c.admin(&["orb", "delete", "amp-1", "--force"]);
+        assert_ok(&forced, "forced delete");
+        assert_ok(&c.dispatch("spawn", "amp-1", &BIG), "spawn after it");
+        assert_swapped(&c, old);
+    }
+}
+
+/// The coordinator dies once the spawn's own delete is recorded. Restarted, it finishes
+/// that delete and does not send another for the same spawn: that one fails, so the spawn
+/// is refused; the next spawn's succeeds.
+#[test]
+fn a_spawns_own_delete_survives_a_coordinator_crash() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.serve_orb_types("");
+    c.start_coordinator("coordinator::old_orb_delete_committed=return");
+    c.start_agent("agent-a", "fake::delete=2*return");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let old = c.orb_id("amp-1");
+    assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "delete fails");
+
+    let spawn = c.dispatch_bg("spawn", "amp-1", &BIG);
+    c.wait_coordinator_crash(Duration::from_secs(20));
+    c.start_coordinator("");
+    c.wait_connected(1);
+    let refused = spawn.join().unwrap();
+    assert!(refused.stderr.contains("OrbDeleted"), "{}", refused.stderr);
+    assert_eq!(deletes(&c), 2);
+    assert!(c.only_orb("agent-a").disk);
+
+    assert_ok(&c.dispatch("spawn", "amp-1", &BIG), "the next spawn");
+    assert_eq!(deletes(&c), 3);
+    assert_swapped(&c, old);
+}
+
+/// A spawn that runs out of time while its own delete of the old orb runs says that, not
+/// that nothing was started.
+#[test]
+fn a_spawn_that_expires_during_its_own_delete_says_so() {
+    let c = one_orb("fake::delete=1*return;fake::delete::delay=1*off->return(60000)");
+    assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "delete fails");
+    // 46 s dispatch budget: work deadline 6 s after its start.
+    let budget = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
+    let late = c.dispatch("spawn", "amp-1", &budget);
+    assert_ne!(late.code, 0);
+    let told = "while the thread's old orb was being deleted; no new one was started";
+    assert!(late.stderr.contains(told), "{}", late.stderr);
+}
+
+/// `orbd orb delete --force` that arrives while a spawn deletes the thread's old orb is for
+/// that orb: the new one, which starts first, is left alone.
+#[test]
+fn a_forced_delete_does_not_reach_the_orb_that_replaced_its_own() {
+    let c = one_orb("fake::delete=1*return;fake::delete::delay=1*off->return(3000)");
+    let old = c.orb_id("amp-1");
+    assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "delete fails");
+    let swap = c.dispatch_bg("spawn", "amp-1", &BIG);
+    c.wait_open_command("amp-1");
+    let forced = c.admin(&["orb", "delete", "amp-1", "--force"]);
+    assert_ok(&swap.join().unwrap(), "swap");
+    assert_ok(&forced, "forced delete");
+    let said = format!("{}{}", forced.stdout, forced.stderr);
+    assert!(said.contains("was left alone"), "{said}");
+    assert_eq!(deletes(&c), 2);
+    assert_swapped(&c, old);
+}
+
+/// With `wake:`, a spawn that has to delete its thread's old orb first waits for a host
+/// that is going to sleep and wakes it, like any other spawn, before it sends the delete.
+#[test]
+fn a_spawn_wakes_the_host_to_delete_the_old_orb_first() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    let log = c.root().join("hooks.log");
+    let config = c.root().join("coordinator.yaml");
+    let mut yaml = std::fs::read_to_string(&config).unwrap();
+    yaml += &format!(
+        "wake:\n  command: [sh, -c, \"echo wake >> {log}\"]\n  timeout_secs: 60\n  \
+         sleep_command: [sh, -c, \"echo sleep >> {log}\"]\n  sleep_after_idle_secs: 2\n",
+        log = log.display()
+    );
+    std::fs::write(&config, yaml).unwrap();
+    let hooks = |want: &str| {
+        wait_until(Duration::from_secs(30), want, || {
+            std::fs::read_to_string(&log).unwrap_or_default() == want
+        });
+    };
+    c.start_coordinator("");
+    c.start_agent("agent-a", "fake::delete=1*return");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let old = c.orb_id("amp-1");
+    assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "delete fails");
+    hooks("sleep\n");
+
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!job.is_finished(), "waits while the agent is going down");
+    assert_eq!(deletes(&c), 1, "no delete sent to it");
+    c.terminate_agent("agent-a", Duration::from_secs(30));
+    hooks("sleep\nwake\n");
+    assert!(!job.is_finished(), "waits for the agent to connect");
+    c.start_agent("agent-a", "");
+    let job = job.join().unwrap();
+    assert_ok(&job, "spawn after the host came back");
+    assert!(job.stderr.contains("waking"), "stderr:\n{}", job.stderr);
+    assert_eq!(deletes(&c), 2);
+    assert_ne!(c.orb_id("amp-1"), old);
+    let disks = c.fake_orbs("agent-a").iter().filter(|o| o.disk).count();
+    assert_eq!(disks, 1, "the old disk is gone");
 }
 
 /// An orb whose first spawn failed for no reason of its host's (here the start itself

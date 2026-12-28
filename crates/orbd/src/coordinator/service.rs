@@ -2,6 +2,7 @@
 //! to the coordinator core. The core owns everything after validation.
 
 use super::core::{Exec, Msg, ValidatedRequest};
+use super::store;
 use super::types::{ReqAction, Status, StoredResult};
 use crate::model::{AmpOrbId, InvocationId, Offering, OfferingId};
 use crate::secrets::{PermittedGuestEnv, SecretKey};
@@ -146,7 +147,8 @@ impl DispatchService {
                 }
                 Some(self.key.fingerprint(&parts))
             }
-            _ => None,
+            ReqAction::Delete => Some(store::BY_AMP.into()),
+            ReqAction::Pause { .. } => None,
         };
         Ok((
             ValidatedRequest {

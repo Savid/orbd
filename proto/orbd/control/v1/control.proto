@@ -758,6 +758,10 @@ message OrbInfo {
   // coordinator has no Amp API token, Amp has not answered lately, the token may not
   // read the thread, or the orb is not asleep or has a job.
   optional bool thread_archived = 21;
+  // Set when a delete of the orb failed: whether its thread's next message (Amp's next
+  // spawn) finishes it, files and all, and starts a new orb. Otherwise that spawn is
+  // refused and the orb kept, until it is deleted by force.
+  optional bool next_spawn_deletes = 22;
 }
 
 message DiskUse {

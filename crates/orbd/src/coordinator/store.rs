@@ -593,6 +593,115 @@ pub fn is_tombstoned(c: &Connection, orb: OrbId) -> Result<bool> {
     .is_some())
 }
 
+/// Who asked for a delete or an operator's pause, kept in the `fingerprint` of its request
+/// and command (requests are pruned after about an hour). Commands of older versions have
+/// none.
+pub const BY_AMP: &str = "amp";
+const BY_SPAWN: &str = "spawn:";
+const BY_OPERATOR: &str = "operator:";
+
+/// [`BY_AMP`] for a delete a spawn starts itself, to finish one of Amp's that failed.
+pub fn by_spawn(spawn: InvocationId) -> String {
+    format!("{BY_SPAWN}{spawn}")
+}
+
+/// [`BY_AMP`] for a job of an operator, or of the idle TTL, for this orb and no other.
+pub fn by_operator(orb: OrbId) -> String {
+    format!("{BY_OPERATOR}{orb}")
+}
+
+/// Whether the job `by` was meant for another orb than `orb`.
+pub fn meant_for_another(by: Option<&str>, orb: OrbId) -> bool {
+    by.and_then(|b| b.strip_prefix(BY_OPERATOR))
+        .is_some_and(|id| id != orb.to_string())
+}
+
+/// What may be done about an orb whose delete failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteLeft {
+    /// Amp asked for the delete and no pause of the orb succeeded since: a spawn finishes
+    /// it.
+    Finish,
+    /// It was paused since, so it was in use and may hold newer work.
+    PausedSince,
+    /// An operator or the idle TTL asked for it, not Amp.
+    NotAmps,
+    /// An older version sent it, without recording who asked.
+    Unknown,
+}
+
+/// An orb's failed delete.
+#[derive(Clone, Debug)]
+pub struct FailedDelete {
+    pub left: DeleteLeft,
+    /// Why the last delete failed.
+    pub why: String,
+}
+
+/// What is left of a tombstoned orb that is not deleted and has no open command. Judged
+/// by the order of its commands, never by clocks.
+pub fn failed_delete(c: &Connection, orb: OrbId) -> Result<FailedDelete> {
+    let mut st = c.prepare(
+        "SELECT action_json, fingerprint, outcome_json FROM commands
+         WHERE orb_id = ?1 AND json_extract(action_json, '$.kind') IN ('delete', 'pause')
+         ORDER BY generation DESC",
+    )?;
+    let rows: Vec<(Action, Option<String>, Option<CommandOutcome>)> = st
+        .query_map(params![orb.to_string()], |r| {
+            Ok((de(r, 0)?, r.get(1)?, de_opt(r, 2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let why = rows
+        .iter()
+        .find(|(a, ..)| *a == Action::Delete)
+        .and_then(|(.., o)| o.as_ref()?.result.as_ref().err())
+        .map_or("it did not finish".into(), |f| {
+            failure_text(f.code, &f.message)
+        });
+    let paused = |(a, _, o): &(Action, _, Option<CommandOutcome>)| {
+        matches!(a, Action::Pause { .. }) && o.as_ref().is_some_and(|o| o.result.is_ok())
+    };
+    // The deletes since the last pause that succeeded.
+    let since: Vec<Option<&str>> = rows
+        .iter()
+        .take_while(|r| !paused(r))
+        .filter(|(a, ..)| *a == Action::Delete)
+        .map(|(_, by, _)| by.as_deref())
+        .collect();
+    let left = if since
+        .iter()
+        .flatten()
+        .any(|by| *by == BY_AMP || by.starts_with(BY_SPAWN))
+    {
+        DeleteLeft::Finish
+    } else if since.is_empty() {
+        DeleteLeft::PausedSince
+    } else if since.contains(&None) {
+        DeleteLeft::Unknown
+    } else {
+        DeleteLeft::NotAmps
+    };
+    Ok(FailedDelete { left, why })
+}
+
+/// The delete that the spawn `req` started of its orb's old incarnation ([`by_spawn`]):
+/// Some(whether it succeeded).
+pub fn deleted_first(c: &Connection, req: &Req) -> Result<Option<bool>> {
+    let outcome: Option<Option<CommandOutcome>> = c
+        .query_row(
+            "SELECT m.outcome_json FROM orbs o JOIN commands m ON m.orb_id = o.id
+             WHERE o.amp_endpoint = ?1 AND o.amp_orb_id = ?2 AND m.fingerprint = ?3",
+            params![
+                req.amp_endpoint.as_str(),
+                req.amp_orb_id.as_str(),
+                by_spawn(req.invocation_id)
+            ],
+            |r| de_opt(r, 0),
+        )
+        .optional()?;
+    Ok(outcome.map(|o| o.is_some_and(|o| o.result.is_ok())))
+}
+
 pub fn get_request(c: &Connection, inv: InvocationId) -> Result<Option<Req>> {
     Ok(c.query_row(
         &format!("SELECT {REQ_COLS} FROM requests WHERE invocation_id = ?1"),

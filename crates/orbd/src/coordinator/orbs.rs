@@ -7,7 +7,7 @@ use super::core::{
     BACKEND_CALL_TIMEOUT, Msg, OperatorJob, Policy, shortfalls, state_label, wake_demand,
 };
 use super::db::Db;
-use super::store::{self, CmdHistory};
+use super::store::{self, CmdHistory, DeleteLeft};
 use super::types::{Req, ReqStatus, Status as ReqResult};
 use crate::backend::{
     Availability, ComputeBackend, OrbDiskUse, PlacementCandidate, PlacementRequest,
@@ -62,6 +62,8 @@ struct Snapshot {
     /// What each orb's own running reservation holds, left out of its wake check as
     /// admission leaves it out.
     own: HashMap<OrbId, Resources>,
+    /// What is left of each orb whose delete failed.
+    failed_deletes: HashMap<OrbId, DeleteLeft>,
 }
 
 #[tonic::async_trait]
@@ -364,7 +366,7 @@ impl OrbsService {
 
     /// Reads what `infos` needs for `orbs`: per orb, with its indexes.
     async fn snapshot(&self, orbs: &[Live], commands: u32) -> Result<Snapshot, Status> {
-        let ids: Vec<OrbId> = orbs.iter().map(|(o, _, _)| o.id).collect();
+        let ids: Vec<(OrbId, bool)> = orbs.iter().map(|(o, _, tomb)| (o.id, *tomb)).collect();
         let backends: Vec<String> = self.backends.keys().map(|b| b.to_string()).collect();
         self.db
             .call(move |c| {
@@ -375,7 +377,11 @@ impl OrbsService {
                     }
                 }
                 let mut activity = HashMap::new();
-                for id in ids {
+                let mut failed_deletes = HashMap::new();
+                for (id, tombstoned) in ids {
+                    if tombstoned && store::open_command(c, id)?.is_none() {
+                        failed_deletes.insert(id, store::failed_delete(c, id)?.left);
+                    }
                     let cmds = store::orb_commands(c, id, commands)?;
                     activity.insert(id, (cmds, store::last_active(c, id)?));
                 }
@@ -384,6 +390,7 @@ impl OrbsService {
                     requests: store::all_requests(c)?,
                     pools,
                     own: store::running_reservations(c)?,
+                    failed_deletes,
                 })
             })
             .await
@@ -536,6 +543,10 @@ impl OrbsService {
                 backend_id,
                 overflow_agent: matches!(host, Some(Ok(c)) if c.overflow),
                 thread_archived,
+                next_spawn_deletes: snap
+                    .failed_deletes
+                    .get(&orb.id)
+                    .map(|left| *left == DeleteLeft::Finish),
             });
         }
         out

@@ -426,7 +426,7 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                     "orb_delete_failed",
                     format!("{id} on {host}: its delete started and did not finish"),
                 )
-                .hint(format!("`orbd orb delete --force {id}` retries it")),
+                .hint(o.failed_delete_hint()),
             );
         }
         let recent = o
@@ -750,6 +750,7 @@ mod tests {
             failures: vec![],
             open_command: None,
             queued_requests: 0,
+            next_spawn_deletes: None,
         }
     }
 

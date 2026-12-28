@@ -160,6 +160,28 @@ offerings:
         }
     }
 
+    /// Jobs come from a provider whose orb types are the test offering (the default) and
+    /// `fake-4vcpu-4gb`, with `extra` in that one's entry (before the coordinator starts).
+    pub fn serve_orb_types(&mut self, extra: &str) {
+        let path = self.root().join("coordinator.yaml");
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        let token = self.root().join("homelab-token");
+        write(&token, "aop_test\n");
+        // The provider child itself is not under test: give it a CLI that cannot run.
+        write(
+            &path,
+            format!(
+                "amp_cli: /nonexistent/amp\namp_cli_update_interval_secs: 0\n{yaml}\
+                 \x20 - id: fake-4vcpu-4gb\n    runtime: fake\n    \
+                 resources: {{ vcpus: 4, memory_mib: 4096, disk_gib: 4 }}\n{extra}\
+                 providers:\n  - id: homelab\n    token_file: {}\n    \
+                 orb_types: [{OFFERING}, fake-4vcpu-4gb]\n",
+                token.display()
+            ),
+        );
+        self.provider = Some("homelab".into());
+    }
+
     /// Gives agent `id` its own config file (before it starts).
     pub fn set_agent_yaml(&mut self, id: &str, yaml: &str) {
         let path = self.root().join(format!("agent-{id}.yaml"));

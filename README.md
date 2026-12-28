@@ -91,7 +91,8 @@ Static binaries for x86_64 and aarch64 are attached to each release.
    `ORBD_NESTED_KVM=true` (below); any other runs in Firecracker (vCPUs: 1 or an even
    number). A spawn of a new orb uses the orb type the thread
    picked, or the first one if it has none; an orb type not listed fails the spawn. An
-   orb keeps its orb type and place for life, whatever later jobs name.
+   orb keeps its orb type and place for life, whatever later jobs name; to give a thread
+   another, [swap its orb](#swapping-an-orb).
    `arch` says which CPU architectures a new orb may get: `amd64` (the default),
    `arm64`, or a list in order of preference, e.g. `[amd64, arm64]` to use arm64 agents
    when no amd64 one has room. An orb keeps the architecture it was placed with. arm64
@@ -595,6 +596,42 @@ network namespace behind NAT and cannot reach the agent itself, each other or pr
 networks (see above). A sleeping orb wakes only on the VMM build and CPU it slept on, so
 after an upgrade it cold-boots once; the agent deletes such memory checkpoints when it
 starts, as it deletes every checkpoint that was restored or superseded.
+
+### Swapping an orb
+
+A thread's owner can move it to another orb type, or to another provider or Amp's own
+orbs, with **Change Orb…** in the thread's Orb menu
+([Amp's docs](https://ampcode.com/docs/orbs/sizes-and-costs#swapping-an-orb)). A swap
+replaces the orb: Amp saves the thread's work, deletes the orb and restores the work into
+a new one. orbd needs no setup for it beyond orb types named in Amp exactly as in
+`orbd.yaml`. When a spawn follows a delete of the same orb, orbd starts a new orb of the
+type the spawn names, with that type's size, architecture and egress and a fresh disk, on
+whichever agent has room, which need not be the old one's. The old orb's room is free by
+then.
+
+**Only Git work moves.** By Amp's docs (the page above and
+[Idle Orb Cleanup](https://ampcode.com/docs/orbs/self-hosted#idle-orb-cleanup)), Amp
+restores no changes when they are over 50 MB in total, skips a changed file over 16 MB,
+and brings unpushed commits back as uncommitted edits on the default branch. A thread with
+No Project has no Git changes to restore. Amp never saves `.amp/in/orb-backup/` from a
+self-hosted orb. That folder, files Git ignores, installed packages, anything outside the
+repository and running processes are gone with the old orb.
+
+The new orb starts only once the old one is deleted, and a spawn that arrives during the
+delete waits for it. When a delete fails, what the thread's next message does depends on
+who asked for that delete:
+
+- **Amp, and the orb was not paused since:** the spawn deletes the old orb first, files and
+  all, then starts the new one. It tries once; if that fails too, the spawn fails and the
+  next message tries again.
+- **Anything else** (it was paused since, so it may hold newer work; the delete came from
+  `orbd orb delete` or the idle TTL; or an older orbd did not record who asked): orbd
+  refuses the spawn and keeps the orb and its disk, until `orbd orb delete --force <id>`.
+
+`orbd orb show <id>` says which of the two it is and why the delete failed. If the old
+orb's agent is already down when the delete arrives, orbd refuses it and nothing is
+deleted: once the agent is back, the next spawn wakes that orb as it was. If the agent
+goes away after that, the delete has started, and the rules above apply.
 
 ### Host storage
 

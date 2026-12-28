@@ -5,7 +5,7 @@
 
 use super::db::Db;
 use super::logs::{self, LogStore};
-use super::store::{self, Applied, CreatePlan};
+use super::store::{self, Applied, CreatePlan, DeleteLeft};
 use super::types::*;
 use super::wake::{Hold, Hook, Waker};
 use crate::backend::{
@@ -480,17 +480,7 @@ impl Core {
             return Ok(false);
         };
         if unix_ms_now() >= head.work_deadline_ms {
-            self.finish_req(
-                &head,
-                StoredResult {
-                    status: Status::DeadlineExceeded,
-                    operation_id: None,
-                    outcome: None,
-                    outcome_known: true,
-                    message: "deadline exceeded while queued; nothing was started".into(),
-                },
-            )
-            .await?;
+            self.finish_expired(&head).await?;
             return Ok(true);
         }
         if let Some(cmd) = active {
@@ -512,6 +502,29 @@ impl Core {
             Step::Finished => Ok(true),
             Step::Started | Step::Waiting => Ok(false),
         }
+    }
+
+    /// Finishes a queued request whose work deadline has passed.
+    async fn finish_expired(&mut self, req: &Req) -> Result<()> {
+        let r = req.clone();
+        let message = match self.db.call(move |c| store::deleted_first(c, &r)).await? {
+            None => "deadline exceeded while queued; nothing was started",
+            Some(false) => {
+                "deadline exceeded while the thread's old orb was being deleted; no new one was \
+                 started"
+            }
+            Some(true) => {
+                "deadline exceeded after the thread's old orb was deleted; no new one was started"
+            }
+        };
+        let result = StoredResult {
+            status: Status::DeadlineExceeded,
+            operation_id: None,
+            outcome: None,
+            outcome_known: true,
+            message: message.into(),
+        };
+        self.finish_req(req, result).await
     }
 
     async fn finish_plain(&mut self, req: &Req, status: Status, msg: &str) -> Result<Step> {
@@ -558,6 +571,17 @@ impl Core {
                 Ok((orb, tomb))
             })
             .await?;
+        // An operator's job is for the orb it was checked against, not for one that a spawn
+        // ahead of it in the queue put in its place.
+        if let Some(o) = &orb
+            && store::meant_for_another(head.fingerprint.as_deref(), o.id)
+        {
+            let msg = format!(
+                "{}: the orb it was for is gone; the thread's new orb was left alone",
+                head.action.name()
+            );
+            return self.finish_plain(head, Status::Succeeded, &msg).await;
+        }
         let state = orb.as_ref().map(|o| &o.observation.state);
         let stopped = |s: &OrbState| {
             matches!(
@@ -607,16 +631,8 @@ impl Core {
                     tracing::info!(orb = %old.id, amp_orb_id = %head.amp_orb_id, "spawn after delete: creating a new incarnation");
                     self.db.call(move |c| store::retire_orb(c, old.id)).await?;
                 } else if tomb {
-                    return self
-                        .finish_refused(
-                            head,
-                            orb.as_ref(),
-                            refuse(
-                                FailureCode::OrbDeleted,
-                                "orb is being deleted and its deletion has not completed",
-                            ),
-                        )
-                        .await;
+                    let old = orb.expect("a tombstoned orb exists");
+                    return self.delete_old_first(head, old).await;
                 }
             }
         }
@@ -627,7 +643,12 @@ impl Core {
         let mut offering = match &orb {
             Some(o) => {
                 if o.offering_id != head.offering_id {
-                    tracing::debug!(orb = %o.id, offering = %o.offering_id, requested = %head.offering_id, "orb keeps its offering");
+                    let (kept, asked) = (&o.offering_id, &head.offering_id);
+                    if matches!(head.action, ReqAction::Spawn { .. }) {
+                        tracing::info!(orb = %o.id, offering = %kept, requested = %asked, "orb keeps the type it was created as, though the spawn names another");
+                    } else {
+                        tracing::debug!(orb = %o.id, offering = %kept, requested = %asked, "orb keeps its offering");
+                    }
                 }
                 None
             }
@@ -742,6 +763,99 @@ impl Core {
         }
         self.announce_accepted(head.invocation_id, op, generation, false, 0);
         tracing::info!(operation = %op, orb = %orb_id, generation, action = head.action.name(), "command created");
+        self.submit_command(op).await;
+        Ok(Step::Started)
+    }
+
+    /// A spawn (`head`) of an orb whose delete failed. If Amp asked for that delete and the
+    /// orb was not paused since ([`DeleteLeft::Finish`]), what is left of it is deleted
+    /// first, and the spawn, still queued, then creates a new incarnation; never before
+    /// the delete succeeded: the two would exist together. One delete per spawn
+    /// ([`store::by_spawn`]); when that fails too, the spawn is refused. Any other orb may
+    /// still be in use: it is left alone and the spawn refused.
+    async fn delete_old_first(&mut self, head: &Req, old: OrbRecord) -> Result<Step> {
+        let (id, amp) = (old.id, &head.amp_orb_id);
+        let req = head.clone();
+        let (failed, tried) = self
+            .db
+            .call(move |c| {
+                Ok((
+                    store::failed_delete(c, id)?,
+                    store::deleted_first(c, &req)?.is_some(),
+                ))
+            })
+            .await?;
+        let why = &failed.why;
+        let kept = match failed.left {
+            DeleteLeft::Finish => None,
+            DeleteLeft::PausedSince => Some("it was paused after that, so it may hold newer work"),
+            DeleteLeft::NotAmps => Some("that delete did not come from Amp"),
+            DeleteLeft::Unknown => Some("there is no record of who asked for that delete"),
+        };
+        let refusal = match kept {
+            Some(kept) => Some(format!(
+                "a delete of this thread's orb failed ({why}) and {kept}: orbd keeps the orb \
+                 and starts no new one. See `orbd orb show {amp}`; once nothing on its disk is \
+                 needed, `orbd orb delete --force {amp}` deletes it, and the thread's next \
+                 message then starts a new orb"
+            )),
+            None if tried => Some(format!(
+                "this thread's old orb could not be deleted ({why}), so no new one was \
+                 started. The thread's next message tries again; see `orbd orb show {amp}`"
+            )),
+            None => None,
+        };
+        if let Some(message) = refusal {
+            let r = refuse(FailureCode::OrbDeleted, message);
+            return self.finish_refused(head, Some(&old), r).await;
+        }
+        // As in `start`: not on a host that is going to sleep, and one that sleeps is woken.
+        let fleet = self.on_fleet(Some(&old), None, false);
+        if fleet
+            && self.waker.as_ref().is_some_and(|w| w.holding())
+            && let Some(step) = self.hold(head, Some(&old), None).await?
+        {
+            return Ok(step);
+        }
+        // An invocation of its own: the spawn's stays queued, and keeps its secrets.
+        let delete = Req {
+            invocation_id: InvocationId::generate(),
+            action: ReqAction::Delete,
+            fingerprint: Some(store::by_spawn(head.invocation_id)),
+            ..head.clone()
+        };
+        let plan = match self.plan(&delete, None, Some(&old), &mut None, &[]).await? {
+            Ok(p) => p,
+            Err(r) => {
+                if fleet
+                    && r.code == FailureCode::BackendUnavailable
+                    && let Some(step) = self.hold(head, Some(&old), Some(r.clone())).await?
+                {
+                    return Ok(step);
+                }
+                return self.finish_refused(head, Some(&old), r).await;
+            }
+        };
+        if let Some(w) = &mut self.waker {
+            w.forget(head.invocation_id);
+        }
+        let op = plan.operation_id;
+        tracing::info!(operation = %op, orb = %id, amp_orb_id = %amp, location = ?old.location, %why, "spawn after a failed delete: deleting the old orb first");
+        self.db
+            .call(move |c| store::create_command(c, &plan))
+            .await?;
+        crate::crash_point!("coordinator::old_orb_delete_committed");
+        self.send_event(
+            head.invocation_id,
+            event(pb::dispatch_event::Event::Progress(pb::DispatchProgress {
+                operation_id: op.to_string(),
+                phase: "deleting".into(),
+                message: format!(
+                    "Amp deleted this thread's old orb, but that failed ({why}): deleting it \
+                     now, then starting a new one"
+                ),
+            })),
+        );
         self.submit_command(op).await;
         Ok(Step::Started)
     }
@@ -1886,17 +2000,7 @@ impl Core {
 
         // 1. Queued requests past their work deadline are finished, never delivered.
         for req in self.db.call(move |c| store::expired_queued(c, now)).await? {
-            self.finish_req(
-                &req,
-                StoredResult {
-                    status: Status::DeadlineExceeded,
-                    operation_id: None,
-                    outcome: None,
-                    outcome_known: true,
-                    message: "deadline exceeded while queued; nothing was started".into(),
-                },
-            )
-            .await?;
+            self.finish_expired(&req).await?;
         }
         for (ep, orb) in self.db.call(|c| store::queue_keys(c)).await? {
             self.evaluate(&ep, &orb).await;
@@ -2122,7 +2226,8 @@ impl Core {
         endpoints.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         endpoints.dedup();
         // A forced delete also takes an orb whose earlier delete did not finish (it has a
-        // tombstone, so Amp's spawns are refused, but it is not deleted): the case it is for.
+        // tombstone but is not deleted): Amp's next spawn finishes only a delete of Amp's own
+        // ([`DeleteLeft`]).
         let force = matches!(job, OperatorJob::Delete { min_asleep: None });
         let id = amp_orb_id.clone();
         let (orbs, idle) = self
@@ -2193,8 +2298,8 @@ impl Core {
         self.queue_job(&orb, action, now, Some(tx)).await
     }
 
-    /// Queues a pause or delete request for `orb`, as if Amp had sent it, and starts it
-    /// if the orb is free. With `tx`, the caller follows it like a dispatch.
+    /// Queues a pause or delete request for `orb`, and only for this incarnation of it
+    /// ([`store::by_operator`]), and starts it if the orb is free. With `tx`, the caller follows it like a dispatch.
     async fn queue_job(
         &mut self,
         orb: &OrbRecord,
@@ -2209,7 +2314,7 @@ impl Core {
             amp_endpoint: orb.identity.amp_endpoint.clone(),
             amp_orb_id: orb.identity.amp_orb_id.clone(),
             action,
-            fingerprint: None,
+            fingerprint: Some(store::by_operator(orb.id)),
             seq: 0,
             start_ms: due.start_ms,
             work_deadline_ms: due.work_ms,

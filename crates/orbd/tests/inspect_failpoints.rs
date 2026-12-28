@@ -60,6 +60,8 @@ fn a_failed_delete_stays_visible() {
 
     let one = json(&c.admin(&["orb", "show", "amp-1", "--json"]), "show");
     assert_eq!(one["state"], "deleting");
+    // An operator's delete: the thread's next message does not finish it.
+    assert_eq!(one["next_spawn_deletes"], false);
     let status = json(&c.admin(&["status", "--json"]), "status");
     assert_eq!(status["healthy"], false);
     assert_eq!(
@@ -69,4 +71,18 @@ fn a_failed_delete_stays_visible() {
     assert_eq!(status["orb_counts"]["deleting"], 1);
     let list = c.admin(&["orb", "list"]);
     assert!(list.stdout.contains("delete failed"), "{}", list.stdout);
+    let show = c.admin(&["orb", "show", "amp-1"]);
+    assert!(
+        show.stdout.contains("refuses its thread's messages"),
+        "{}",
+        show.stdout
+    );
+
+    // Amp's own: it does, and the files go with it.
+    assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "fails too");
+    let one = json(&c.admin(&["orb", "show", "amp-1", "--json"]), "show");
+    assert_eq!(one["next_spawn_deletes"], true);
+    let status = json(&c.admin(&["status", "--json"]), "status");
+    let hint = status["problems"][0]["hint"].as_str().unwrap();
+    assert!(hint.contains("next message deletes it"), "{hint}");
 }

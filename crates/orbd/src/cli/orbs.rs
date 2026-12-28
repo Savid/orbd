@@ -60,6 +60,9 @@ pub struct OrbJson {
     pub failures: Vec<FailureJson>,
     pub open_command: Option<CommandJson>,
     pub queued_requests: u32,
+    /// Its delete failed: whether its thread's next message deletes it and its files (else
+    /// that message is refused and the orb kept). Null when no delete of it failed.
+    pub next_spawn_deletes: Option<bool>,
 }
 
 /// Why something was or would be refused. `code` is a failure code in snake_case:
@@ -197,6 +200,7 @@ impl OrbJson {
             failures: o.failures.iter().map(failure).collect(),
             open_command: o.open_command.as_ref().map(command),
             queued_requests: o.queued_requests,
+            next_spawn_deletes: o.next_spawn_deletes,
         }
     }
 
@@ -248,6 +252,21 @@ impl OrbJson {
     /// Its delete started and nothing is running it any more: it failed.
     pub fn delete_failed(&self) -> bool {
         self.state == "deleting" && self.open_command.is_none() && self.queued_requests == 0
+    }
+
+    /// What to do about its failed delete, and what becomes of its files.
+    pub fn failed_delete_hint(&self) -> String {
+        let (id, host) = (&self.amp_orb_id, self.host());
+        let next = match self.next_spawn_deletes {
+            Some(true) => format!(
+                "its thread's next message deletes it, files and all, and starts a new orb: copy any file still needed from its disk on {host} before that"
+            ),
+            Some(false) => format!(
+                "orbd keeps it and its files on {host}, and refuses its thread's messages until it is deleted"
+            ),
+            None => "it is kept until then".into(),
+        };
+        format!("`orbd orb delete --force {id}` deletes it now; {next}")
     }
 
     /// Its last spawn was refused for room it has now: it wakes on its thread's next
@@ -722,7 +741,8 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
     }
     if o.delete_failed() {
         h.push(format!(
-            "its delete did not finish: `orbd orb delete --force {id}` retries it"
+            "its delete did not finish: {}",
+            o.failed_delete_hint()
         ));
     }
     if let Some(t) = o.stuck_for(now) {

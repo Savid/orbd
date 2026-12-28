@@ -228,24 +228,7 @@ fn orb_delete_force_takes_a_running_orb() {
 #[test]
 fn provider_orb_types_choose_the_offering() {
     let mut c = Cluster::new(&["agent-a"], 4);
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let token = c.root().join("homelab-token");
-    std::fs::write(&token, "aop_test\n").unwrap();
-    // The provider child itself is not under test: give it a CLI that cannot run.
-    std::fs::write(
-        &path,
-        format!(
-            "amp_cli: /nonexistent/amp\namp_cli_update_interval_secs: 0\n{yaml}\
-             \x20 - id: fake-4vcpu-4gb\n    runtime: fake\n    \
-             resources: {{ vcpus: 4, memory_mib: 4096, disk_gib: 4 }}\n\
-             providers:\n  - id: homelab\n    token_file: {}\n    \
-             orb_types: [{OFFERING}, fake-4vcpu-4gb]\n",
-            token.display()
-        ),
-    )
-    .unwrap();
-    c.provider = Some("homelab".into());
+    c.serve_orb_types("");
     c.start_all();
 
     let big = [("ORB_TYPE", "fake-4vcpu-4gb")];
@@ -291,6 +274,108 @@ fn provider_orb_types_choose_the_offering() {
         gpu.stderr
     );
     assert!(!gpu.stderr.contains("cli-check bad"), "{}", gpu.stderr);
+}
+
+/// A swapped orb (Amp's Change Orb: a delete, then a spawn of the same ORB_ID with another
+/// ORB_TYPE) is a new orb: the new type's size, a fresh disk, and the old one's room free
+/// again, even on a host with room for only one of the two.
+#[test]
+fn a_swapped_orb_gets_its_new_type_in_the_old_ones_room() {
+    // Room for one fake-4vcpu-4gb orb, or two of the default type.
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.serve_orb_types("");
+    c.start_all();
+    let big = [("ORB_TYPE", "fake-4vcpu-4gb")];
+    let small = [("ORB_TYPE", OFFERING)];
+    let row = |ty: &str| {
+        (
+            "amp-1".into(),
+            "running".into(),
+            "agent-a".into(),
+            ty.into(),
+        )
+    };
+
+    assert_ok(&c.dispatch("spawn", "amp-1", &small), "spawn small");
+    let first = c.orb_id("amp-1");
+    // A delete names no orb type.
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete small");
+    assert_ok(&c.dispatch("spawn", "amp-1", &big), "swap to big");
+    assert_eq!(c.orb_rows(), [row("fake-4vcpu-4gb")]);
+    let second = c.orb_id("amp-1");
+    assert_ne!(first, second, "a new orb");
+    let s = c.fake_orb("agent-a", "amp-1");
+    assert!(s.running && s.bootstraps[0].cold_boot);
+    assert_eq!((s.counters.disk_creates, s.counters.boots), (1, 1));
+    let old: Vec<_> = c
+        .fake_orbs("agent-a")
+        .into_iter()
+        .filter(|o| !o.disk)
+        .collect();
+    assert_eq!(old.len(), 1, "the old disk is gone");
+    assert!(!old[0].running);
+    let show = c.admin(&["orb", "show", "amp-1", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&show.stdout).unwrap();
+    assert_eq!(v["vcpus"], 4, "{v}");
+    assert_ne!(
+        c.dispatch("spawn", "amp-2", &small).code,
+        0,
+        "the big orb holds the whole host"
+    );
+
+    // From asleep, back to the smaller type: the rest of the host is free again.
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause big");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete big");
+    assert_ok(&c.dispatch("spawn", "amp-1", &small), "swap to small");
+    assert_eq!(c.orb_rows(), [row(OFFERING)]);
+    assert_ne!(c.orb_id("amp-1"), second);
+    assert_ok(&c.dispatch("spawn", "amp-2", &small), "room for another");
+    let disks = c.fake_orbs("agent-a").iter().filter(|o| o.disk).count();
+    assert_eq!(disks, 2);
+}
+
+/// A swapped orb is placed like any new orb, on whichever host can run its new type (here
+/// one of another architecture), not where the old one was.
+#[test]
+fn a_swapped_orb_is_placed_anew() {
+    let mut c = Cluster::new(&["amd"], 1);
+    c.serve_orb_types("    arch: arm64\n");
+    c.set_agent_yaml(
+        "arm",
+        "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n    \
+         disk: { free_gib: 1000, total_gib: 2000 }\n",
+    );
+    c.start_all();
+    c.start_agent_with_env(
+        "arm",
+        &[
+            ("ORBD_CAPACITY_VCPUS", "4"),
+            ("ORBD_CAPACITY_MEMORY_MIB", "4096"),
+        ],
+    );
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on amd");
+    assert!(c.only_orb("amd").running);
+    // amd is full: only the delete makes room there.
+    assert_ne!(c.dispatch("spawn", "amp-2", &[]).code, 0, "amd is full");
+
+    let big = [("ORB_TYPE", "fake-4vcpu-4gb")];
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    assert_ok(&c.dispatch("spawn", "amp-1", &big), "swap to arm64");
+    assert!(c.only_orb("arm").running, "placed on the arm64 host");
+    assert!(!c.only_orb("amd").disk);
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amd has room again");
+
+    // A host that is away cannot delete its orb: the delete fails and the orb is kept, so
+    // a spawn does not start a second one elsewhere.
+    c.terminate_agent("arm", Duration::from_secs(30));
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("delete", "amp-2", &[]), "delete amp-2");
+    let away = c.dispatch("delete", "amp-1", &[]);
+    assert_eq!(away.code, 75, "{}", away.stderr);
+    let swap = c.dispatch("spawn", "amp-1", &[("ORB_TYPE", OFFERING)]);
+    assert_eq!(swap.code, 75, "{}", swap.stderr);
+    assert!(c.fake_orbs("amd").iter().all(|o| !o.disk));
 }
 
 /// A host that dies without a drain (reboot, freeze) takes its VMs with it. When its
