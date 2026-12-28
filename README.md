@@ -689,10 +689,12 @@ numbers its own (Ubuntu, RHEL, Proxmox), only doctor says that it cannot tell. O
 `kvm`, or any on such an agent, sees no VMX or SVM from its next cold boot (a sleeping orb
 wakes with the CPU it slept with). On `docker stop` an agent saves its running VM orbs and
 restores them when it starts again,
-so give it time (`--stop-timeout 300`; under systemd, `KillMode=mixed` and
-`TimeoutStopSec=300`). When the host shuts down, systemd stops `docker.service` itself,
-which by default it kills after 90 s, cutting saves short whatever `--stop-timeout` says:
-raise it too, e.g. a drop-in `/etc/systemd/system/docker.service.d/orbd.conf` with
+so give it time (`--stop-timeout 300`; under systemd, `TimeoutStopSec=300` and
+`KillMode=process`, so that an orb it could not save, or any orb if the agent crashes,
+runs on and is adopted: `mixed` and the default kill it). When the host shuts down, systemd
+stops `docker.service` itself, which by default it kills after 90 s, cutting saves short
+whatever `--stop-timeout` says: raise it too, e.g. a drop-in
+`/etc/systemd/system/docker.service.d/orbd.conf` with
 `[Service]` and `TimeoutStopSec=360`. Orb disk sizes must be at least Amp's image
 (~5 GiB).
 

@@ -15,9 +15,10 @@ EnvironmentFile=/etc/orbd/agent.env
 StateDirectory=orbd
 Restart=on-failure
 RestartSec=2
-# SIGTERM only orbd, which checkpoints its QEMU orbs before exiting; the default
-# (control-group) would kill the VMs at the same moment.
-KillMode=mixed
+# Signal only orbd, which saves running VM orbs before it exits. What it could not save, or
+# all of them if orbd crashes, runs on and is adopted at the next start. The default
+# (control-group) and mixed would kill them.
+KillMode=process
 TimeoutStopSec=300
 
 [Install]
