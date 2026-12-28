@@ -2098,6 +2098,7 @@ pub(super) fn adopt(
         )?;
         relocate(&tx, id, "target_json", to)?;
         forget_move(&tx, id)?;
+        store::forget_operators_delete(&tx, orb)?;
     }
     tx.execute(
         "UPDATE orbs SET last_issued_generation = max(last_issued_generation, ?2) WHERE id = ?1",
@@ -2390,6 +2391,27 @@ mod tests {
             .unwrap();
         assert!(commit(&mut c, id, 5, true).unwrap());
         assert!(store::idle_orbs(&c, u64::MAX >> 1).unwrap().is_empty());
+    }
+
+    /// A delete by an operator that failed where the orb was not, before an operator said
+    /// where it is, does not keep it from being used there. One of Amp's is still to be done.
+    #[test]
+    fn an_operators_failed_delete_ends_where_the_orb_was_not() {
+        for (by_amp, left) in [(false, false), (true, true)] {
+            let mut c = test_connection();
+            let o = orb(&c);
+            let by = if by_amp {
+                store::BY_AMP.to_owned()
+            } else {
+                store::by_operator(o)
+            };
+            store::tests::failed_delete_of(&c, o, 6, &by);
+            assert!(store::is_tombstoned(&c, o).unwrap());
+            adopt(&mut c, o, &at("a"), 6, None, 100).unwrap();
+            assert!(store::is_tombstoned(&c, o).unwrap(), "it is where it was");
+            adopt(&mut c, o, &at("b"), 6, None, 100).unwrap();
+            assert_eq!(store::is_tombstoned(&c, o).unwrap(), left, "{by}");
+        }
     }
 
     /// A database older than the agents': the orb is where they say, its next command is

@@ -727,6 +727,19 @@ pub fn failed_delete(c: &Connection, orb: OrbId) -> Result<FailedDelete> {
     Ok(FailedDelete { left, why })
 }
 
+/// Forgets a failed delete of `orb` that an operator or the idle TTL asked for: an operator
+/// has said since that the orb is on another agent than the one that was to delete it. One
+/// that Amp asked for stays, for the next spawn to finish where the orb is.
+pub fn forget_operators_delete(c: &Connection, orb: OrbId) -> Result<()> {
+    if is_tombstoned(c, orb)? && failed_delete(c, orb)?.left == DeleteLeft::NotAmps {
+        c.execute(
+            "DELETE FROM delete_tombstones WHERE orb_id = ?1",
+            params![orb.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 /// The delete that the spawn `req` started of its orb's old incarnation ([`by_spawn`]):
 /// Some(whether it succeeded).
 pub fn deleted_first(c: &Connection, req: &Req) -> Result<Option<bool>> {
@@ -1510,6 +1523,24 @@ pub(crate) mod tests {
             "faulted"
         );
         assert_eq!(observed(&c, f).state, faulted);
+    }
+
+    /// A delete of `orb` that `by` asked for, and that its agent refused.
+    pub(crate) fn failed_delete_of(c: &Connection, orb: OrbId, generation: u64, by: &str) {
+        let refused = CommandFailure {
+            code: FailureCode::BackendUnavailable,
+            message: "the orb was moved".into(),
+        };
+        let state = get_orb(c, orb).unwrap().unwrap().observation.state;
+        command(c, orb, generation, &Action::Delete, Err(refused), &state);
+        c.execute("UPDATE commands SET fingerprint = ?1", [by])
+            .unwrap();
+        c.execute(
+            "INSERT INTO delete_tombstones(amp_endpoint, amp_orb_id, orb_id, created_ms)
+             VALUES ('amp', 'amp-1', ?1, 0)",
+            [orb.to_string()],
+        )
+        .unwrap();
     }
 
     /// A command of `orb` at `generation`, terminal with `result` and `observed`.

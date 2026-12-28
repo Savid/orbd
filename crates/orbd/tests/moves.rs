@@ -682,9 +682,16 @@ fn a_coordinator_crash_at_each_step_leaves_one_orb() {
         c.kill_coordinator();
         c.start_coordinator(points);
         c.wait_connected(2);
-        let job = move_bg(&c, B);
+        // A coordinator that has just started may refuse it until it has heard all of both
+        // agents: "retry later" (5), which is also the answer of one that crashed.
+        let start = std::time::Instant::now();
+        let mut job = move_to(&c, B, &[]);
+        while job.code == 5 && c.coordinator_runs() && start.elapsed() < CRASH {
+            std::thread::sleep(Duration::from_millis(100));
+            job = move_to(&c, B, &[]);
+        }
+        println!("[{points}] exit {}: {}{}", job.code, job.stdout, job.stderr);
         c.wait_coordinator_crash(CRASH);
-        let _ = job.join().unwrap();
         c.start_coordinator("");
         c.wait_connected(2);
         settle(&c, points);
