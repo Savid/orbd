@@ -464,6 +464,18 @@ impl Runtime for FakeRuntime {
         })
     }
 
+    fn backs_up(&self) -> bool {
+        self.moves.is_some()
+    }
+
+    async fn export_disk(
+        &self,
+        orb: &OrbDefinition,
+        ctx: &OpContext,
+    ) -> Result<Export, RuntimeError> {
+        self.export(orb, None, ctx).await
+    }
+
     fn check_import(
         &self,
         orb: &OrbDefinition,

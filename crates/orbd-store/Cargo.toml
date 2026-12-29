@@ -1,0 +1,41 @@
+[package]
+name = "orbd-store"
+description = "Disks in an S3-compatible object store: incremental, compressed and encrypted"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+fail.workspace = true
+futures.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http-body.workspace = true
+md-5.workspace = true
+nix.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+tempfile.workspace = true
+
+[features]
+failpoints = ["fail/failpoints"]

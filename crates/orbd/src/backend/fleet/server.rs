@@ -1,8 +1,8 @@
 //! The `AgentControl` gRPC server on TLS from the built-in CA.
 //!
 //! Client certificates are optional at the TLS layer (enrolling agents have none yet)
-//! but always chain-verified when presented, and an expired one ends the handshake. `Session`,
-//! `SendOrb` and `FetchOrb` require one naming an active agent with its registered key.
+//! but always chain-verified when presented, and an expired one ends the handshake. Every call
+//! but `Enroll` and `Renew` requires one naming an active agent with its registered key.
 //! `Enroll` and `Renew` take none. `Renew` goes by its request, which is signed with the
 //! agent's key: whoever repeats it gets a certificate that is of no use without that key.
 
@@ -410,6 +410,44 @@ impl AgentControl for Service {
             .transfers
             .fetch(&agent, &request.into_inner().move_id)?;
         Ok(Response::new(Box::pin(parts)))
+    }
+
+    async fn sign_object(
+        &self,
+        request: Request<pb::SignObjectRequest>,
+    ) -> Result<Response<pb::SignedRequest>, Status> {
+        let agent = self.agent_of(&request)?;
+        let signed = self.inner.sign_object(&agent, request.into_inner()).await?;
+        Ok(Response::new(signed))
+    }
+
+    async fn save_backup(
+        &self,
+        request: Request<pb::SaveBackupRequest>,
+    ) -> Result<Response<pb::SaveBackupResponse>, Status> {
+        let agent = self.agent_of(&request)?;
+        self.inner.save_backup(&agent, request.into_inner()).await?;
+        Ok(Response::new(pb::SaveBackupResponse {}))
+    }
+
+    async fn end_backup(
+        &self,
+        request: Request<pb::EndBackupRequest>,
+    ) -> Result<Response<pb::EndBackupResponse>, Status> {
+        let agent = self.agent_of(&request)?;
+        self.inner.end_backup(&agent, request.into_inner()).await?;
+        Ok(Response::new(pb::EndBackupResponse {}))
+    }
+
+    async fn report_check(
+        &self,
+        request: Request<pb::CheckReport>,
+    ) -> Result<Response<pb::CheckReportResponse>, Status> {
+        let agent = self.agent_of(&request)?;
+        self.inner
+            .report_check(&agent, request.into_inner())
+            .await?;
+        Ok(Response::new(pb::CheckReportResponse {}))
     }
 
     async fn enroll(

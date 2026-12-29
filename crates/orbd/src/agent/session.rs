@@ -57,6 +57,7 @@ pub(super) fn orb_report_event(row: &db::OrbRow) -> pb::AgentEvent {
         operations: vec![],
         orbs: vec![orb_observation(row)],
         next_page_token: String::new(),
+        definitions: vec![],
     }))
 }
 
@@ -107,16 +108,16 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     let mut runtimes: Vec<_> = sh
         .runtimes
         .values()
-        .map(|r| (r.capabilities(), r.moves()))
+        .map(|r| (r.capabilities(), r.moves(), r.backs_up()))
         .collect();
-    runtimes.sort_by_key(|(c, _)| c.kind.as_str());
+    runtimes.sort_by_key(|(c, ..)| c.kind.as_str());
     Ok(ev(pb::agent_event::Event::Hello(pb::Hello {
         agent_id: sh.identity.agent_id.0.clone(),
         boot_id: sh.boot_id.clone(),
         protocol_versions: vec![CONTROL_PROTOCOL_VERSION],
         runtimes: runtimes
             .into_iter()
-            .map(|(c, moves)| pb::RuntimeInfo {
+            .map(|(c, moves, backs_up)| pb::RuntimeInfo {
                 kind: pb::RuntimeKind::from(c.kind) as i32,
                 version: c.version,
                 memory_preserving_sleep: c.memory_preserving_sleep,
@@ -129,6 +130,7 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                     format: crate::bundle::VERSION,
                     restore_identity,
                 }),
+                backs_up,
             })
             .collect(),
         capacity: Some(sh.capacity.into()),
@@ -332,6 +334,8 @@ async fn handle_event(sh: &Arc<Shared>, m: pb::CoordinatorEvent) -> anyhow::Resu
         Some(E::Cancel(c)) => handle_cancel(sh, c).await?,
         Some(E::Reconcile(r)) => handle_reconcile(sh, r).await?,
         Some(E::Move(m)) => super::moves::handle(sh, m).await?,
+        Some(E::Backup(o)) => super::backup::handle(sh, o).await?,
+        Some(E::Check(o)) => super::backup::check(sh, o),
         Some(E::Ack(a)) => {
             if let Some(key) = a.key.as_ref().and_then(|k| CommandKey::try_from(k).ok()) {
                 let op = key.operation_id;
@@ -590,7 +594,12 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
     let page = r.page_token.clone();
 
     #[allow(clippy::type_complexity)]
-    let (op_reports, orb_rows, next): (Vec<pb::OperationReport>, Vec<db::OrbRow>, String) = sh
+    let (op_reports, orb_rows, definitions, next): (
+        Vec<pb::OperationReport>,
+        Vec<db::OrbRow>,
+        Vec<OrbDefinition>,
+        String,
+    ) = sh
         .db
         .call(move |c| {
             let mut reports = Vec::new();
@@ -655,7 +664,11 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
             }
             let mut away = away.into_iter();
             rows.retain(|_| !away.next().expect("one each"));
-            Ok((reports, rows, next))
+            let mut definitions = Vec::new();
+            for r in rows.iter().filter(|_| all) {
+                definitions.extend(db::get_orb_definition(c, r.orb_id)?);
+            }
+            Ok((reports, rows, definitions, next))
         })
         .await?;
     sh.send_control(ev(pb::agent_event::Event::Reconcile(
@@ -664,6 +677,10 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
             operations: op_reports,
             orbs: orb_rows.iter().map(orb_observation).collect(),
             next_page_token: next,
+            definitions: definitions
+                .iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_, wire::WireError>>()?,
         },
     )));
     Ok(())

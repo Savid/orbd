@@ -8,21 +8,27 @@
 //! * `core` — the single actor owning admission, queueing, delivery and results.
 //! * `moves` — moving a stopped orb from one agent to another; `strays`: orbs whose agents
 //!   say something else than this database.
+//! * `restore` — moves whose source is the orb's backup (`backend::fleet::backup`).
 //! * `service` — the tonic `Dispatch` service (validation only).
 //! * `orbs` — the tonic `Orbs` admin service and the `orbd orb` CLI.
 
 mod core;
 pub(crate) mod db;
 pub(crate) mod epoch;
+mod found;
 mod logs;
 mod moves;
 pub mod orbs;
 pub(crate) mod removal;
+mod restore;
 mod service;
 pub(crate) mod store;
 mod strays;
 mod types;
 mod wake;
+
+pub(crate) use moves::holding_move;
+pub(crate) use restore::restoring;
 
 use crate::backend::{BackendHandle, ComputeBackend};
 use crate::config::coordinator::CoordinatorConfig;
@@ -236,8 +242,15 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
             .clone()
             .map(|w| wake::Waker::start(w, core_tx.clone())),
     );
+    core.backups = Some(admin.backups());
+    if config.backup.is_some() {
+        core.hold_jobs = Some(std::time::Instant::now() + core::HOLD_JOBS);
+        let begin = |c: &mut _| store::expect_hosts(c, crate::model::unix_ms_now());
+        db_for_admin.call(begin).await?;
+    }
     core.recover().await.context("recovering commands")?;
     let moves = core.move_views.clone();
+    let unknown = core.unknown_views.clone();
 
     let threads = match &config.amp_api_token_file {
         Some(f) => Some(crate::amp::threads::spawn(
@@ -260,6 +273,8 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         offerings: offerings_arc.clone(),
         threads,
         moves,
+        unknown,
+        backups: admin.backups(),
     });
     // The admin socket first: once the dispatch socket exists, both accept.
     let admin = serve_unix(

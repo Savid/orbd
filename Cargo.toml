@@ -4,6 +4,7 @@ members = [
     "crates/orbd",
     "crates/orbd-proto",
     "crates/orbd-guest",
+    "crates/orbd-store",
     "crates/orbd-vm",
     "crates/orbd-qemu",
 ]
@@ -18,11 +19,13 @@ publish = false
 
 [workspace.dependencies]
 orbd-proto = { path = "crates/orbd-proto", default-features = false }
+orbd-store = { path = "crates/orbd-store" }
 orbd-vm = { path = "crates/orbd-vm" }
 orbd-qemu = { path = "crates/orbd-qemu" }
 
 anyhow = "1"
 async-trait = "0.1"
+blake3 = "1.8"
 bollard = "0.21"
 bytes = "1"
 chacha20poly1305 = "0.11"
@@ -41,6 +44,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 lz4_flex = "1.0.1"
+# S3's Content-MD5.
+md-5 = "0.11"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
@@ -57,16 +62,20 @@ tower = "0.5"
 hyper-util = { version = "0.1", features = ["tokio"] }
 # Firecracker API client (HTTP/1.1 over its unix socket).
 hyper = { version = "1", features = ["client", "http1"] }
+http-body = "1"
 http-body-util = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+zstd = "0.13"
 zeroize = { version = "1", features = ["derive"] }
 # Registry client for image preparation; TLS via rustls with the ring provider that
 # tonic already uses (one crypto provider).
 oci-client = { version = "0.18", default-features = false, features = ["rustls-tls-no-provider"] }
 # Boat API client; the same build of reqwest that oci-client uses.
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider"] }
+# Encryption of backups; rustls uses it already.
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tar = { version = "0.4", default-features = false }
 nix = { version = "0.32", features = ["fs", "process", "signal", "user", "socket"] }

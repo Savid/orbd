@@ -38,6 +38,7 @@
 //! The fake runtime adds `fake::<method>::after_effect`. [`moves`] lists its own.
 
 mod archive;
+pub(crate) mod backup;
 mod checkpoint_age;
 pub(crate) mod db;
 mod detect;
@@ -48,6 +49,7 @@ mod identity;
 mod logs;
 mod maintenance;
 mod moves;
+mod objects;
 mod session;
 
 use crate::config::agent::AgentConfig;
@@ -92,6 +94,8 @@ pub(crate) struct Shared {
     /// Archives running, by orb: a command for the orb cancels its archive (see
     /// [`archive`]).
     pub archiving: Mutex<HashMap<OrbId, CancellationToken>>,
+    /// The backup running, if any: work for its orb cancels it (see [`backup`]).
+    pub backing_up: Mutex<HashMap<OrbId, backup::Running>>,
     /// Archives that failed or were not worth it, by orb: not tried again before then.
     pub archive_backoff: Mutex<HashMap<OrbId, std::time::Instant>>,
     /// The most an archived orb's restore needs beyond its archive (last measured):
@@ -711,6 +715,7 @@ pub async fn run(
         hold_pending: Mutex::default(),
         save_rate: AtomicU64::new(0),
         archiving: Mutex::default(),
+        backing_up: Mutex::default(),
         archive_backoff: Mutex::default(),
         archive_restore_max: AtomicU64::new(0),
         disk_allocated: AtomicU64::new(0),

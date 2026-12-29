@@ -187,26 +187,7 @@ impl FirecrackerRuntime {
             Observed::Stopped { checkpoint } => checkpoint,
             other => return Err(RuntimeError::Other(format!("the orb is {other}"))),
         };
-        let recipe = self.read_recipe(orb)?;
-        let dir = self.orb_paths(orb).dir;
-        let mut files = Vec::new();
-        let mut add = |name: &str, dir: &Path| {
-            files.push(Source {
-                name: name.into(),
-                path: dir.join(name),
-            })
-        };
-        if dir.join(DISK).is_file() {
-            add(DISK, &dir);
-        } else if self.archive_info(orb).is_some() {
-            add(ARCHIVE, &dir);
-            add(ARCHIVE_META, &dir);
-        } else {
-            return Err(RuntimeError::NotFound("the orb has no disk".into()));
-        }
-        if dir.join(egress::POLICY_FILE).is_file() {
-            add(egress::POLICY_FILE, &dir);
-        }
+        let mut export = self.disk_files(orb, true)?;
         if let Some(cp) = checkpoint {
             if found != Some(cp.generation) {
                 return Err(RuntimeError::CheckpointIncompatible(format!(
@@ -217,9 +198,35 @@ impl FirecrackerRuntime {
             // Not worth sending if this host could not restore it either.
             self.restorable(orb, cp.generation)?;
             let published = self.checkpoints(orb).published(cp.generation);
-            for f in CHECKPOINT {
-                add(f, &published);
-            }
+            export.files.extend(CHECKPOINT.map(|f| Source {
+                name: f.into(),
+                path: published.join(f),
+            }));
+        }
+        Ok(export)
+    }
+
+    /// The export without memory; of an archive only if `archived`.
+    pub(super) fn disk_files(&self, orb: OrbId, archived: bool) -> Result<Export, RuntimeError> {
+        let recipe = self.read_recipe(orb)?;
+        let dir = self.orb_paths(orb).dir;
+        let mut files = Vec::new();
+        let mut add = |name: &str| {
+            files.push(Source {
+                name: name.into(),
+                path: dir.join(name),
+            })
+        };
+        if dir.join(DISK).is_file() {
+            add(DISK);
+        } else if archived && self.archive_info(orb).is_some() {
+            add(ARCHIVE);
+            add(ARCHIVE_META);
+        } else {
+            return Err(RuntimeError::NotFound("the orb has no disk".into()));
+        }
+        if dir.join(egress::POLICY_FILE).is_file() {
+            add(egress::POLICY_FILE);
         }
         Ok(Export {
             meta: serde_json::to_value(Meta { recipe })

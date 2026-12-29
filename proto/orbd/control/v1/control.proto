@@ -397,6 +397,115 @@ service AgentControl {
   // them, never the session's.
   rpc SendOrb(stream OrbPart) returns (SendOrbResponse);
   rpc FetchOrb(FetchOrbRequest) returns (stream OrbPart);
+  // For the backup an agent was ordered to make (BackupOrder), or a restore of one
+  // (MoveOrder.restore): a request it may send to the object store, for one object. Agents
+  // never have the store's credentials, and no object passes through the coordinator.
+  // FAILED_PRECONDITION: the backup or restore is over.
+  rpc SignObject(SignObjectRequest) returns (SignedRequest);
+  // Records what the agent has stored: a backup, or as much of one as there is. Safe to
+  // repeat.
+  rpc SaveBackup(SaveBackupRequest) returns (SaveBackupResponse);
+  // The agent does no more for that backup.
+  rpc EndBackup(EndBackupRequest) returns (EndBackupResponse);
+  // How a check ended (CheckOrder), or which stored objects a restore found damaged.
+  rpc ReportCheck(CheckReport) returns (CheckReportResponse);
+}
+
+message SignObjectRequest {
+  // The backup's task, the move or the check.
+  string id = 1;
+  string name = 2;
+  // To store it, and then only these bytes; unset: to read it.
+  optional ObjectDigests store = 3;
+  // Why the last request to the store failed, if none has worked since.
+  string trouble = 4;
+}
+
+message ObjectDigests {
+  uint64 length = 1;
+  bytes md5 = 2;
+  bytes sha256 = 3;
+}
+
+message SignedRequest {
+  string url = 1;
+  // To be sent with it as they are.
+  repeated HttpHeader headers = 2;
+}
+
+message HttpHeader {
+  string name = 1;
+  string value = 2;
+}
+
+message SaveBackupRequest {
+  string task_id = 1;
+  // Whether it is all of the disk, as it was after the command the order names.
+  bool complete = 2;
+  // JSON: `orbd_store::manifest::Ref`, and `Vec<orbd_store::manifest::Pack>`.
+  string manifest = 3;
+  string packs = 4;
+  uint64 disk_bytes = 5;
+  // What of them is not zero.
+  uint64 used_bytes = 6;
+  // The guest had written its files out before it went to sleep.
+  bool synced = 7;
+}
+
+message SaveBackupResponse {}
+
+message EndBackupRequest {
+  string task_id = 1;
+  // Why there is no backup; empty if there is one, or if the orb is in use again.
+  string error = 2;
+}
+
+message EndBackupResponse {}
+
+// Read all of a backup back and check it, changing nothing.
+message CheckOrder {
+  string id = 1;
+  StoreAccess store = 2;
+  // JSON of the manifest.
+  string manifest = 3;
+}
+
+message CheckReport {
+  // The check's, or the move of the restore.
+  string id = 1;
+  // The names of objects that are missing or not as they were stored.
+  repeated string damaged = 2;
+  // Why not all could be read, if so.
+  string error = 3;
+  uint64 bytes = 4;
+}
+
+message CheckReportResponse {}
+
+// Back the disk of an orb at rest up. The agent gives up as soon as the orb is used.
+message BackupOrder {
+  string task_id = 1;
+  uint64 controller_epoch = 2;
+  OrbDefinition orb = 3;
+  // The orb's last command. The agent refuses if it has seen a later one.
+  uint64 generation = 4;
+  StoreAccess store = 5;
+  // JSON of the manifest whose chunks are stored already: one that this agent wrote, or
+  // restored from; empty: none.
+  string base = 6;
+  // The base's packs, by id, that are missing or damaged: not to be built on.
+  repeated string bad_packs = 7;
+}
+
+// Where in the store an orb's backups are, the key they are encrypted with, and how this one
+// transfer goes there.
+message StoreAccess {
+  string scope = 1;
+  bytes key = 2;
+  // PEM: the authorities whose certificates count for the store; empty: the host's own.
+  string ca = 3;
+  // The most it sends or receives; 0: no limit.
+  uint64 bytes_per_sec = 4;
 }
 
 // A piece of the byte stream `orbd::bundle` describes.
@@ -447,6 +556,8 @@ message RuntimeInfo {
   // Set if the runtime can hand its orbs to another agent and take them (MoveOrder).
   // Older agents leave it unset and take no part in moves.
   MoveSupport moves = 9;
+  // Whether orbs of this runtime can be backed up (BackupOrder), and restored.
+  bool backs_up = 10;
 }
 
 message MoveSupport {
@@ -602,6 +713,8 @@ message ReconcileResponse {
   repeated OperationReport operations = 2;
   repeated OrbObservation orbs = 3;
   string next_page_token = 4;
+  // With `all_orbs`: what these orbs are, for a coordinator that does not know them.
+  repeated OrbDefinition definitions = 5;
 }
 
 message AgentEvent {
@@ -711,6 +824,14 @@ message MoveOrder {
   uint64 spare_bytes = 12;
   // RELEASE: an operator says to delete a copy that was never fenced.
   bool leftover = 13;
+  // IMPORT: not from another agent but from a backup.
+  optional RestoreSource restore = 14;
+}
+
+message RestoreSource {
+  StoreAccess store = 1;
+  // JSON: `orbd_store::manifest::Ref`.
+  string manifest = 2;
 }
 
 // The answer to a MoveOrder.
@@ -775,6 +896,8 @@ message CoordinatorEvent {
     ReconcileRequest reconcile = 4;
     AcknowledgeCompletion ack = 5;
     MoveOrder move = 6;
+    BackupOrder backup = 7;
+    CheckOrder check = 8;
   }
 }
 
@@ -919,6 +1042,20 @@ service Orbs {
   rpc DeleteCopy(CopyRequest) returns (MoveOrbResponse);
   // Says that the orb is on that agent, as after a database was put back from a backup.
   rpc Locate(CopyRequest) returns (MoveOrbResponse);
+  // Brings an orb back from its last backup, on an agent that does not have it, and
+  // returns once it is there. Refused while its own agent may still have the orb.
+  rpc RestoreOrb(RestoreOrbRequest) returns (MoveOrbResponse);
+  // The orbs that have a backup, also those this coordinator does not know.
+  rpc ListBackups(ListBackupsRequest) returns (ListBackupsResponse);
+  // Has an agent read an orb's last backup back and check it; answers when that is done.
+  rpc CheckBackup(CheckBackupRequest) returns (CheckBackupResponse);
+  // The operator says that this coordinator is to use the bucket as it is: to begin with an
+  // empty one, or though another coordinator writes to it, or the backups this one made are
+  // not there.
+  rpc UseBucket(UseBucketRequest) returns (UseBucketResponse);
+  // Says that all hosts that have orbs are connected to this new coordinator: it makes new
+  // orbs from now on.
+  rpc ConfirmHosts(ConfirmHostsRequest) returns (ConfirmHostsResponse);
   // One orb in detail: its recent commands and Amp requests. NOT_FOUND for no match,
   // INVALID_ARGUMENT for a prefix that matches several orbs.
   rpc GetOrb(GetOrbRequest) returns (GetOrbResponse);
@@ -986,6 +1123,103 @@ message OrbInfo {
   // Set if the orb never started and does not start on its agent, but is placed like a new
   // one: why. Its agent then blocks nothing (wake_blockers).
   string placed_anew = 25;
+  // Its last backup, if it has one.
+  optional OrbBackup backup = 26;
+  // Why it gets no backup, or none for now; empty when nothing is in the way, or backups
+  // are not set up.
+  string no_backup = 27;
+}
+
+message OrbBackup {
+  // When the orb went to rest in the state that was backed up.
+  uint64 unix_ms = 1;
+  // It has not been used since, and nothing of it is known to be damaged.
+  bool current = 2;
+}
+
+message RestoreOrbRequest {
+  // As PauseOrb takes it.
+  string orb = 1;
+  string to_agent = 2;
+  // Though the orb was used after the backup, or that is not known.
+  bool lose_changes = 3;
+  // Though the coordinator does not know the agent that had it, which could still run it.
+  bool old_host_off = 4;
+  // Though the orb was deleted.
+  bool deleted = 5;
+  // Though the agent is in another pool than the orb's.
+  bool change_pool = 6;
+}
+
+message CheckBackupRequest {
+  // As RestoreOrb takes it.
+  string orb = 1;
+  // Which agent reads it; empty: the orb's own.
+  string on_agent = 2;
+}
+
+message CheckBackupResponse {
+  string amp_orb_id = 1;
+  string agent_id = 2;
+  // The names of objects that are missing or damaged; none: all of it is as it was stored.
+  repeated string damaged = 3;
+  uint64 bytes = 4;
+}
+
+message ConfirmHostsRequest {}
+message ConfirmHostsResponse {}
+
+message UseBucketRequest {}
+message UseBucketResponse {
+  // Where the key is that everything in the bucket is encrypted with.
+  string key_file = 1;
+}
+
+message ListBackupsRequest {}
+
+message ListBackupsResponse {
+  repeated StoredOrb orbs = 1;
+}
+
+message StoredOrb {
+  string amp_orb_id = 1;
+  string orb_id = 2;
+  string agent_id = 3;
+  uint64 unix_ms = 4;
+  uint64 used_bytes = 5;
+  // This coordinator has the orb.
+  bool known = 6;
+  // Since when it has been used after the backup, and when it was deleted, as far as is
+  // recorded; 0 if not.
+  uint64 used_since_unix_ms = 7;
+  uint64 deleted_unix_ms = 8;
+  // When something of it was found missing or damaged, and when all of it was last read and
+  // found right; 0 if never.
+  uint64 damaged_unix_ms = 9;
+  uint64 checked_unix_ms = 10;
+  // There is a later one, which cannot be read.
+  bool later_unreadable = 11;
+}
+
+message BackupStatus {
+  // Why there are no backups now; empty when there are.
+  string problem = 1;
+  // Records in the store that cannot be read, by name.
+  repeated string unreadable = 2;
+  // Orbs, by their Amp ids, whose last backup is missing something or damaged.
+  repeated string damaged = 3;
+  // How many orbs with a disk have a backup of their last state,
+  uint32 current = 4;
+  // wait for one, or for its end,
+  uint32 waiting = 5;
+  // fail to get one,
+  uint32 failing = 6;
+  // run, and
+  uint32 running = 7;
+  // cannot be backed up where they are.
+  uint32 not_covered = 8;
+  // Since when the first of those that wait or fail has been at rest; 0: there is none.
+  uint64 waiting_since_unix_ms = 9;
 }
 
 message OrbMove {
@@ -1075,6 +1309,19 @@ message ListOrbsResponse {
   repeated string missing_backends = 7;
   // Backends (`boat`) that could not be started, and why.
   map<string, string> broken_backends = 8;
+  // Unset: no store is configured.
+  optional BackupStatus backups = 9;
+  // Those that agents have and the coordinator does not know.
+  repeated UnknownOrb unknown = 10;
+  // Since when a new coordinator makes no new orbs, as hosts that it does not know may have
+  // the threads' orbs (ConfirmHosts); 0: it makes them.
+  uint64 hosts_unconfirmed_since_unix_ms = 11;
+}
+message UnknownOrb {
+  string agent_id = 1;
+  string orb_id = 2;
+  // Empty if not known.
+  string amp_orb_id = 3;
 }
 message ProviderDown {
   string provider_id = 1;

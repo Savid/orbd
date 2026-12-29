@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 orbd-proto = { workspace = true, features = ["control"] }
+orbd-store.workspace = true
 orbd-vm.workspace = true
 orbd-qemu.workspace = true
 anyhow.workspace = true
@@ -59,9 +60,10 @@ base64.workspace = true
 time.workspace = true
 
 [dev-dependencies]
+md-5.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
 [features]
 # Enables `fail` failpoints (FAILPOINTS env var) for crash-recovery tests. Never in releases.
-failpoints = ["fail/failpoints", "orbd-vm/failpoints", "orbd-qemu/failpoints"]
+failpoints = ["orbd-store/failpoints", "fail/failpoints", "orbd-vm/failpoints", "orbd-qemu/failpoints"]

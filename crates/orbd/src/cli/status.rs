@@ -573,6 +573,15 @@ Problem kinds (stable; `kind` in --json), worst first:
   pool_unused         an agent is in a pool that no orb type uses, so it gets no new orbs
   orbs_archived       asleep orbs of archived threads (cleanup candidates; only with
                       amp_api_token_file)
+  hosts_not_confirmed a new coordinator makes no new orbs until an operator says that all hosts
+                      are back (error)
+  orbs_unknown        agents have orbs that the coordinator does not know
+  no_backups          the backup store cannot be used: no orb is backed up (error)
+  not_backed_up       backups of these orbs fail (error), or their agent cannot make any
+  backups_damaged     a backup is missing something in the store, or damaged there
+  backup_records_unreadable
+                      records in the store that cannot be read
+  orbs_left_behind    orbs whose agent was removed: bring them back from their backups
   orbs_idle           orbs asleep for --idle-days or more, where Amp has not said whether
                       their thread is archived (cleanup candidates)";
 
@@ -753,12 +762,16 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 Problem::new(
                     Severity::Warning,
                     "orb_copy",
-                    format!("{id} is on {host}; {at} also has a copy of it, which is never used"),
+                    format!(
+                        "{id} is on {host}; {at} also has a copy of it, which is not used and may \
+                         have work that the orb does not"
+                    ),
                 )
                 .agent(at)
                 .orbs([id])
                 .hint(format!(
-                    "see that the orb on {host} is the one you want, then delete the other: `orbd orb delete-copy {id} --on {at}` (it asks {host} first)"
+                    "`orbd orb locate {id} --on {host}` prints what each agent has, and when it \
+                     was last used; README, \"Restored backups\", says how a copy goes"
                 )),
             );
         }
@@ -1191,6 +1204,113 @@ struct KeptJson {
     disk_bytes: u64,
 }
 
+/// The orbs that fail to get a backup, or cannot, by reason. Others wait or run, which the
+/// line on backups says.
+fn without_backup(orbs: &[OrbJson]) -> Vec<Problem> {
+    let mut by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for o in orbs {
+        let why = o.no_backup.as_deref().unwrap_or_default();
+        if !why.is_empty() && o.state != "running" && !why.starts_with("waiting") {
+            by.entry(why).or_default().push(&o.amp_orb_id);
+        }
+    }
+    by.into_iter()
+        .map(|(why, ids)| {
+            let failing = why.starts_with("the last try") || why.starts_with("failing");
+            let severity = match failing {
+                true => Severity::Error,
+                false => Severity::Warning,
+            };
+            let n = match ids.len() {
+                1 => "1 orb is".into(),
+                n => format!("{n} orbs are"),
+            };
+            let message = format!("{n} not backed up: {why}");
+            Problem::new(severity, "not_backed_up", message).orbs(ids)
+        })
+        .collect()
+}
+
+/// The orbs whose agent was removed: they are only in the store, if there.
+fn left_behind(agents: &[AgentJson], orbs: &[OrbJson], now: u64) -> Vec<Problem> {
+    let gone = agents.iter().filter(|a| a.state == "removed");
+    gone.filter_map(|a| {
+        let id = &a.agent_id;
+        let these = || orbs.iter().filter(|o| o.host() == id);
+        let list = these().map(|o| match o.backup_unix_ms {
+            Some(at) => format!(
+                "{} (backup of {} ago)",
+                o.amp_orb_id,
+                age(now.saturating_sub(at))
+            ),
+            None => format!("{} (no backup)", o.amp_orb_id),
+        });
+        let list = list.collect::<Vec<_>>().join(", ");
+        (!list.is_empty()).then(|| {
+            Problem::new(
+                Severity::Warning,
+                "orbs_left_behind",
+                format!("{id} was removed with these orbs: {list}"),
+            )
+            .agent(id)
+            .orbs(these().map(|o| o.amp_orb_id.as_str()))
+            .hint(
+                "`orbd orb restore <orb> --to <agent>` brings one back from its backup; `orbd \
+                 orb delete --force <orb>` lets its thread start over"
+                    .into(),
+            )
+        })
+    })
+    .collect()
+}
+
+/// What a new coordinator, or one on an old database, does not know, by agent.
+fn unknown_orbs(unknown: &[pb::UnknownOrb], orbs: &[OrbJson]) -> Vec<Problem> {
+    let mut by: BTreeMap<&str, Vec<&pb::UnknownOrb>> = BTreeMap::new();
+    for u in unknown {
+        by.entry(&u.agent_id).or_default().push(u);
+    }
+    let problem = |(at, all): (&str, Vec<&pb::UnknownOrb>)| {
+        let line = |u: &&pb::UnknownOrb| match &*u.amp_orb_id {
+            "" => u.orb_id.clone(),
+            amp if orbs.iter().any(|o| o.amp_orb_id == amp) => {
+                format!("{amp} (whose thread has another orb by now)")
+            }
+            amp => amp.to_owned(),
+        };
+        let list = all.iter().map(line).collect::<Vec<_>>().join(", ");
+        let message = format!("{at} has orbs that the coordinator does not know: {list}");
+        Problem::new(Severity::Warning, "orbs_unknown", message)
+            .agent(at)
+            .orbs(all.iter().map(|u| &*u.amp_orb_id).filter(|a| !a.is_empty()))
+            .hint(format!(
+                "once every host is connected, `orbd orb locate <orb> --on {at}` takes one over"
+            ))
+    };
+    by.into_iter().map(problem).collect()
+}
+
+/// How the backups are, in one line.
+fn backup_line(b: &pb::BackupStatus, now: u64) -> String {
+    let mut out = format!(
+        "\nbackups: {} orbs stored as they are, {} waiting, {} failing",
+        b.current, b.waiting, b.failing
+    );
+    if b.waiting_since_unix_ms > 0 {
+        let waits = age(now.saturating_sub(b.waiting_since_unix_ms));
+        out += &format!(" (the first since {waits})");
+    }
+    for (n, what) in [
+        (b.running, "running"),
+        (b.not_covered, "that cannot be backed up"),
+    ] {
+        if n > 0 {
+            out += &format!(", {n} {what}");
+        }
+    }
+    out + "\n"
+}
+
 /// `orbd status`: the output, and whether no problem is an error.
 pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String, bool), CliError> {
     let now = unix_ms_now();
@@ -1241,6 +1361,55 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             .map(|b| not_configured(b, &orbs)),
     );
     problems.extend(listed.broken_backends.iter().map(|(b, why)| broken(b, why)));
+    if listed.hosts_unconfirmed_since_unix_ms > 0 {
+        let what = "this coordinator is new, and orbs may be on hosts that are not back yet: it \
+                    makes no new orbs";
+        problems.push(
+            Problem::new(Severity::Error, "hosts_not_confirmed", what.into()).hint(
+                "`orbd agent confirm-hosts` once every host that has orbs is connected".into(),
+            ),
+        );
+    }
+    problems.extend(unknown_orbs(&listed.unknown, &orbs));
+    if let Some(b) = listed.backups.as_ref().filter(|b| !b.problem.is_empty()) {
+        problems.push(Problem::new(
+            Severity::Error,
+            "no_backups",
+            format!("orbs are not backed up: {}", b.problem),
+        ));
+    }
+    let unreadable = listed.backups.iter().flat_map(|b| &b.unreadable).count();
+    if unreadable > 0 {
+        problems.push(
+            Problem::new(
+                Severity::Warning,
+                "backup_records_unreadable",
+                format!("{unreadable} records in the backup store cannot be read"),
+            )
+            .hint("the coordinator's log names them; the orbs are backed up anew".into()),
+        );
+    }
+    let damaged = listed.backups.iter().flat_map(|b| &b.damaged);
+    let damaged: Vec<&str> = damaged.map(String::as_str).collect();
+    if !damaged.is_empty() {
+        problems.push(
+            Problem::new(
+                Severity::Warning,
+                "backups_damaged",
+                format!(
+                    "the last backup of {} is missing something in the store, or damaged there",
+                    match damaged.len() {
+                        1 => "1 orb".into(),
+                        n => format!("{n} orbs"),
+                    }
+                ),
+            )
+            .hint("the next one replaces it, once the orb is at rest on its agent".into())
+            .orbs(damaged),
+        );
+    }
+    problems.extend(without_backup(&orbs));
+    problems.extend(left_behind(agents, &orbs, now));
     for w in listed
         .wake_rooms
         .iter()
@@ -1291,6 +1460,8 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             #[serde(skip_serializing_if = "BTreeMap::is_empty")]
             kept_for_wakes: BTreeMap<&'a str, KeptJson>,
             orb_counts: OrbCounts,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            backups: Option<serde_json::Value>,
             problems: &'a [Problem],
         }
         let s = to_json(&Out {
@@ -1300,6 +1471,18 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             agents,
             kept_for_wakes: kept,
             orb_counts: counts(&orbs),
+            backups: listed.backups.as_ref().map(|b| {
+                let since = Some(b.waiting_since_unix_ms).filter(|t| *t > 0);
+                serde_json::json!({
+                    "current": b.current,
+                    "waiting": b.waiting,
+                    "failing": b.failing,
+                    "running": b.running,
+                    "not_covered": b.not_covered,
+                    "waiting_since_unix_ms": since,
+                    "problem": Some(&b.problem).filter(|p| !p.is_empty()),
+                })
+            }),
             problems: &problems,
         });
         return Ok((s, healthy));
@@ -1375,6 +1558,9 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         extra(c.lost, "lost with a removed agent"),
         extra(c.other, "other"),
     ));
+    if let Some(b) = &listed.backups {
+        out.push_str(&backup_line(b, now));
+    }
     if problems.is_empty() {
         out.push_str("\nno problems\n");
     } else {
@@ -1420,6 +1606,9 @@ mod tests {
             state_for_secs: (NOW - since) / 1000,
             agent_id: Some(agent.into()),
             moving_to: None,
+            backup_unix_ms: None,
+            backup_current: None,
+            no_backup: None,
             r#move: None,
             backend_id: None,
             overflow_agent: false,
@@ -1832,7 +2021,7 @@ mod tests {
         );
         let hint = p[0].hint.as_ref().unwrap();
         assert!(
-            hint.contains("`orbd orb delete-copy amp-1 --on agent-b`"),
+            hint.contains("`orbd orb locate amp-1 --on agent-a`") && !hint.contains("delete"),
             "{hint}"
         );
     }

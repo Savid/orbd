@@ -344,6 +344,16 @@ pub(crate) fn enqueue_work(sh: &Arc<Shared>, orb: OrbId, work: Work) {
     {
         t.cancel();
     }
+    // The same for a backup of it, which only reads.
+    if matches!(work, Work::Op(_) | Work::Move(_))
+        && let Some(b) = sh
+            .backing_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&orb)
+    {
+        b.cancel.cancel();
+    }
     let tx = {
         let mut actors = sh.actors.lock().unwrap_or_else(|e| e.into_inner());
         actors

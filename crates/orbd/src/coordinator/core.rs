@@ -63,6 +63,8 @@ pub enum Msg {
     OrbsReported {
         location: Location,
         orbs: Vec<(OrbId, u64, OrbState)>,
+        /// What they are, if asked for all of them.
+        definitions: Vec<OrbDefinition>,
         /// When it was asked for them; None: it said so unasked.
         asked_ms: Option<u64>,
         /// It was shutting down when it answered.
@@ -89,13 +91,27 @@ pub enum Msg {
         old_copy: bool,
         reply: super::moves::MoveReply,
     },
+    /// `orbd orb restore` (see `super::restore`).
+    RestoreOrb {
+        found: Box<crate::backend::fleet::backup::Found>,
+        to: AgentId,
+        though: super::restore::Though,
+        reply: super::moves::MoveReply,
+    },
     /// `orbd orb locate`, or `delete-copy`.
     Copy {
         amp_orb_id: AmpOrbId,
         agent: AgentId,
         delete: bool,
         force: bool,
+        /// Once the backup store was told that the unknown orb is there: what came of that.
+        said: Option<crate::backend::fleet::backup::Said>,
         reply: super::moves::MoveReply,
+    },
+    /// The backup store was told where an operator says that the orb is, or not.
+    PlaceSaid {
+        orb: OrbId,
+        said: crate::backend::fleet::backup::Said,
     },
     HookFinished {
         hook: Hook,
@@ -135,13 +151,22 @@ pub struct Core {
     pub(super) moves: HashMap<MoveId, super::moves::Live>,
     pub(super) strays: HashMap<OrbId, super::strays::Stray>,
     /// Orbs that agents list and this database does not know, as after a backup was put back.
-    pub(super) unknown_orbs: HashSet<(Location, OrbId)>,
+    pub(super) unknown_orbs: HashMap<(Location, OrbId), super::found::Unknown>,
+    /// Of orbs that were not known here: the peer of the move that an agent has them in. It says
+    /// so before it lists its orbs.
+    pub(super) aside: HashMap<(Location, OrbId), String>,
     /// The hosts that have listed all their orbs since this process started.
     listed: HashSet<Location>,
     /// The hosts that are being asked for that list, now or again after a failure.
     listing: HashMap<Location, tokio::task::AbortHandle>,
+    pub(super) backups: Option<crate::backend::fleet::backup::Handle>,
+    /// At the start no queued job begins before the backup store has been read or this has come:
+    /// the database may be an old one, and the store say that the orb is elsewhere by now.
+    pub(super) hold_jobs: Option<Instant>,
     /// How the moves are, for operators; renewed every second.
     pub move_views: super::moves::Views,
+    /// The unknown orbs, likewise.
+    pub unknown_views: super::found::Views,
 }
 
 /// Placement and lifecycle policy from the coordinator config.
@@ -175,6 +200,9 @@ pub(super) enum Step {
 
 type Refusal = CommandFailure;
 
+/// How long jobs wait at the start for the backup store: little of the 4 minutes they have.
+pub(super) const HOLD_JOBS: Duration = Duration::from_secs(10);
+
 /// A host that did not list its orbs is asked again after this long, doubling up to
 /// [`LIST_RETRY_MAX`].
 const LIST_RETRY: Duration = Duration::from_secs(1);
@@ -187,6 +215,7 @@ async fn list_orbs(
 ) -> std::result::Result<Msg, BackendError> {
     let asked_ms = Some(unix_ms_now());
     let (mut orbs, mut page_token, mut draining) = (Vec::new(), None, false);
+    let mut definitions = Vec::new();
     loop {
         fail::fail_point!("coordinator::list_orbs", |_| Err(
             BackendError::Unavailable("injected failure".into())
@@ -200,6 +229,7 @@ async fn list_orbs(
         let page = tokio::time::timeout(Duration::from_secs(10), backend.reconcile(query)).await;
         let page = page.map_err(|_| BackendError::Unavailable("no answer in time".into()))??;
         orbs.extend(page.orbs);
+        definitions.extend(page.definitions);
         draining |= page.draining;
         match page.next_page_token {
             Some(t) if !t.is_empty() => page_token = Some(t),
@@ -207,6 +237,7 @@ async fn list_orbs(
                 return Ok(Msg::OrbsReported {
                     location: location.clone(),
                     orbs,
+                    definitions,
                     asked_ms,
                     draining,
                 });
@@ -240,10 +271,14 @@ impl Core {
             waker: None,
             moves: HashMap::new(),
             strays: HashMap::new(),
-            unknown_orbs: HashSet::new(),
+            unknown_orbs: HashMap::new(),
+            aside: HashMap::new(),
             listed: HashSet::new(),
             listing: HashMap::new(),
+            backups: None,
+            hold_jobs: None,
             move_views: Default::default(),
+            unknown_views: Default::default(),
             db,
             key,
             epoch,
@@ -287,15 +322,43 @@ impl Core {
     pub async fn run(mut self, mut rx: mpsc::Receiver<Msg>, shutdown: CancellationToken) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut held = tokio::time::interval(Duration::from_millis(100));
+        held.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
+                _ = held.tick(), if self.hold_jobs.is_some() => self.release_jobs().await,
                 m = rx.recv() => match m {
                     Some(m) => self.handle(m).await,
                     None => break,
                 },
                 _ = tick.tick() => self.tick().await,
             }
+        }
+    }
+
+    /// Begins the jobs that were held, once the store has been read or they waited long enough.
+    async fn release_jobs(&mut self) {
+        let read = self.backups.as_ref().is_none_or(|b| b.is_ready());
+        if !read && self.hold_jobs.is_some_and(|until| Instant::now() < until) {
+            return;
+        }
+        self.hold_jobs = None;
+        if !read {
+            tracing::warn!(
+                "the backup store could not be read in {} s: jobs go on without it. If this \
+                 database is an old one, an old copy of an orb may start",
+                HOLD_JOBS.as_secs()
+            );
+        }
+        match self.db.call(|c| store::queue_keys(c)).await {
+            Ok(keys) => {
+                for (ep, orb) in keys {
+                    self.evaluate(&ep, &orb).await;
+                }
+            }
+            // The next tick begins them.
+            Err(e) => tracing::error!(error = %format!("{e:#}"), "reading the queue failed"),
         }
     }
 
@@ -323,9 +386,11 @@ impl Core {
             Msg::OrbsReported {
                 location,
                 orbs,
+                definitions,
                 asked_ms,
                 draining,
             } => {
+                let at = location.clone();
                 let done = self.orbs_reported(location.clone(), orbs, asked_ms, draining);
                 match done.await {
                     Ok(()) => {
@@ -334,6 +399,11 @@ impl Core {
                     Err(err) => {
                         tracing::error!(error = %format!("{err:#}"), "applying reported orb states failed");
                         self.reconcile_location(location, LIST_RETRY);
+                    }
+                }
+                for d in definitions {
+                    if let Some(u) = self.unknown_orbs.get_mut(&(at.clone(), d.id)) {
+                        u.definition = Some(d);
                     }
                 }
             }
@@ -362,6 +432,17 @@ impl Core {
                     tracing::error!(error = %format!("{err:#}"), "moving an orb failed");
                 }
             }
+            Msg::RestoreOrb {
+                found,
+                to,
+                though,
+                reply,
+            } => {
+                let r = self.start_restore(*found, to, though, reply);
+                if let Err(err) = r.await {
+                    tracing::error!(error = %format!("{err:#}"), "restoring an orb failed");
+                }
+            }
             Msg::CancelMove {
                 amp_orb_id,
                 old_copy,
@@ -384,17 +465,34 @@ impl Core {
                 agent,
                 delete,
                 force,
+                said,
                 reply,
             } => {
+                // Its thread may have another orb by now, which is known.
+                let unknown = match delete {
+                    true => Ok(false),
+                    false => self.has_unknown(&amp_orb_id, &agent).await,
+                };
                 let r = match self.orb_named(&amp_orb_id).await {
-                    Ok(Ok(orb)) => self.order_copy(orb, agent, delete, force, reply).await,
-                    Ok(Err(status)) => {
+                    Ok(Ok(orb)) if matches!(unknown, Ok(false)) => {
+                        self.order_copy(orb, agent, delete, force, reply).await
+                    }
+                    Ok(Err(status)) if delete || status.code() != tonic::Code::NotFound => {
                         let _ = reply.send(Err(status));
                         Ok(())
+                    }
+                    Ok(_) => {
+                        self.locate_found(&amp_orb_id, &agent, force, said, reply)
+                            .await
                     }
                     Err(e) => Err(e),
                 };
                 if let Err(err) = r {
+                    tracing::error!(error = %format!("{err:#}"), "an order about a copy of an orb failed");
+                }
+            }
+            Msg::PlaceSaid { orb, said } => {
+                if let Err(err) = self.place_said(orb, said).await {
                     tracing::error!(error = %format!("{err:#}"), "an order about a copy of an orb failed");
                 }
             }
@@ -657,6 +755,9 @@ impl Core {
             }
             return Ok(false);
         }
+        if self.hold_jobs.is_some() {
+            return Ok(false);
+        }
         let step = match self.job_while_moving(&head).await? {
             Some(step) => step,
             None => self.start(&head).await?,
@@ -765,6 +866,7 @@ impl Core {
         match &head.action {
             ReqAction::Delete => {
                 if orb.is_none() {
+                    self.forget_found(&head.amp_orb_id).await?;
                     return self
                         .finish_plain(head, Status::Succeeded, "delete: orb does not exist")
                         .await;
@@ -807,6 +909,13 @@ impl Core {
                     return self.delete_old_first(head, old).await;
                 }
             }
+        }
+
+        if orb.is_none()
+            && let Some(why) = self.found_of(&head.amp_orb_id).await?
+        {
+            let r = refuse(FailureCode::BackendUnavailable, why);
+            return self.finish_refused(head, None, r).await;
         }
 
         // An existing orb keeps the offering it was created as, whatever the job names
@@ -2139,6 +2248,8 @@ impl Core {
                 let _ = reply.send(crate::backend::OrbsSaid { orbs, listed });
             }
             BackendEvent::Removed { location } => {
+                self.unknown_orbs.retain(|(l, _), _| *l != location);
+                self.aside.retain(|(l, _), _| *l != location);
                 // Its host will never run, or answer for, what it was sent: those commands
                 // end failed, the orbs as last recorded, so a spawn of one that never
                 // started is placed anew on its next try.
@@ -2361,6 +2472,8 @@ impl Core {
 
     async fn tick_inner(&mut self) -> Result<()> {
         let now = unix_ms_now();
+
+        self.take_over_found().await?;
 
         // 1. Queued requests past their work deadline are finished, never delivered.
         for req in self.db.call(move |c| store::expired_queued(c, now)).await? {
@@ -2629,8 +2742,16 @@ impl Core {
             })
             .await?;
         let mins = min_asleep.unwrap_or_default().as_secs() / 60;
+        if orbs.is_empty() && force && self.forget_found(&amp_orb_id).await? {
+            let m = "its backup counts as deleted, and its thread may start over";
+            let res = StoredResult::plain(Status::Succeeded, m).to_pb();
+            let _ = tx
+                .send(Ok(event(pb::dispatch_event::Event::Result(res))))
+                .await;
+            return Ok(());
+        }
         let refusal = match orbs.as_slice() {
-            [] => Some(GrpcStatus::not_found(format!("no orb {amp_orb_id}"))),
+            [] => Some(GrpcStatus::not_found(self.no_orb(&amp_orb_id).await?)),
             [_, _, ..] => Some(GrpcStatus::failed_precondition(format!(
                 "{amp_orb_id} names orbs under {} Amp endpoints",
                 orbs.len()

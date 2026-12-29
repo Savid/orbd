@@ -46,6 +46,55 @@ CREATE TABLE IF NOT EXISTS closed_agents (
     agent_id TEXT PRIMARY KEY,
     since_ms INTEGER NOT NULL
 );
+-- Moves whose source is the orb's backup (`coordinator::restore`): which record.
+CREATE TABLE IF NOT EXISTS restores (
+    move_id TEXT PRIMARY KEY REFERENCES moves(id) ON DELETE CASCADE,
+    manifest TEXT NOT NULL
+);
+-- A copy of the records in the backup store (`backend::fleet::backup`), as they are there:
+-- each orb's last whole one and what is newer. Of orbs that are not in `orbs`, too.
+CREATE TABLE IF NOT EXISTS backups (
+    name TEXT PRIMARY KEY,
+    orb_id TEXT NOT NULL,
+    amp_orb_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    complete INTEGER NOT NULL,
+    -- The orb's last command by then, and when it went to rest after it.
+    generation INTEGER NOT NULL,
+    rest_ms INTEGER NOT NULL,
+    used_bytes INTEGER NOT NULL,
+    sealed BLOB NOT NULL,
+    -- Of a whole one: since when the orb was used after it, by the store or an agent.
+    used_ms INTEGER,
+    -- When one of its objects was found missing or damaged, and when all of it was last read
+    -- and found right.
+    damaged_ms INTEGER,
+    checked_ms INTEGER,
+    -- The agent that restored the orb from it, and so has seen all of it.
+    restored_on TEXT,
+    -- The orb as it was (`OrbRecord`), to take it over from an agent that has it.
+    orb_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS backups_orb ON backups (orb_id, seq);
+-- The newest statement in the store of where an orb is, numbered with its records: which
+-- agent has it (NULL: it was deleted), and since when it was used after its last whole backup.
+CREATE TABLE IF NOT EXISTS places (
+    orb_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    agent TEXT,
+    at_ms INTEGER NOT NULL,
+    used_ms INTEGER
+);
+-- The store had a newer word of where these orbs are than this database (NULL: deleted).
+CREATE TABLE IF NOT EXISTS newer_places (orb_id TEXT PRIMARY KEY, agent TEXT);
+-- The backups under way.
+CREATE TABLE IF NOT EXISTS backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);
+-- Objects in the backup store that are missing or damaged: nothing is built on them.
+CREATE TABLE IF NOT EXISTS bad_objects (name TEXT PRIMARY KEY, found_ms INTEGER NOT NULL);
+-- What this database calls itself in the backup store.
+CREATE TABLE IF NOT EXISTS backup_owner (id TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
 DROP TRIGGER IF EXISTS orbs_identity_immutable;
 CREATE TRIGGER orbs_identity_immutable

@@ -1080,7 +1080,12 @@ async fn receive(
     }
     orbd_vm::fsutil::create_private_dir(&files).map_err(failed)?;
     let started = Instant::now();
-    let header = fetch(sh, rt, id, orb, import, files, written, cancel).await?;
+    let header = match &import.restore {
+        Some(from) => super::backup::fetch(sh, rt, id, orb, import, from, &files, written, cancel)
+            .await
+            .map_err(|e| failed(format!("fetching the backup: {e:#}")))?,
+        None => fetch(sh, rt, id, orb, import, files, written, cancel).await?,
+    };
     crate::crash_point!("agent::move::received");
     rt.stage_import(orb, import.checkpoint.as_ref(), header, &dir)
         .await
@@ -1102,7 +1107,7 @@ async fn receive(
         orb = %orb.id,
         bytes = written.load(Ordering::Relaxed),
         secs = started.elapsed().as_secs(),
-        "orb received from another agent"
+        "orb received"
     );
     Ok(())
 }

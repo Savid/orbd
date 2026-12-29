@@ -105,6 +105,8 @@ pub struct CoordinatorConfig {
     /// Boat (boat.dev) sandboxes: offerings with `runtime: boat` (v1), or orb types of a
     /// Boat size that `prefer` allows on Boat (v2).
     pub boat: Option<BoatConfig>,
+    /// Backups of the agents' orbs in an S3-compatible store.
+    pub backup: Option<BackupConfig>,
     /// Commands that start and stop the agents' hosts.
     pub wake: Option<WakeConfig>,
     /// v1: each offering is one runtime and size. v2: generated from `orb_types`.
@@ -123,6 +125,45 @@ pub struct CoordinatorConfig {
     /// spawn has none.
     #[serde(default)]
     pub orb_types: Vec<OrbTypeConfig>,
+}
+
+/// `backup:`: where orbs at rest are backed up to (see `backend::fleet::backup`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupConfig {
+    /// The store as the coordinator and every agent's host reach it, e.g.
+    /// `https://s3.example:443`: agents send to it themselves.
+    pub endpoint: String,
+    /// An existing bucket that nothing else uses.
+    pub bucket: String,
+    #[serde(default = "default_region")]
+    pub region: String,
+    /// They need to read, write and list; not to delete. Agents never get them.
+    pub access_key_id: String,
+    pub secret_access_key_file: PathBuf,
+    /// The key everything is encrypted with; made at the first start with an empty bucket.
+    /// Default `backup.key` in `state_dir`.
+    pub key_file: Option<PathBuf>,
+    /// PEM: the authorities that sign the certificate of an `https` store, and no others.
+    /// Agents get it from the coordinator. Default: those each host trusts.
+    pub ca_file: Option<PathBuf>,
+    /// The most one backup sends and one restore receives, in Mbit/s; 0: no limit. The limit
+    /// of moves (`move_mib_s` of an agent) has no part in it.
+    #[serde(default)]
+    pub upload_mbit: u64,
+    #[serde(default)]
+    pub download_mbit: u64,
+    /// How long an orb has been at rest before it is backed up.
+    #[serde(default = "default_backup_after")]
+    pub after_secs: u64,
+}
+
+fn default_region() -> String {
+    "us-east-1".into()
+}
+
+fn default_backup_after() -> u64 {
+    120
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -533,9 +574,6 @@ impl CoordinatorConfig {
                 "config_version v2 has orb_types and provider instead of offerings and providers",
             );
         }
-        let Some(provider) = &self.provider else {
-            return inv("config_version v2 needs a provider");
-        };
         if self.orb_types.is_empty() {
             return inv("orb_types is empty");
         }
@@ -629,6 +667,10 @@ impl CoordinatorConfig {
             }
         }
         let types: Vec<OfferingId> = self.orb_types.iter().map(|t| t.id.clone()).collect();
+        // Without one it takes no jobs from Amp, as while a lost coordinator is set up anew.
+        let Some(provider) = &self.provider else {
+            return Ok(());
+        };
         let tokens = std::iter::once(&provider.token_file).chain(&provider.retired_token_files);
         for (i, token_file) in tokens.enumerate() {
             self.providers.push(ProviderConfig {
@@ -965,6 +1007,12 @@ mod tests {
             let types: Vec<_> = p.orb_types.iter().map(|t| t.as_str()).collect();
             assert_eq!(types, ["small", "odd", "kvm"], "{}", p.id);
         }
+
+        // Without a provider it takes no jobs.
+        let line = V2.lines().find(|l| l.contains("provider:")).unwrap();
+        let types = "orb_types:\n  - { id: small, vcpus: 2, memory_mib: 4096, disk_gib: 20 }\n";
+        let c = load_str(&(V2.replace(line, "") + types)).unwrap();
+        assert_eq!((c.providers.len(), c.offerings.is_empty()), (0, false));
 
         // Default prefer: the agents first, Boat as overflow.
         let yaml = format!(

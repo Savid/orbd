@@ -666,6 +666,10 @@ pub fn move_order_pb(o: &MoveOrder, epoch: u64) -> Result<pb::MoveOrder, WireErr
             m.bytes = i.bytes;
             m.spare_bytes = i.spare;
             m.peer = i.from.clone();
+            m.restore = i.restore.as_ref().map(|r| pb::RestoreSource {
+                store: Some((&r.store).into()),
+                manifest: serde_json::to_string(&r.manifest).expect("serializes"),
+            });
         }
         MoveStep::Release { leftover } => {
             m.leftover = leftover.is_some();
@@ -719,6 +723,7 @@ impl TryFrom<&pb::MoveOrder> for MoveOrder {
                     bytes: m.bytes,
                     spare: m.spare_bytes,
                     from: m.peer.clone(),
+                    restore: m.restore.as_ref().map(restore_source).transpose()?,
                 }),
                 MoveStepKind::Activate => MoveStep::Activate,
                 MoveStepKind::Release => MoveStep::Release {
@@ -730,6 +735,38 @@ impl TryFrom<&pb::MoveOrder> for MoveOrder {
             },
         })
     }
+}
+
+impl From<&StoreAccess> for pb::StoreAccess {
+    fn from(a: &StoreAccess) -> Self {
+        Self {
+            scope: a.scope.clone(),
+            key: a.key.to_vec(),
+            ca: a.ca.clone(),
+            bytes_per_sec: a.bytes_per_sec,
+        }
+    }
+}
+
+pub fn store_access(k: Option<&pb::StoreAccess>) -> Result<StoreAccess, WireError> {
+    let k = k.ok_or_else(|| WireError("no access to the store".into()))?;
+    orbd_store::check_scope(&k.scope).map_err(|e| WireError(e.to_string()))?;
+    let key = <[u8; 32]>::try_from(k.key.as_slice())
+        .map_err(|_| WireError("a store key is 32 bytes".into()))?;
+    Ok(StoreAccess {
+        scope: k.scope.clone(),
+        key: key.into(),
+        ca: k.ca.clone(),
+        bytes_per_sec: k.bytes_per_sec,
+    })
+}
+
+fn restore_source(r: &pb::RestoreSource) -> Result<RestoreSource, WireError> {
+    Ok(RestoreSource {
+        store: store_access(r.store.as_ref())?,
+        manifest: serde_json::from_str(&r.manifest)
+            .map_err(|e| WireError(format!("manifest: {e}")))?,
+    })
 }
 
 const HOLDINGS: [(Holding, pb::MoveHolding); 9] = [

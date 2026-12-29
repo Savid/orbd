@@ -147,6 +147,8 @@ pub enum OperationStatus {
 pub struct ReconcilePage {
     pub operations: Vec<(CommandKey, OperationStatus)>,
     pub orbs: Vec<(crate::model::OrbId, u64, crate::model::OrbState)>,
+    /// What these orbs are, if all were asked for.
+    pub definitions: Vec<crate::model::OrbDefinition>,
     /// The host was shutting down when it answered: an orb it says sleeps may only be
     /// saved, to run again once the host is back.
     pub draining: bool,
@@ -292,6 +294,8 @@ pub struct MoveHost {
     pub support: Option<crate::model::MoveSupport>,
     /// The pool it is in; None if it has not connected since this process started.
     pub pool: Option<PoolId>,
+    /// It can restore backups of such orbs.
+    pub restores: bool,
 }
 
 #[async_trait]

@@ -6,6 +6,10 @@
 //! `agent.pem`. The key and CSR are written before the CSR is sent, so a retry after a
 //! lost response presents the same CSR and gets the same certificate.
 //!
+//! A join token of another coordinator, which is one with another CA, enrolls the agent
+//! anew, in `identity-new/`, for a coordinator that was lost and set up again. Until that is
+//! done the old identity stays as it is; then it is kept as `identity-old/`.
+//!
 //! `ORBD_COORDINATOR_URL` overrides the stored coordinator URL while it is set (e.g. to
 //! move an agent to one of the coordinator's `extra_urls`); `enrollment.json` is left as
 //! is, so without it the agent dials the enrolled URL again.
@@ -42,7 +46,21 @@ pub(crate) struct Identity {
     dir: PathBuf,
 }
 
+fn ca_pem(token: &JoinToken) -> String {
+    pki::der_to_pem("CERTIFICATE", &token.ca_der)
+}
+
 impl Identity {
+    fn enrollment(dir: &Path) -> Result<Option<Enrollment>> {
+        match std::fs::read(dir.join("enrollment.json")) {
+            Ok(b) => Ok(Some(
+                serde_json::from_slice(&b).context("reading enrollment.json")?,
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("reading enrollment.json"),
+        }
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
@@ -75,27 +93,52 @@ impl Identity {
             }
         };
         let dir = state_dir.join("identity");
-        let meta: Option<Enrollment> = match std::fs::read(dir.join("enrollment.json")) {
-            Ok(b) => Some(serde_json::from_slice(&b).context("reading enrollment.json")?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).context("reading enrollment.json"),
-        };
+        let (new, old) = (
+            state_dir.join("identity-new"),
+            state_dir.join("identity-old"),
+        );
+        // It stopped between the two renames below.
+        if !dir.exists() && new.join("agent.pem").exists() {
+            std::fs::rename(&new, &dir)?;
+        }
+        let meta = Self::enrollment(&dir)?;
         let token = join.map(JoinToken::decode).transpose()?;
         if let Some(m) = &meta
             && dir.join("agent.pem").exists()
         {
-            if let Some(t) = &token {
+            let mut now = Self {
+                agent_id: AgentId::new(m.agent_id.clone()),
+                coordinator_url: dial(&m.coordinator_url),
+                dir: dir.clone(),
+            };
+            let Some(t) = token else {
+                return Ok(Some(now));
+            };
+            if std::fs::read(dir.join("ca.pem"))? == ca_pem(&t).as_bytes() {
                 tracing::info!(
                     agent = %m.agent_id,
                     token_agent = %t.agent_id,
                     "already enrolled; ignoring the join token"
                 );
+                return Ok(Some(now));
             }
-            return Ok(Some(Self {
-                agent_id: AgentId::new(m.agent_id.clone()),
-                coordinator_url: dial(&m.coordinator_url),
-                dir,
-            }));
+            tracing::warn!(coordinator = %t.coordinator_url, "the join token is of another coordinator; enrolling there");
+            let url = dial(&t.coordinator_url);
+            match Self::enroll(new.clone(), t, url, shutdown).await {
+                Ok(Some(id)) => {
+                    if old.exists() {
+                        std::fs::remove_dir_all(&old)?;
+                    }
+                    std::fs::rename(&dir, &old)?;
+                    std::fs::rename(&new, &dir)?;
+                    now = Self { dir, ..id };
+                }
+                Ok(None) => return Ok(None),
+                Err(e) => {
+                    tracing::error!(error = %format!("{e:#}"), "not enrolled there; staying with the coordinator it had");
+                }
+            }
+            return Ok(Some(now));
         }
         let Some(token) = token else {
             bail!(
@@ -103,7 +146,18 @@ impl Identity {
                  (run `orbd join-token <agent-id>` on the coordinator)"
             );
         };
-        match &meta {
+        let url = dial(&token.coordinator_url);
+        Self::enroll(dir, token, url, shutdown).await
+    }
+
+    /// Enrolls with `token` at `url`, or goes on with that, keeping everything in `dir`.
+    async fn enroll(
+        dir: PathBuf,
+        token: JoinToken,
+        url: String,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<Self>> {
+        match &Self::enrollment(&dir)? {
             // An unfinished enrollment (key and CSR persisted, no certificate): retry it.
             Some(m) => {
                 if m.agent_id != token.agent_id || m.coordinator_url != token.coordinator_url {
@@ -128,11 +182,10 @@ impl Identity {
                 pki::write_private(&dir.join("enrollment.json"), &serde_json::to_vec(&meta)?)?;
             }
         }
-        let ca_pem = pki::der_to_pem("CERTIFICATE", &token.ca_der);
-        pki::write_private(&dir.join("ca.pem"), ca_pem.as_bytes())?;
+        pki::write_private(&dir.join("ca.pem"), ca_pem(&token).as_bytes())?;
         let id = Self {
             agent_id: AgentId::new(token.agent_id.clone()),
-            coordinator_url: dial(&token.coordinator_url),
+            coordinator_url: url,
             dir,
         };
         let csr = std::fs::read(id.path("agent.csr")).context("reading agent.csr")?;

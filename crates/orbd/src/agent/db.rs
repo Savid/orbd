@@ -1290,6 +1290,7 @@ mod tests {
         init(&mut c).unwrap();
         let (orb, id) = (OrbId::generate(), MoveId::generate());
         let import = Import {
+            restore: None,
             generation: 5,
             checkpoint: None,
             next_checkpoint: 1,

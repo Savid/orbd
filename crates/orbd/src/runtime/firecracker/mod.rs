@@ -1796,6 +1796,24 @@ impl Runtime for FirecrackerRuntime {
         self.export_locked(orb.id, checkpoint).await
     }
 
+    fn backs_up(&self) -> bool {
+        true
+    }
+
+    async fn export_disk(
+        &self,
+        orb: &OrbDefinition,
+        ctx: &OpContext,
+    ) -> Result<super::Export, RuntimeError> {
+        let _lock = bounded(ctx, self.locks.lock(orb.id)).await?;
+        // In a sleep held in RAM the disk is as the guest synced it (see `clone_disk`).
+        match self.reconcile(orb.id).await? {
+            Observed::Stopped { .. } | Observed::Held { .. } => {}
+            other => return Err(RuntimeError::Other(format!("the orb is {other}"))),
+        }
+        self.disk_files(orb.id, false)
+    }
+
     fn check_import(
         &self,
         orb: &OrbDefinition,

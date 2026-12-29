@@ -168,8 +168,15 @@ pub(super) async fn run(sh: &Arc<Shared>, rt: &dyn Runtime, orb: &OrbDefinition)
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
     };
+    // Later, then: a backup reads the disk itself. It looks for an archive after it is
+    // registered, too, so one of the two sees the other.
+    let backing_up = {
+        let b = sh.backing_up.lock().unwrap_or_else(|e| e.into_inner());
+        b.contains_key(&id)
+    };
     match sh.db.call(move |c| db::get_orb_claimed(c, id)).await {
-        Ok(Some((row, claimed))) if candidate(&row, claimed) && !sh.draining.is_cancelled() => {}
+        Ok(Some((row, claimed)))
+            if candidate(&row, claimed) && !backing_up && !sh.draining.is_cancelled() => {}
         Ok(_) => {
             unregister();
             return Outcome::Unchanged;

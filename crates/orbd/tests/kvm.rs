@@ -31,6 +31,9 @@
 #![cfg(feature = "failpoints")]
 
 mod common;
+#[cfg(target_os = "linux")]
+#[path = "../../orbd-store/tests/s3/mod.rs"]
+mod s3;
 use common::*;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -1942,7 +1945,6 @@ struct SecondHost {
 #[cfg(target_os = "linux")]
 impl SecondHost {
     fn new(c: &Cluster) -> Self {
-        use std::net::{TcpListener, TcpStream};
         let netns = format!("orbd-test-{}", std::process::id());
         let ip = |args: &[&str]| {
             let ok = std::process::Command::new("ip").args(args).status();
@@ -1950,10 +1952,18 @@ impl SecondHost {
         };
         ip(&["netns", "add", &netns]);
         ip(&["-n", &netns, "link", "set", "lo", "up"]);
+        let host = Self { netns };
+        host.forward(c.control_port());
+        host
+    }
+
+    /// Has this host reach `port` of the other's loopback on its own.
+    fn forward(&self, port: u16) {
+        use std::net::{TcpListener, TcpStream};
         // A listener made inside the namespace stays its own; what it accepts is
         // forwarded from out here.
-        let addr = ("127.0.0.1", c.control_port());
-        let ns = std::fs::File::open(format!("/run/netns/{netns}")).unwrap();
+        let addr = ("127.0.0.1", port);
+        let ns = std::fs::File::open(format!("/run/netns/{}", self.netns)).unwrap();
         let listener = std::thread::spawn(move || {
             use std::os::fd::AsRawFd;
             // SAFETY: a plain system call on an open descriptor; it moves this thread only.
@@ -1979,7 +1989,6 @@ impl SecondHost {
                 }
             }
         });
-        Self { netns }
     }
 
     /// Starts agent `id` there. It sees its state directory at `agent-a`'s path, as two
@@ -2162,6 +2171,154 @@ fn orbs_move_between_agents() {
     assert_eq!(wait_marker(&on_a), (false, id), "the same disk");
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
     assert!(!on_a.exists() && !on_b.exists());
+}
+
+/// Byte for byte, a piece at a time: disks are larger than the memory there is.
+#[cfg(target_os = "linux")]
+fn assert_same(a: &Path, b: &Path) {
+    use std::os::unix::fs::FileExt;
+    let (fa, fb) = (
+        std::fs::File::open(a).unwrap(),
+        std::fs::File::open(b).unwrap(),
+    );
+    let len = fa.metadata().unwrap().len();
+    assert_eq!(len, fb.metadata().unwrap().len());
+    let (mut x, mut y) = (vec![0; 4 << 20], vec![0; 4 << 20]);
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(4 << 20) as usize;
+        fa.read_exact_at(&mut x[..n], at).unwrap();
+        fb.read_exact_at(&mut y[..n], at).unwrap();
+        assert!(x[..n] == y[..n], "they differ within 4 MiB after {at}");
+        at += n as u64;
+    }
+}
+
+/// An orb whose host is lost comes back from its backup on another one, with its disk byte
+/// for byte as it was in its last sleep, held in RAM or not. A wake does not wait for a
+/// backup that reads the disk.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn a_lost_host_is_restored_from_its_backup() {
+    if runtime() != "firecracker" {
+        eprintln!("NOTICE: only Firecracker orbs are backed up; skipped");
+        return;
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let store = rt.block_on(s3::S3::start());
+    let mut c = cluster(1);
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "20");
+    std::fs::write(c.root().join("s3-secret"), "secret").unwrap();
+    let yaml = c.root().join("coordinator.yaml");
+    let config = format!(
+        "{}backup:\n  endpoint: {}\n  bucket: orbs\n  access_key_id: id\n  \
+         secret_access_key_file: {}\n  after_secs: 1\n",
+        std::fs::read_to_string(&yaml).unwrap(),
+        store.url,
+        c.root().join("s3-secret").display()
+    );
+    std::fs::write(&yaml, config).unwrap();
+    let second = SecondHost::new(&c);
+    second.forward(store.url.rsplit(':').next().unwrap().parse().unwrap());
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    let begin = c.admin(&["orb", "backups", "--use-bucket"]);
+    assert_ok(&begin, "begin with the bucket");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let on_a = orb_dir(&c);
+    let on_b = c
+        .root()
+        .join("agents/agent-b/state/orbs")
+        .join(on_a.file_name().unwrap());
+    let (_, id) = wait_marker(&on_a);
+    wait_progress(&on_a, (0, 0));
+
+    // A wake in the middle of the first backup.
+    store.with(|s| s.slow_put = Duration::from_millis(500));
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause (held)");
+    assert!(on_a.join("held.json").is_file(), "held in RAM");
+    wait_until(Duration::from_secs(30), "a first pack", || {
+        !store.names("data/").is_empty()
+    });
+    let t = Instant::now();
+    let job = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&job, "spawn during a backup");
+    eprintln!("woke in {:?}: {}", t.elapsed(), output(&job));
+    assert!(output(&job).contains("woke from RAM"), "{}", output(&job));
+    assert_continuous(&on_a);
+    store.with(|s| s.slow_put = Duration::ZERO);
+
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause (held again)");
+    let current = |c: &Cluster| {
+        let l = c.admin(&["orb", "list", "--json"]);
+        l.stdout.contains(r#""backup_current": true"#)
+    };
+    let t = Instant::now();
+    wait_until(Duration::from_secs(180), "a backup", || current(&c));
+    let stored = store.with(|s| s.objects.values().map(|o| o.len()).sum::<usize>());
+    eprintln!(
+        "backed up in {:?}, {} MiB in all",
+        t.elapsed(),
+        stored >> 20
+    );
+    assert!(on_a.join("held.json").is_file(), "still held in RAM");
+
+    // The host is gone; only this test still sees its disk.
+    c.kill_agent("agent-a");
+    for pid in vmm_pids(c.root()) {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+    second.start(&mut c, "agent-b", "");
+    c.wait_connected(1);
+    let restore = ["orb", "restore", "amp-1", "--to", "agent-b"];
+    wait_until(
+        Duration::from_secs(20),
+        "agent-b's disk in a report",
+        || {
+            let j = c.admin(&restore);
+            assert_ne!(j.code, 0, "restored though agent-a may still have it");
+            j.stderr
+                .contains("agent-a, which has the orb, is not connected")
+        },
+    );
+    let removed = c.admin(&["agent", "remove", "agent-a"]);
+    assert!(
+        removed.stderr.contains("its last backup is from"),
+        "{}",
+        removed.stderr
+    );
+    assert_ok(
+        &c.admin(&["agent", "remove", "agent-a", "--force"]),
+        "agent remove",
+    );
+    let t = Instant::now();
+    let restored = c.admin(&restore);
+    assert_ok(&restored, "restore");
+    eprintln!("restored in {:?}: {}", t.elapsed(), restored.stdout);
+    assert!(
+        restored
+            .stdout
+            .contains("No use of it after that is recorded"),
+        "{}",
+        restored.stdout
+    );
+    assert_same(&on_a.join("disk.raw"), &on_b.join("disk.raw"));
+    assert_ok(
+        &c.dispatch("spawn", "amp-1", &[]),
+        "spawn after the restore",
+    );
+    assert_eq!(wait_marker(&on_b), (false, id), "the same disk");
+    assert_ok(
+        &c.dispatch("pause", "amp-1", &[]),
+        "pause after the restore",
+    );
+    wait_until(Duration::from_secs(60), "a backup from there", || {
+        current(&c)
+    });
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }
 
 /// Memory goes only to a host that is alike: not to one with another kernel, microcode or CPU

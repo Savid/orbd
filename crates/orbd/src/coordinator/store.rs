@@ -161,6 +161,42 @@ fn reserve_for(c: &Connection, orb: OrbId, state: &OrbState) -> Result<()> {
     Ok(())
 }
 
+/// Records an orb that this database does not know, from its backup: as it was then, where it
+/// was then.
+pub fn insert_found_orb(c: &Connection, orb: &OrbRecord, now: u64) -> Result<()> {
+    c.execute(
+        "INSERT INTO orbs(id, amp_endpoint, amp_orb_id, offering_id, spec_json, spec_digest,
+            location_json, last_issued_generation, observation_json, observation_generation,
+            created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            orb.id.to_string(),
+            orb.identity.amp_endpoint.as_str(),
+            orb.identity.amp_orb_id.as_str(),
+            orb.offering_id.as_str(),
+            js(&orb.spec),
+            orb.spec_digest.0,
+            js(&orb.location),
+            orb.last_issued_generation as i64,
+            js(&orb.observation),
+            orb.observation.generation as i64,
+            now as i64,
+        ],
+    )?;
+    reserve_stopped(c, orb)
+}
+
+/// The place of an orb at rest, which holds nothing.
+pub fn reserve_stopped(c: &Connection, orb: &OrbRecord) -> Result<()> {
+    let pool = super::moves::name(&orb.location);
+    c.execute(
+        "INSERT OR REPLACE INTO reservations(orb_id, backend_id, pool, vcpus, memory_bytes, disk_bytes, kind)
+         VALUES (?1, ?2, ?3, 0, 0, 0, 'stopped')",
+        params![orb.id.to_string(), orb.location.backend_id().as_str(), pool],
+    )?;
+    Ok(())
+}
+
 /// Records what an orb is as its move, or an agent that is ahead of this database, says.
 pub fn observe(
     c: &Connection,
@@ -320,8 +356,14 @@ pub fn observe_running(
     }
     let running = OrbState::known(StableOrbState::Running);
     observe(&tx, orb, &running, generation, now)?;
-    let r = demand(&rec.spec.template);
-    tx.execute(
+    reserve_running(&tx, orb, demand(&rec.spec.template))?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The orb was found running: it holds `r` where it is.
+pub fn reserve_running(c: &Connection, orb: OrbId, r: Resources) -> Result<()> {
+    c.execute(
         "UPDATE reservations SET vcpus = ?2, memory_bytes = ?3, disk_bytes = ?4,
             kind = 'running'
          WHERE orb_id = ?1",
@@ -332,8 +374,31 @@ pub fn observe_running(
             r.disk_bytes as i64
         ],
     )?;
-    tx.commit()?;
-    Ok(true)
+    Ok(())
+}
+
+/// Since when this new coordinator has to do with orbs it does not know; 0: it has not.
+const HOSTS: &str = "hosts_unconfirmed_ms";
+
+/// At the start, where there is a backup store: in a database that never knew an orb, no new
+/// ones are made ([`hosts_unconfirmed`]) until the store turns out never to have been used, or an
+/// operator says that all hosts are back ([`confirm_hosts`]).
+pub fn expect_hosts(c: &Connection, now: u64) -> Result<()> {
+    let sql = "INSERT OR IGNORE INTO meta(key, value)
+         SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM orbs)";
+    c.execute(sql, params![HOSTS, now as i64])?;
+    Ok(())
+}
+
+pub fn confirm_hosts(c: &Connection) -> Result<()> {
+    c.execute("UPDATE meta SET value = 0 WHERE key = ?1", [HOSTS])?;
+    Ok(())
+}
+
+pub fn hosts_unconfirmed(c: &Connection) -> Result<Option<u64>> {
+    let get = "SELECT value FROM meta WHERE key = ?1 AND value > 0";
+    let since: Option<i64> = c.query_row(get, [HOSTS], |r| r.get(0)).optional()?;
+    Ok(since.map(|t| t as u64))
 }
 
 pub fn get_command(c: &Connection, op: OperationId) -> Result<Option<CmdRow>> {
@@ -806,6 +871,18 @@ pub fn forget_operators_delete(c: &Connection, orb: OrbId) -> Result<()> {
             "DELETE FROM delete_tombstones WHERE orb_id = ?1",
             params![orb.to_string()],
         )?;
+    }
+    Ok(())
+}
+
+/// An orb that is deleted by this database is there after all.
+pub fn undelete(c: &Connection, id: OrbId) -> Result<()> {
+    let orb = get_orb(c, id)?;
+    let gone = |o: &OrbRecord| *o.observation.state.last_known() == StableOrbState::Deleted;
+    if let Some(orb) = orb.filter(gone) {
+        let sql = "DELETE FROM delete_tombstones WHERE orb_id = ?1";
+        c.execute(sql, [id.to_string()])?;
+        reserve_stopped(c, &orb)?;
     }
     Ok(())
 }
@@ -1419,6 +1496,16 @@ pub fn last_active(c: &Connection, orb: OrbId) -> Result<Option<u64>> {
     )
     .optional()?
     .flatten())
+}
+
+/// When the orb was first started after its command `generation`, if it was.
+pub fn used_since(c: &Connection, orb: OrbId, generation: u64) -> Result<Option<u64>> {
+    Ok(c.query_row(
+        "SELECT MIN(created_ms) FROM commands
+         WHERE orb_id = ?1 AND generation > ?2 AND json_extract(action_json, '$.kind') = 'spawn'",
+        params![orb.to_string(), generation as i64],
+        |r| u_opt(r, 0),
+    )?)
 }
 
 /// What each orb's running reservation holds (an orb admitted to start, or running).

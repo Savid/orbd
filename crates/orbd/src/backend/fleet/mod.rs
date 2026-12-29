@@ -20,6 +20,7 @@
 //! `Availability::Unavailable` (a disconnect is not evidence their orbs stopped).
 
 pub mod admin;
+pub(crate) mod backup;
 pub(crate) mod capabilities;
 mod registry;
 mod server;
@@ -40,6 +41,7 @@ use crate::model::{
     PoolId, Resources, SpecTemplate, unix_ms_now,
 };
 use crate::pki::Ca;
+use anyhow::Context;
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::{PollNext, select_with_strategy};
@@ -80,6 +82,7 @@ struct Inner {
     orb_types: Vec<OrbType>,
     /// There is a command that wakes agents for new orbs.
     wakes_agents: bool,
+    backups: Option<backup::Backups>,
     shutdown: CancellationToken,
 }
 
@@ -241,6 +244,10 @@ impl FleetBackend {
         controller_epoch: u64,
         shutdown: CancellationToken,
     ) -> anyhow::Result<(BackendHandle, admin::AdminService)> {
+        let backups = match &config.backup {
+            Some(c) => Some(backup::Backups::new(c, &config.state_dir).context("backup")?),
+            None => None,
+        };
         let mut state = State {
             restored: db.call(|c| epoch::restored(c)).await?,
             ..Default::default()
@@ -265,9 +272,11 @@ impl FleetBackend {
             transfers: Default::default(),
             orb_types: OrbType::all(config)?,
             wakes_agents: config.wake.is_some(),
+            backups,
             shutdown: shutdown.clone(),
         });
         server::serve(inner.clone(), config).await?;
+        tokio::spawn(inner.clone().make_backups());
         let admin = admin::AdminService(inner.clone());
         metrics::gauge!("orbd_fleet_connected_agents").set(0.0);
         Inner::update_closed_gauge(&inner.lock());
@@ -1107,6 +1116,7 @@ impl ComputeBackend for FleetBackend {
             removed: slot.removed,
             connected: slot.session.is_some(),
             runs: hello.map(|_| runtime.is_some()),
+            restores: runtime.is_some_and(|r| r.backs_up),
             support: runtime
                 .and_then(|r| r.moves.as_ref())
                 .map(|m| crate::model::MoveSupport {
@@ -1156,11 +1166,18 @@ impl ComputeBackend for FleetBackend {
     }
 
     fn transfer_progress(&self, id: crate::model::MoveId) -> (u64, u64) {
-        self.inner.transfers.progress(id).unwrap_or_default()
+        let restore = self.inner.backups.as_ref().map(|b| b.restore_progress(id));
+        self.inner
+            .transfers
+            .progress(id)
+            .unwrap_or((0, restore.unwrap_or_default()))
     }
 
     fn close_transfer(&self, id: crate::model::MoveId) {
         self.inner.transfers.close(id);
+        if let Some(b) = &self.inner.backups {
+            b.restore_over(id);
+        }
     }
 
     fn wake_releases(
@@ -1223,9 +1240,12 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
                 .try_into()?,
         ));
     }
+    // One that makes no sense only leaves its orb without.
+    let definitions = resp.definitions.iter().filter_map(|d| d.try_into().ok());
     Ok(ReconcilePage {
         operations,
         orbs,
+        definitions: definitions.collect(),
         draining: false,
         next_page_token: (!resp.next_page_token.is_empty()).then_some(resp.next_page_token),
     })

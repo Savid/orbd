@@ -87,6 +87,21 @@ jobs:
         env:
           ORBD_TEST_NFT: "1"
 
+  # Backups in the two object stores that the README names, in containers.
+  stores:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: orbd/failpoints
+          save-if: false
+      - run: crates/orbd-store/tests/stores.sh test
+
   # Apple Silicon agents. GitHub's macOS runners cannot start Hypervisor.framework
   # guests, so this lints the macOS code and runs every test that needs no VM; the VM
   # gates in tests/kvm.rs run on a Mac by hand (see its header).
@@ -321,7 +336,7 @@ jobs:
   # Single required status check for branch rules and auto-merge.
   ci-ok:
     if: always()
-    needs: [fmt, deny, clippy, test, macos, build, gates, image, image-multiarch, kvm]
+    needs: [fmt, deny, clippy, test, stores, macos, build, gates, image, image-multiarch, kvm]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

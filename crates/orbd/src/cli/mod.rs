@@ -27,9 +27,10 @@ pub enum Exit {
     NotFound = 3,
     /// 4: refused, nothing done: e.g. deleting an orb that runs or woke lately.
     Refused = 4,
-    /// 5: the coordinator, or the orb's host, cannot be reached; retrying may help.
+    /// 5: the coordinator, the orb's host or the backup store cannot be reached; retrying may help.
     Unavailable = 5,
-    /// 6: `orbd status --check` found problems of severity `error`.
+    /// 6: `orbd status --check` found problems of severity `error`, or `orbd orb check-backup`
+    /// a damaged backup.
     Unhealthy = 6,
 }
 
@@ -37,8 +38,8 @@ pub const EXIT_CODES_HELP: &str = "\
 Exit codes: 0 ok; 1 failed (a pause or delete that ran and failed, or whose outcome is
 unknown: `orbd orb show` says what happened); 2 bad arguments (e.g. an ambiguous orb
 prefix); 3 no such orb or agent; 4 refused, nothing done (e.g. deleting an orb in use);
-5 the coordinator or the orb's host is unreachable, retry later; 6 `status --check`
-found errors. With --json, errors are one JSON object on stderr:
+5 the coordinator, the orb's host or the backup store is unreachable, retry later;
+6 `status --check` found errors, or `orb check-backup` damage. With --json, errors are one JSON object on stderr:
 {\"error\": {\"exit_code\", \"kind\", \"message\", \"hint\", \"retryable\"}}.";
 
 /// An error with its exit code and, where there is one, what to do next.

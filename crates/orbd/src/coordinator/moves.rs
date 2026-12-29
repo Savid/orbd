@@ -41,7 +41,10 @@
 use super::core::{Core, Step, current_egress, gib, refuse, state_label};
 use super::store;
 use super::types::*;
-use crate::backend::{Availability, ComputeBackend, MoveHost, PlacementRequest};
+use crate::backend::fleet::backup;
+use crate::backend::{
+    Availability, ComputeBackend, MoveHost, PlacementCandidate, PlacementRequest,
+};
 use crate::model::*;
 use anyhow::{Result, bail};
 use orbd_proto::control::v1 as pb;
@@ -125,6 +128,8 @@ pub struct MoveRow {
     pub phase: Phase,
     /// The orb's last command at the commit. None before it, and in rows of older versions.
     pub generation: Option<u64>,
+    /// Nothing comes from the source: the orb is restored from its backup (`super::restore`).
+    pub restore: bool,
     pub created_ms: u64,
 }
 
@@ -184,10 +189,12 @@ pub(super) struct Live {
     /// Why it cannot go on.
     problem: Option<String>,
     reply: Option<MoveReply>,
+    /// It is a restore, of this backup.
+    pub(super) restore: Option<Box<super::restore::Restore>>,
 }
 
 impl Live {
-    fn new(amp_orb_id: AmpOrbId, target: Location, reply: Option<MoveReply>) -> Self {
+    pub(super) fn new(amp_orb_id: AmpOrbId, target: Location, reply: Option<MoveReply>) -> Self {
         Self {
             amp_orb_id,
             target,
@@ -213,7 +220,25 @@ impl Live {
             error: None,
             problem: None,
             reply,
+            restore: None,
         }
+    }
+
+    /// The same for a restore: `checking` until every agent has said what it has.
+    pub(super) fn restoring(self, r: super::restore::Restore, checking: bool) -> Self {
+        let (total, estimate) = (r.record.used_bytes, r.record.used_bytes);
+        Self {
+            checking,
+            busy: true,
+            total,
+            estimate,
+            restore: Some(Box::new(r)),
+            ..self
+        }
+    }
+
+    pub(super) fn into_reply(self) -> Option<MoveReply> {
+        self.reply
     }
 
     /// A new phase: its first order is due.
@@ -246,6 +271,22 @@ struct Vetted {
     spare: u64,
     /// `bytes`, and memory not on disk yet.
     estimate: u64,
+}
+
+/// Why the orb does not go to an agent of another pool than its own agent's.
+pub(super) fn other_pool(
+    to: &str,
+    host: &Option<PoolId>,
+    from: &str,
+    source: &Option<PoolId>,
+) -> String {
+    let pool = |p: &Option<PoolId>| p.as_ref().map_or("unknown".into(), |p| p.to_string());
+    format!(
+        "{to} is in pool {}, and the orb in pool {} on {from}. Pass --change-pool to move it to \
+         the other pool",
+        pool(host),
+        pool(source)
+    )
 }
 
 fn asleep_on(state: &OrbState) -> Option<SleepCheckpointRef> {
@@ -328,7 +369,7 @@ impl Core {
         let (orb, busy, deleting, moving) = match <[_; 1]>::try_from(found) {
             Ok([one]) => one,
             Err(v) if v.is_empty() => {
-                return Ok(Err(GrpcStatus::not_found(format!("no orb {amp_orb_id}"))));
+                return Ok(Err(GrpcStatus::not_found(self.no_orb(amp_orb_id).await?)));
             }
             Err(v) => {
                 return no(format!(
@@ -433,50 +474,21 @@ impl Core {
                  older one"
             ));
         }
-        let request = PlacementRequest {
-            target: template.target.clone(),
-            resources: template.resources,
-            existing: Some(target.clone()),
-            project_snapshot: None,
+        let cand = match self.target_fits(&backend, &orb, &target).await? {
+            Ok(c) => c,
+            Err(status) => return Ok(Err(status)),
         };
-        let cand = self
-            .candidates(&backend, request)
-            .await
-            .and_then(|v| v.into_iter().find(|c| c.location == target));
-        let Some(cand) = cand else {
-            return Ok(Err(GrpcStatus::unavailable(format!(
-                "{to} is not available"
-            ))));
-        };
-        if cand.availability != Availability::Available {
-            return Ok(Err(GrpcStatus::unavailable(format!(
-                "{to} is shutting down"
-            ))));
-        }
-        let mismatches = cand.capabilities.check(template);
-        if !mismatches.is_empty() {
-            let list: Vec<String> = mismatches.iter().map(|m| m.to_string()).collect();
-            return no(format!("{to} cannot run the orb: {}", list.join("; ")));
-        }
-        let (need, cap) = (template.resources, cand.capacity_ceiling);
-        if need.vcpus > cap.vcpus || need.memory_bytes > cap.memory_bytes {
-            return no(format!(
-                "{to} is too small for the orb ({} vCPUs, {} memory)",
-                need.vcpus,
-                gib(need.memory_bytes)
-            ));
-        }
+        let need = template.resources;
         let asleep = asleep_on(state).is_some();
         let memory =
             asleep && !a.restore_identity.is_empty() && a.restore_identity == b.restore_identity;
         let mut flags = Vec::new();
         if !change_pool && (host.pool.is_none() || source.pool != host.pool) {
-            let pool = |h: &MoveHost| h.pool.as_ref().map_or("unknown".into(), |p| p.to_string());
-            flags.push(format!(
-                "{to} is in pool {}, and the orb in pool {} on {from}. Pass --change-pool to \
-                 move it to the other pool",
-                pool(&host),
-                pool(&source)
+            flags.push(other_pool(
+                to.as_str(),
+                &host.pool,
+                from.as_str(),
+                &source.pool,
             ));
         }
         if asleep && !memory && !lose_processes {
@@ -501,35 +513,8 @@ impl Core {
         // source says, so there must be room for all of it.
         let unpacked = if used.archived { need.disk_bytes } else { 0 };
         let spare = unpacked.saturating_add(self.wake_headroom(&orb));
-        let held = self.pool_used(&cand, None).await?.held.disk_bytes;
-        let room = cand.disk.map(|d| {
-            let limit = cap.disk_bytes.saturating_sub(d.allocated_bytes);
-            d.free_bytes
-                .saturating_sub(d.reserve_bytes)
-                .min(if cap.disk_bytes == 0 { u64::MAX } else { limit })
-                .saturating_sub(held)
-        });
-        match room {
-            None => {
-                return Ok(Err(GrpcStatus::unavailable(format!(
-                    "{to} has not reported its disk yet"
-                ))));
-            }
-            Some(room) if room < bytes.saturating_add(spare) => {
-                return no(format!(
-                    "{to} has no room for the orb's disk: it takes {} and {} more to wake, {} \
-                     are free",
-                    gib(bytes),
-                    gib(spare),
-                    gib(room)
-                ));
-            }
-            Some(_) => {}
-        }
-        if self.moves_in_flight() >= MAX_MOVES {
-            return Ok(Err(GrpcStatus::unavailable(format!(
-                "{MAX_MOVES} orbs are being moved already: try again later"
-            ))));
+        if let Err(status) = self.target_has_room(&cand, &target, bytes, spare).await? {
+            return Ok(Err(status));
         }
         Ok(Ok(Vetted {
             orb,
@@ -544,8 +529,97 @@ impl Core {
         }))
     }
 
+    /// Whether `target`, which is connected, can run the orb.
+    pub(super) async fn target_fits(
+        &self,
+        backend: &Arc<dyn ComputeBackend>,
+        orb: &OrbRecord,
+        target: &Location,
+    ) -> Result<std::result::Result<PlacementCandidate, GrpcStatus>> {
+        let no = |m: String| Ok(Err(GrpcStatus::failed_precondition(m)));
+        let (template, to) = (&orb.spec.template, name(target));
+        let request = PlacementRequest {
+            target: template.target.clone(),
+            resources: template.resources,
+            existing: Some(target.clone()),
+            project_snapshot: None,
+        };
+        let cand = self
+            .candidates(backend, request)
+            .await
+            .and_then(|v| v.into_iter().find(|c| c.location == *target));
+        let Some(cand) = cand else {
+            return Ok(Err(GrpcStatus::unavailable(format!(
+                "{to} is not available"
+            ))));
+        };
+        if cand.availability != Availability::Available {
+            return Ok(Err(GrpcStatus::unavailable(format!(
+                "{to} is shutting down"
+            ))));
+        }
+        let mismatches = cand.capabilities.check(template);
+        if !mismatches.is_empty() {
+            let list: Vec<String> = mismatches.iter().map(|m| m.to_string()).collect();
+            return no(format!("{to} cannot run the orb: {}", list.join("; ")));
+        }
+        let (need, cap) = (template.resources, cand.capacity_ceiling);
+        if need.vcpus > cap.vcpus || need.memory_bytes > cap.memory_bytes {
+            return no(format!(
+                "{to} is too small for the orb ({} vCPUs, {} memory)",
+                need.vcpus,
+                gib(need.memory_bytes)
+            ));
+        }
+        Ok(Ok(cand))
+    }
+
+    /// Whether it has room for `bytes` of the orb and `spare` more to wake it, and another
+    /// move may begin.
+    pub(super) async fn target_has_room(
+        &self,
+        cand: &PlacementCandidate,
+        target: &Location,
+        bytes: u64,
+        spare: u64,
+    ) -> Result<std::result::Result<(), GrpcStatus>> {
+        let to = name(target);
+        let cap = cand.capacity_ceiling;
+        let held = self.pool_used(cand, None).await?.held.disk_bytes;
+        let room = cand.disk.map(|d| {
+            let limit = cap.disk_bytes.saturating_sub(d.allocated_bytes);
+            d.free_bytes
+                .saturating_sub(d.reserve_bytes)
+                .min(if cap.disk_bytes == 0 { u64::MAX } else { limit })
+                .saturating_sub(held)
+        });
+        match room {
+            None => {
+                return Ok(Err(GrpcStatus::unavailable(format!(
+                    "{to} has not reported its disk yet"
+                ))));
+            }
+            Some(room) if room < bytes.saturating_add(spare) => {
+                return Ok(Err(GrpcStatus::failed_precondition(format!(
+                    "{to} has no room for the orb's disk: it takes {} and {} more to wake, {} \
+                     are free",
+                    gib(bytes),
+                    gib(spare),
+                    gib(room)
+                ))));
+            }
+            Some(_) => {}
+        }
+        if self.moves_in_flight() >= MAX_MOVES {
+            return Ok(Err(GrpcStatus::unavailable(format!(
+                "{MAX_MOVES} orbs are being moved already: try again later"
+            ))));
+        }
+        Ok(Ok(()))
+    }
+
     /// What a wake of the orb is admitted for on its host's disk, about.
-    fn wake_headroom(&self, orb: &OrbRecord) -> u64 {
+    pub(super) fn wake_headroom(&self, orb: &OrbRecord) -> u64 {
         super::core::demand(&self.policy, &orb.spec.template).disk_bytes
     }
 
@@ -602,7 +676,7 @@ impl Core {
         self.backends.get(at.backend_id()).cloned()
     }
 
-    async fn load(&self, id: MoveId) -> Result<Option<(MoveRow, OrbRecord)>> {
+    pub(super) async fn load(&self, id: MoveId) -> Result<Option<(MoveRow, OrbRecord)>> {
         self.db
             .call(move |c| {
                 let Some(m) = get_move(c, id)? else {
@@ -631,7 +705,11 @@ impl Core {
     // ---- answers ----------------------------------------------------------------------
 
     pub(super) async fn move_reported(&mut self, from: Location, r: MoveReport) -> Result<()> {
-        if self.moves.get(&r.id).is_some_and(|l| l.checking) {
+        let live = self.moves.get(&r.id);
+        if live.is_some_and(|l| l.checking && l.restore.is_some()) {
+            return self.restore_answered(from, r).await;
+        }
+        if live.is_some_and(|l| l.checking) {
             return match r.step {
                 MoveStepKind::Check => self.checked(r, &from).await,
                 _ => Ok(()),
@@ -953,6 +1031,7 @@ impl Core {
             generation: orb.last_issued_generation,
             checkpoint: asleep_on(&orb.observation.state).filter(|_| memory),
             next_checkpoint: f.next_checkpoint,
+            restore: None,
             bytes: f.bytes,
             spare: unpacked.saturating_add(self.wake_headroom(&orb)),
             from: name(&m.source),
@@ -969,9 +1048,13 @@ impl Core {
         };
         crate::crash_point!("coordinator::move::staged");
         let (id, generation) = (m.id, orb.last_issued_generation);
+        let restore = m.restore;
         let moved = self
             .db
-            .call(move |c| commit(c, id, generation, memory))
+            .call(move |c| match restore {
+                true => super::restore::commit(c, id, generation),
+                false => commit(c, id, generation, memory),
+            })
             .await?;
         if !moved {
             let why = "the orb was used, or its target removed, meanwhile";
@@ -1006,6 +1089,10 @@ impl Core {
         }
         self.stray_over(orb.id, &m.target, id);
         metrics::counter!("orbd_moves_total", "result" => "moved").increment(1);
+        let restored = self.moves.get(&id).and_then(|l| l.restore.as_ref());
+        if let Some(said) = restored.map(|r| r.done(name(&m.target))) {
+            self.answer(id, Ok(said));
+        }
         let how = match (
             self.moves.get(&id).map(|l| l.memory),
             asleep_on(&orb.observation.state),
@@ -1114,7 +1201,7 @@ impl Core {
     }
 
     /// The source has answered last: nothing is left to do.
-    async fn end_move(&mut self, m: MoveRow) -> Result<()> {
+    pub(super) async fn end_move(&mut self, m: MoveRow) -> Result<()> {
         crate::crash_point!("coordinator::move::ending");
         let (id, orb) = (m.id, m.orb);
         let orb = self
@@ -1135,7 +1222,7 @@ impl Core {
 
     /// What an agent has or says does not fit the row: this database, or the agent's, is a
     /// backup from before. The row says nothing any more; the orb's agent has to.
-    async fn row_outdated(&mut self, m: MoveRow) -> Result<()> {
+    pub(super) async fn row_outdated(&mut self, m: MoveRow) -> Result<()> {
         tracing::warn!(move_id = %m.id, orb = %m.orb, phase = m.phase.as_str(), "what an agent has does not fit an unfinished move recorded here: an old database was put back");
         let id = m.id;
         self.db.call(move |c| forget_move(c, id)).await?;
@@ -1152,6 +1239,9 @@ impl Core {
         let cancelling = live.is_some_and(|l| l.cancelling);
         if live.is_some_and(|l| l.back.is_some()) {
             return Ok(());
+        }
+        if m.restore && m.phase == Phase::Aborting {
+            return self.end_restore(m, orb).await;
         }
         let (at, step) = match m.phase {
             Phase::Fencing | Phase::Copying if recovered => (&m.target, MoveStep::Discard),
@@ -1228,6 +1318,9 @@ impl Core {
     /// Asks the orb's agent whether it has the orb, before the source's copy goes. The copy
     /// is the orb itself again if that agent was removed and never sent a command.
     async fn drive_release(&mut self, m: &MoveRow, orb: &OrbRecord) -> Result<()> {
+        if m.restore {
+            return self.end_move(m.clone()).await; // no copy was set aside for it
+        }
         if self.moves.get(&m.id).is_some_and(|l| l.back.is_some()) || self.ordered(orb.id) {
             return Ok(());
         }
@@ -1313,6 +1406,13 @@ impl Core {
     async fn move_host_changed(&mut self, m: &MoveRow, at: &Location) -> Result<()> {
         let live = self.moves.get_mut(&m.id);
         let recovered = live.as_ref().is_none_or(|l| l.recovered);
+        if m.restore && m.phase == Phase::Copying && !recovered {
+            // It goes on without the coordinator's session, and says so when asked again.
+            return match self.load(m.id).await? {
+                Some((m, orb)) if m.target == *at => self.order_restore(&m, &orb),
+                _ => Ok(()),
+            };
+        }
         if matches!(m.phase, Phase::Fencing | Phase::Copying) && !recovered {
             let why = format!("{} disconnected, restarted or is stopping", name(at));
             return self.abort_move(m, &why).await;
@@ -1339,7 +1439,7 @@ impl Core {
             .map(|(id, _)| *id)
             .collect();
         for id in late {
-            let m = "the target did not answer in time";
+            let m = "an agent did not answer in time";
             self.answer(id, Err(GrpcStatus::unavailable(m)));
         }
         let rows = self.db.call(|c| all_moves(c)).await.unwrap_or_else(|e| {
@@ -1375,7 +1475,7 @@ impl Core {
             return Ok(()); // never: a row has one from its start, or this process's
         };
         l.bytes = l.bytes.max(bytes);
-        if parts >= l.parts + COPY_PARTS {
+        if parts >= l.parts + if m.restore { 1 } else { COPY_PARTS } {
             (l.parts, l.since) = (parts, Instant::now());
         }
         if m.phase == Phase::Committed && l.phase_since.elapsed() > ANSWER_WITHIN {
@@ -1399,6 +1499,7 @@ impl Core {
         let l = &self.moves[&m.id];
         let limit = match m.phase {
             Phase::Fencing if !l.recovered => FENCE_TIMEOUT,
+            Phase::Copying if m.restore && !l.recovered => super::restore::STALLED,
             Phase::Copying if !l.recovered => COPY_STALLED,
             _ => {
                 if l.due()
@@ -1514,7 +1615,7 @@ impl Core {
             .await?;
         Ok(match (found.pop(), found.len()) {
             (Some(orb), 0) => Ok(orb),
-            (None, _) => Err(GrpcStatus::not_found(format!("no orb {id}"))),
+            (None, _) => Err(GrpcStatus::not_found(self.no_orb(id).await?)),
             (_, n) => Err(GrpcStatus::failed_precondition(format!(
                 "{id} names orbs under {} Amp endpoints",
                 n + 1
@@ -1622,6 +1723,9 @@ impl Core {
         old_copy: Option<bool>,
         reply: Option<MoveReply>,
     ) -> Result<()> {
+        if m.restore {
+            return self.restore_lost(m, why, reply).await;
+        }
         let host = self.move_host(&m.source, orb);
         if host.removed && old_copy.is_none() {
             return self.row_outdated(m.clone()).await; // nor has the target anything
@@ -1791,7 +1895,7 @@ impl Core {
     }
 
     /// Answers whoever asked for the move; a check without a row ends with it.
-    fn answer(&mut self, id: MoveId, result: std::result::Result<String, GrpcStatus>) {
+    pub(super) fn answer(&mut self, id: MoveId, result: std::result::Result<String, GrpcStatus>) {
         let Some(l) = self.moves.get_mut(&id) else {
             return;
         };
@@ -1817,17 +1921,17 @@ impl Core {
             .db
             .call(
                 move |c| match store::get_orb_by_identity(c, ep.as_str(), aid.as_str())? {
-                    Some(o) => Ok(Some((holding_move(c, o.id)?, o))),
+                    Some(o) => Ok(Some((holding_move(c, o.id)?, backup::newer(c, o.id)?, o))),
                     None => Ok(None),
                 },
             )
             .await?;
-        let Some((m, orb)) = found else {
+        let Some((m, newer, orb)) = found else {
             return Ok(None);
         };
         let doubt = self.strays.get(&orb.id).and_then(|s| s.problem.clone());
         let deleted = matches!(orb.observation.state.last_known(), StableOrbState::Deleted);
-        let doubt = doubt.filter(|_| !deleted);
+        let doubt = doubt.filter(|_| !deleted).or(newer.map(|n| n.why));
         if m.is_none() && doubt.is_none() {
             return Ok(None);
         }
@@ -1861,6 +1965,14 @@ impl Core {
         let waits_for = match m.phase {
             // Of an earlier process: its target says first that it has nothing.
             Phase::Fencing | Phase::Copying if recovered => &m.target,
+            Phase::Copying if m.restore => {
+                let why = format!(
+                    "the orb is being restored on {} from its last backup; try again when it is \
+                     there",
+                    name(&m.target)
+                );
+                return self.refuse_moving(head, &orb, why).await.map(Some);
+            }
             Phase::Fencing | Phase::Copying => {
                 let what = "cancelling a move of the orb to another host";
                 self.send_progress(head.invocation_id, what.into());
@@ -1945,7 +2057,8 @@ impl Core {
 
 // --- store ---------------------------------------------------------------------------
 
-const COLS: &str = "id, orb_id, source_json, target_json, phase, generation, created_ms";
+const COLS: &str = "id, orb_id, source_json, target_json, phase, generation, created_ms, \
+     EXISTS (SELECT 1 FROM restores r WHERE r.move_id = moves.id)";
 
 fn move_row(r: &Row) -> rusqlite::Result<MoveRow> {
     let bad = |i: usize, e: String| {
@@ -1966,10 +2079,11 @@ fn move_row(r: &Row) -> rusqlite::Result<MoveRow> {
             .0,
         generation: r.get::<_, Option<i64>>(5)?.map(|g| g as u64),
         created_ms: r.get::<_, i64>(6)? as u64,
+        restore: r.get(7)?,
     })
 }
 
-fn get_move(c: &Connection, id: MoveId) -> Result<Option<MoveRow>> {
+pub(super) fn get_move(c: &Connection, id: MoveId) -> Result<Option<MoveRow>> {
     Ok(c.query_row(
         &format!("SELECT {COLS} FROM moves WHERE id = ?1"),
         [id.to_string()],
@@ -2045,7 +2159,7 @@ fn insert_move(
     Ok(())
 }
 
-fn advance(c: &Connection, id: MoveId, from: Phase, to: Phase) -> Result<()> {
+pub(super) fn advance(c: &Connection, id: MoveId, from: Phase, to: Phase) -> Result<()> {
     let n = c.execute(
         "UPDATE moves SET phase = ?3 WHERE id = ?1 AND phase = ?2",
         params![id.to_string(), from.as_str(), to.as_str()],
@@ -2098,6 +2212,7 @@ pub(super) fn adopt(
     let issued = rec.last_issued_generation;
     let generation = sane_generation(issued, generation).unwrap_or(issued);
     let open = store::open_command(&tx, orb)?.is_some();
+    backup::used_elsewhere(&tx, orb, generation, now)?;
     if rec.location != *to {
         if open {
             bail!("orb {orb} has an open command");
@@ -2235,7 +2350,7 @@ fn revert(c: &mut Connection, id: MoveId, used: bool) -> Result<()> {
 
 /// Sets the orb's location to the move's `column` (which is `to`), and moves its
 /// reservation there: a stopped orb's, which holds nothing but counts it.
-fn relocate(c: &Connection, id: MoveId, column: &str, to: &Location) -> Result<()> {
+pub(super) fn relocate(c: &Connection, id: MoveId, column: &str, to: &Location) -> Result<()> {
     c.execute(
         &format!(
             "UPDATE orbs SET location_json = (SELECT {column} FROM moves WHERE id = ?1)

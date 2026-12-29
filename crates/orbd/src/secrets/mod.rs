@@ -35,50 +35,70 @@ pub struct SecretKey {
     fingerprint: SecretBox<[u8; 32]>,
 }
 
+/// The 32 bytes a key file holds as 64 hex characters.
+pub fn read_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, SecretError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| SecretError::KeyFile {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if let Some(mode) = open_to_others(path) {
+        tracing::warn!(path = %path.display(), mode = format!("{mode:o}"), "others on this host may read this key: chmod 600 it");
+    }
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(Zeroizing::new(raw).trim(), &mut bytes[..])
+        .map_err(|_| SecretError::KeyFormat(path.display().to_string()))?;
+    Ok(bytes)
+}
+
+/// The file's mode, if it lets others than its owner at it.
+fn open_to_others(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+    (mode & 0o077 != 0).then_some(mode)
+}
+
+/// Writes a new random key to `path` (mode 0600, fsynced). The temporary file keeps a
+/// crash from leaving a truncated key behind.
+pub fn create_key(path: &Path) -> Result<(), SecretError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let io = |source| SecretError::KeyFile {
+        path: path.display().to_string(),
+        source,
+    };
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(io)?;
+    f.write_all(SecretKey::generate_hex().as_bytes())
+        .map_err(io)?;
+    f.sync_all().map_err(io)?;
+    std::fs::rename(&tmp, path).map_err(io)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(io)?;
+    }
+    Ok(())
+}
+
 impl SecretKey {
     /// Reads 64 hex characters (surrounding whitespace ignored).
     pub fn load(path: &Path) -> Result<Self, SecretError> {
-        let raw = Zeroizing::new(std::fs::read_to_string(path).map_err(|source| {
-            SecretError::KeyFile {
-                path: path.display().to_string(),
-                source,
-            }
-        })?);
-        let mut bytes = Zeroizing::new([0u8; 32]);
-        hex::decode_to_slice(raw.trim(), &mut bytes[..])
-            .map_err(|_| SecretError::KeyFormat(path.display().to_string()))?;
-        Ok(Self::from_bytes(&bytes))
+        Ok(Self::from_bytes(&*read_key(path)?))
     }
 
-    /// Loads the key at `path`, first creating it (exclusively, mode 0600, fsynced) if
-    /// `first_init` says no state depends on a key yet. Once state exists a missing or
-    /// invalid key is an error: a new key would make every sealed payload unreadable.
+    /// Loads the key at `path`, first creating it if `first_init` says no state depends on
+    /// a key yet. Once state exists a missing or invalid key is an error: a new key would
+    /// make every sealed payload unreadable.
     pub fn load_or_create(path: &Path, first_init: bool) -> Result<Self, SecretError> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let io = |source| SecretError::KeyFile {
-            path: path.display().to_string(),
-            source,
-        };
-        // Callers hold the state directory's process lock, so check-then-rename is safe;
-        // the temporary file keeps a crash from leaving a truncated key behind.
+        // Callers hold the state directory's process lock, so check-then-rename is safe.
         if first_init && !path.exists() {
-            let tmp = path.with_extension("tmp");
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(io)?;
-            f.write_all(Self::generate_hex().as_bytes()).map_err(io)?;
-            f.sync_all().map_err(io)?;
-            std::fs::rename(&tmp, path).map_err(io)?;
-            if let Some(dir) = path.parent() {
-                std::fs::File::open(dir)
-                    .and_then(|d| d.sync_all())
-                    .map_err(io)?;
-            }
+            create_key(path)?;
         }
         Self::load(path)
     }
@@ -269,6 +289,18 @@ pub fn redact(text: &str, env: &PermittedGuestEnv) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_others_can_read_is_noticed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key");
+        create_key(&key).unwrap();
+        assert_eq!(open_to_others(&key), None);
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(open_to_others(&key), Some(0o640));
+        read_key(&key).unwrap();
+    }
 
     fn env(vars: &[(&str, &str)]) -> PermittedGuestEnv {
         PermittedGuestEnv(

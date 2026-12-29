@@ -4,6 +4,7 @@
 use super::core::state_label;
 use super::moves::{MoveRow, Phase, all_moves, name};
 use super::store::{self, DeleteLeft, has_disk, live_orbs_created, never_started};
+use crate::backend::fleet::backup::last_backups;
 use crate::model::{Action, ExecutionTarget, Location, OrbRecord, OrbState, StableOrbState};
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
@@ -47,6 +48,24 @@ pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities, removing: boo
         ..Ties::default()
     };
     let gone = |l: &Location| crate::backend::fleet::is_removed(c, l);
+    let backups = last_backups(c)?;
+    // What can be brought back without the agent.
+    let backup = |orb: &OrbRecord| match backups.get(&orb.id) {
+        Some(b) => {
+            let at = crate::cli::utc(b.rest_ms);
+            let same = b.generation == orb.last_issued_generation && b.used_ms.is_none();
+            let used = match same {
+                true => "not used since",
+                false => "used since",
+            };
+            let bad = match b.damaged_ms {
+                Some(_) => ", and damaged in the store",
+                None => "",
+            };
+            format!("; its last backup is from {at}, {used}{bad}")
+        }
+        None => String::new(),
+    };
     let mut named = HashSet::new();
     for (orb, _, deleting) in live_orbs_created(c)? {
         let id = &orb.identity.amp_orb_id;
@@ -73,11 +92,15 @@ pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities, removing: boo
             named.insert(id.to_string());
         }
         match said {
-            Some((m, what)) if here || only_copy(m) => out.held.push(format!("{id}: {what}")),
+            Some((m, what)) if here || only_copy(m) => {
+                out.held.push(format!("{id}: {what}{}", backup(&orb)));
+            }
             Some((_, what)) => out.others.push(format!("{id}: {what}")),
-            None if here => out
-                .held
-                .push(format!("{id}: {}", stands(c, &orb, deleting, can)?)),
+            None if here => out.held.push(format!(
+                "{id}: {}{}",
+                stands(c, &orb, deleting, can)?,
+                backup(&orb)
+            )),
             None => {}
         }
     }
