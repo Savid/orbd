@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 830 676" role="img" aria-labelledby="t d">
+<title id="t">How orbd works</title>
+<desc id="d">orbd runs Amp orbs on your own machines. Amp is a coding agent, and an orb is the computer one of its threads works on. Place: the coordinator passes over a full host and starts orb A for thread A on one with room. Sleep: the quiet orb goes to the object store and its room is free. Wake: another host brings it back. Move: it goes by way of the store to the host you choose.</desc>
+<!-- Written by how-orbd-works.py. One clock of 31 s; .f-* fades what is not in focus. -->
+<style>
+  svg{--ink:#1f2328;--mute:#59636e;--card:#f6f8fa;--edge:#cdd5de;--slot:#e6eaef;--back:#fff;--on:#fff;--a:#e5482d;--b:#3a5bef;--c3:#0b8a86}
+  text{font:600 26px -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:var(--ink)}
+  .A{--c:var(--a);fill:var(--c)}.B{--c:var(--b);fill:var(--c)}.C{--c:var(--c3);fill:var(--c)}
+  .word{font-size:32px;font-weight:700}.cap{font-weight:500;fill:var(--mute);text-anchor:middle}.c,.intro{opacity:0}.title{font-size:32px;font-weight:700;fill:var(--ink)}.mono{font:500 25px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}.ok{fill:var(--c3)}.say{fill:var(--slot)}.sig2{fill:none;stroke:var(--a);stroke-width:4;stroke-linecap:round;stroke-dasharray:.1 12}.mid,.let{text-anchor:middle}.soft{font-weight:400;fill:var(--mute)}
+  .let{font-size:28px;font-weight:700;fill:var(--on)}.t-off{fill:var(--c)}.t-on{fill:var(--on)}.t-coord{fill:var(--back)}
+  .card{fill:var(--card);stroke:var(--edge);stroke-width:2}.ring{fill:none;stroke:var(--a);stroke-width:3;opacity:0}.ring2{stroke:var(--mute)}
+  .rail,.slot{fill:var(--slot)}.fill{fill:var(--mute)}.bar{fill:var(--ink);opacity:0}.g3{transform:scaleX(0)}.g1{transform:scaleX(.5)}
+  .pill{fill:var(--back);stroke:var(--c);stroke-width:2.5}.on{fill:var(--c)}.coord{fill:var(--ink)}
+  .wire{fill:none;stroke:var(--edge);stroke-width:2.5}.sig{fill:none;stroke:var(--c,var(--mute));stroke-width:5;stroke-linejoin:round;stroke-dasharray:1;opacity:0}
+  .pipe{fill:none;stroke:var(--slot);stroke-width:20}.store{fill:var(--card);stroke:var(--mute);stroke-width:2.5;stroke-dasharray:9 7}
+  .shell{fill:var(--back);stroke:var(--c);stroke-width:3.5}.hoop{fill:none;stroke:var(--c);stroke-width:3}.far{opacity:.35}
+  .bar,.fill{transform-box:fill-box;transform-origin:left}.horn{transform-origin:0 -14px}
+  @media (prefers-reduced-motion:no-preference){
+  .k{animation-duration:31s;animation-iteration-count:infinite;animation-timing-function:cubic-bezier(.6,0,.2,1)}
+  .f-thread{animation-name:f-thread;}@keyframes f-thread{0.00%{opacity:1}76.77%{opacity:1}78.71%{opacity:0.09}95.48%{opacity:0.09}97.42%{opacity:1}100.00%{opacity:1}}
+  .f-coord{animation-name:f-coord;}@keyframes f-coord{0.00%{opacity:1}42.58%{opacity:1}44.52%{opacity:0.09}59.35%{opacity:0.09}61.29%{opacity:1}76.77%{opacity:1}78.71%{opacity:0.09}95.48%{opacity:0.09}97.42%{opacity:1}100.00%{opacity:1}}
+  .f-h1{animation-name:f-h1;}@keyframes f-h1{0.00%{opacity:1}59.35%{opacity:1}61.29%{opacity:0.09}76.77%{opacity:0.09}78.71%{opacity:1}100.00%{opacity:1}}
+  .f-h2{animation-name:f-h2;}@keyframes f-h2{0.00%{opacity:1}42.58%{opacity:1}44.52%{opacity:0.09}95.48%{opacity:0.09}97.42%{opacity:1}100.00%{opacity:1}}
+  .f-h3{animation-name:f-h3;}@keyframes f-h3{0.00%{opacity:1}42.58%{opacity:1}44.52%{opacity:0.09}59.35%{opacity:0.09}61.29%{opacity:1}100.00%{opacity:1}}
+  .f-store{animation-name:f-store;}@keyframes f-store{0.00%{opacity:1}23.87%{opacity:1}25.81%{opacity:0.09}42.58%{opacity:0.09}44.52%{opacity:1}100.00%{opacity:1}}
+  .f-p1{animation-name:f-p1;}@keyframes f-p1{0.00%{opacity:1}23.87%{opacity:1}25.81%{opacity:0.09}42.58%{opacity:0.09}44.52%{opacity:1}59.35%{opacity:1}61.29%{opacity:0.09}76.77%{opacity:0.09}78.71%{opacity:1}100.00%{opacity:1}}
+  .f-p2{animation-name:f-p2;}@keyframes f-p2{0.00%{opacity:1}23.87%{opacity:1}25.81%{opacity:0.09}95.48%{opacity:0.09}97.42%{opacity:1}100.00%{opacity:1}}
+  .f-p3{animation-name:f-p3;}@keyframes f-p3{0.00%{opacity:1}23.87%{opacity:1}25.81%{opacity:0.09}59.35%{opacity:0.09}61.29%{opacity:1}100.00%{opacity:1}}
+  .f-w1{animation-name:f-w1;}@keyframes f-w1{0.00%{opacity:1}42.58%{opacity:1}44.52%{opacity:0.09}95.48%{opacity:0.09}97.42%{opacity:1}100.00%{opacity:1}}
+  .f-w3{animation-name:f-w3;}@keyframes f-w3{0.00%{opacity:1}42.58%{opacity:1}44.52%{opacity:0.09}59.35%{opacity:0.09}61.29%{opacity:1}76.77%{opacity:1}78.71%{opacity:0.09}95.48%{opacity:0.09}97.42%{opacity:1}100.00%{opacity:1}}
+  .n0{animation-name:n0;}@keyframes n0{0.00%{opacity:1}7.74%{opacity:1}23.87%{opacity:1}25.16%{opacity:0.25}95.48%{opacity:0.25}97.10%{opacity:1}100.00%{opacity:1}}
+  .c0{animation-name:c0;}@keyframes c0{0.00%{opacity:0}8.39%{opacity:0}9.68%{opacity:1}23.55%{opacity:1}24.52%{opacity:0}100.00%{opacity:0}}
+  .u0{animation-name:u0;}@keyframes u0{0.00%{transform:scaleX(0);opacity:1}7.74%{transform:scaleX(0);opacity:1;animation-timing-function:linear}23.55%{transform:none;opacity:1}24.84%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .n1{animation-name:n1;}@keyframes n1{0.00%{opacity:1}7.74%{opacity:1}9.03%{opacity:0.25}23.87%{opacity:0.25}25.16%{opacity:1}42.58%{opacity:1}43.87%{opacity:0.25}95.48%{opacity:0.25}97.10%{opacity:1}100.00%{opacity:1}}
+  .c1{animation-name:c1;}@keyframes c1{0.00%{opacity:0}24.52%{opacity:0}25.81%{opacity:1}42.26%{opacity:1}43.23%{opacity:0}100.00%{opacity:0}}
+  .u1{animation-name:u1;}@keyframes u1{0.00%{transform:scaleX(0);opacity:1}23.87%{transform:scaleX(0);opacity:1;animation-timing-function:linear}42.26%{transform:none;opacity:1}43.55%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .n2{animation-name:n2;}@keyframes n2{0.00%{opacity:1}7.74%{opacity:1}9.03%{opacity:0.25}42.58%{opacity:0.25}43.87%{opacity:1}59.35%{opacity:1}60.65%{opacity:0.25}95.48%{opacity:0.25}97.10%{opacity:1}100.00%{opacity:1}}
+  .c2{animation-name:c2;}@keyframes c2{0.00%{opacity:0}43.23%{opacity:0}44.52%{opacity:1}59.03%{opacity:1}60.00%{opacity:0}100.00%{opacity:0}}
+  .u2{animation-name:u2;}@keyframes u2{0.00%{transform:scaleX(0);opacity:1}42.58%{transform:scaleX(0);opacity:1;animation-timing-function:linear}59.03%{transform:none;opacity:1}60.32%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .n3{animation-name:n3;}@keyframes n3{0.00%{opacity:1}7.74%{opacity:1}9.03%{opacity:0.25}59.35%{opacity:0.25}60.65%{opacity:1}76.77%{opacity:1}78.06%{opacity:0.25}95.48%{opacity:0.25}97.10%{opacity:1}100.00%{opacity:1}}
+  .c3{animation-name:c3;}@keyframes c3{0.00%{opacity:0}60.00%{opacity:0}61.29%{opacity:1}76.45%{opacity:1}77.42%{opacity:0}100.00%{opacity:0}}
+  .u3{animation-name:u3;}@keyframes u3{0.00%{transform:scaleX(0);opacity:1}59.35%{transform:scaleX(0);opacity:1;animation-timing-function:linear}76.45%{transform:none;opacity:1}77.74%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .n4{animation-name:n4;}@keyframes n4{0.00%{opacity:1}7.74%{opacity:1}9.03%{opacity:0.25}76.77%{opacity:0.25}78.06%{opacity:1}97.10%{opacity:1}100.00%{opacity:1}}
+  .c4{animation-name:c4;}@keyframes c4{0.00%{opacity:0}77.42%{opacity:0}78.71%{opacity:1}95.16%{opacity:1}96.13%{opacity:0}100.00%{opacity:0}}
+  .u4{animation-name:u4;}@keyframes u4{0.00%{transform:scaleX(0);opacity:1}76.77%{transform:scaleX(0);opacity:1;animation-timing-function:linear}95.16%{transform:none;opacity:1}96.45%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .cx{animation-name:cx;}@keyframes cx{0.00%{opacity:1}7.42%{opacity:1}8.39%{opacity:0}96.13%{opacity:0}97.42%{opacity:1}100.00%{opacity:1}}
+  .stage{animation-name:stage;}@keyframes stage{0.00%{opacity:1}7.74%{opacity:1}9.03%{opacity:0}23.87%{opacity:0}25.48%{opacity:1}100.00%{opacity:1}}
+  .intro{animation-name:intro;}@keyframes intro{0.00%{opacity:0}8.71%{opacity:0}10.00%{opacity:1}22.90%{opacity:1}24.03%{opacity:0}100.00%{opacity:0}}
+  .i1{animation-name:i1;}@keyframes i1{0.00%{transform:translateY(12px);opacity:0}10.00%{transform:translateY(12px);opacity:0}11.29%{transform:none;opacity:1}25.16%{transform:none;opacity:1}25.48%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .i2{animation-name:i2;}@keyframes i2{0.00%{transform:translateY(12px);opacity:0}11.61%{transform:translateY(12px);opacity:0}12.90%{transform:none;opacity:1}25.16%{transform:none;opacity:1}25.48%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .i3{animation-name:i3;}@keyframes i3{0.00%{transform:translateY(12px);opacity:0}13.55%{transform:translateY(12px);opacity:0}14.84%{transform:none;opacity:1}25.16%{transform:none;opacity:1}25.48%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .i4{animation-name:i4;}@keyframes i4{0.00%{transform:translateY(12px);opacity:0}15.48%{transform:translateY(12px);opacity:0}16.77%{transform:none;opacity:1}25.16%{transform:none;opacity:1}25.48%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .i5{animation-name:i5;}@keyframes i5{0.00%{transform:translateY(12px);opacity:0}17.42%{transform:translateY(12px);opacity:0}18.71%{transform:none;opacity:1}25.16%{transform:none;opacity:1}25.48%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .i6{animation-name:i6;}@keyframes i6{0.00%{transform:translateY(12px);opacity:0}19.03%{transform:translateY(12px);opacity:0}20.32%{transform:none;opacity:1}25.16%{transform:none;opacity:1}25.48%{transform:none;opacity:0}100.00%{transform:none;opacity:0}}
+  .lit{animation-name:lit;}@keyframes lit{0.00%{opacity:1}23.26%{opacity:1}23.87%{opacity:0}26.77%{opacity:0}27.74%{opacity:1}44.84%{opacity:1}46.77%{opacity:0}61.29%{opacity:0}62.26%{opacity:1}100.00%{opacity:1}}
+  .l0{animation-name:l0;}@keyframes l0{0.00%{stroke-dashoffset:1;opacity:0}27.71%{stroke-dashoffset:1;opacity:0}27.74%{stroke-dashoffset:1;opacity:1}28.87%{stroke-dashoffset:0;opacity:1}39.35%{stroke-dashoffset:0;opacity:1}40.65%{stroke-dashoffset:0;opacity:0}62.23%{stroke-dashoffset:1;opacity:0}62.26%{stroke-dashoffset:1;opacity:1}63.39%{stroke-dashoffset:0;opacity:1}72.90%{stroke-dashoffset:0;opacity:1}74.19%{stroke-dashoffset:0;opacity:0}100.00%{stroke-dashoffset:0;opacity:0}}
+  .l2{animation-name:l2;}@keyframes l2{0.00%{stroke-dashoffset:1;opacity:0}29.32%{stroke-dashoffset:1;opacity:0}29.35%{stroke-dashoffset:1;opacity:1}31.13%{stroke-dashoffset:0;opacity:1}32.26%{stroke-dashoffset:0;opacity:1}33.55%{stroke-dashoffset:0;opacity:0}100.00%{stroke-dashoffset:0;opacity:0}}
+  .l1{animation-name:l1;}@keyframes l1{0.00%{stroke-dashoffset:1;opacity:0}33.84%{stroke-dashoffset:1;opacity:0}33.87%{stroke-dashoffset:1;opacity:1}35.65%{stroke-dashoffset:0;opacity:1}39.35%{stroke-dashoffset:0;opacity:1}40.65%{stroke-dashoffset:0;opacity:0}100.00%{stroke-dashoffset:0;opacity:0}}
+  .l3{animation-name:l3;}@keyframes l3{0.00%{stroke-dashoffset:1;opacity:0}63.84%{stroke-dashoffset:1;opacity:0}63.87%{stroke-dashoffset:1;opacity:1}65.65%{stroke-dashoffset:0;opacity:1}72.90%{stroke-dashoffset:0;opacity:1}74.19%{stroke-dashoffset:0;opacity:0}100.00%{stroke-dashoffset:0;opacity:0}}
+  .no{animation-name:no;}@keyframes no{0.00%{transform:none}31.13%{transform:none}31.42%{transform:translateX(-7px)}31.71%{transform:translateX(6px)}32.00%{transform:translateX(-4px)}32.29%{transform:translateX(2px)}32.74%{transform:none}100.00%{transform:none}}
+  .ring2{animation-name:ring2;}@keyframes ring2{0.00%{opacity:0}30.81%{opacity:0}31.29%{opacity:1}32.58%{opacity:1}33.87%{opacity:0}100.00%{opacity:0}}
+  .ring1{animation-name:ring1;}@keyframes ring1{0.00%{opacity:0}35.16%{opacity:0}35.81%{opacity:1}40.00%{opacity:1}41.61%{opacity:0}78.71%{opacity:0}80.00%{opacity:1}93.55%{opacity:1}95.16%{opacity:0}100.00%{opacity:0}}
+  .ring3{animation-name:ring3;}@keyframes ring3{0.00%{opacity:0}65.16%{opacity:0}65.81%{opacity:1}74.19%{opacity:1}75.81%{opacity:0}100.00%{opacity:0}}
+  .go{animation-name:go;}@keyframes go{0.00%{transform:translate(0,0)}49.35%{transform:translate(0,0)}52.90%{transform:translate(0,182px)}65.81%{transform:translate(0,182px)}68.39%{transform:translate(580px,182px)}71.29%{transform:translate(580px,0)}82.26%{transform:translate(580px,0)}84.84%{transform:translate(580px,182px)}87.42%{transform:translate(0,182px)}90.00%{transform:translate(0,0)}100.00%{transform:translate(0,0)}}
+  .size{animation-name:size;}@keyframes size{0.00%{transform:none}23.26%{transform:none}23.87%{transform:scale(0)}35.65%{transform:scale(0)}36.77%{transform:scale(1.14)}37.58%{transform:none}47.10%{transform:none}49.03%{transform:scale(.74)}71.29%{transform:scale(.74)}72.58%{transform:none}80.00%{transform:none}81.94%{transform:scale(.74)}90.00%{transform:scale(.74)}91.29%{transform:none}100.00%{transform:none}}
+  .awake{animation-name:awake;}@keyframes awake{0.00%{opacity:1}47.10%{opacity:1}48.71%{opacity:0}71.61%{opacity:0}72.58%{opacity:1}80.00%{opacity:1}81.61%{opacity:0}90.32%{opacity:0}91.29%{opacity:1}100.00%{opacity:1}}
+  .horn{animation-name:horn;}@keyframes horn{0.00%{transform:none}46.77%{transform:none}48.06%{transform:scale(0)}72.26%{transform:scale(0)}73.23%{transform:scale(1.35)}74.03%{transform:none}79.68%{transform:none}80.97%{transform:scale(0)}90.97%{transform:scale(0)}91.94%{transform:scale(1.35)}92.74%{transform:none}100.00%{transform:none}}
+  .g1{animation-name:g1;}@keyframes g1{0.00%{transform:scaleX(.5)}23.26%{transform:scaleX(.5)}23.87%{transform:scaleX(0)}35.81%{transform:scaleX(0)}37.74%{transform:scaleX(.5)}49.35%{transform:scaleX(.5)}51.29%{transform:scaleX(0)}88.71%{transform:scaleX(0)}90.65%{transform:scaleX(.5)}100.00%{transform:scaleX(.5)}}
+  .g3{animation-name:g3;}@keyframes g3{0.00%{transform:scaleX(0)}70.00%{transform:scaleX(0)}71.94%{transform:scaleX(.5)}82.26%{transform:scaleX(.5)}84.19%{transform:scaleX(0)}100.00%{transform:scaleX(0)}}
+  }
+</style>
+<defs><g id="horns"><path id="hr" d="M10.5-24Q18.5-26.5 18.5-37 28-27 23-13Z"/><use href="#hr" transform="scale(-1 1)"/></g></defs>
+<g><text class="k word n0" x="0" y="34">orb</text><rect class="rail" x="0" y="50" width="150" height="4" rx="2"/><rect class="k bar u0" x="0" y="50" width="150" height="4" rx="2"/></g>
+<g><text class="k word n1" x="170" y="34">place</text><rect class="rail" x="170" y="50" width="150" height="4" rx="2"/><rect class="k bar u1" x="170" y="50" width="150" height="4" rx="2"/></g>
+<g><text class="k word n2" x="340" y="34">sleep</text><rect class="rail" x="340" y="50" width="150" height="4" rx="2"/><rect class="k bar u2" x="340" y="50" width="150" height="4" rx="2"/></g>
+<g><text class="k word n3" x="510" y="34">wake</text><rect class="rail" x="510" y="50" width="150" height="4" rx="2"/><rect class="k bar u3" x="510" y="50" width="150" height="4" rx="2"/></g>
+<g><text class="k word n4" x="680" y="34">move</text><rect class="rail" x="680" y="50" width="150" height="4" rx="2"/><rect class="k bar u4" x="680" y="50" width="150" height="4" rx="2"/></g>
+<text class="k cap cx title" x="415" y="101">orbd runs Amp orbs on your own machines</text>
+<text class="k cap c c0" x="415" y="100">Amp is a coding agent. An orb is the computer it works on.</text>
+<text class="k cap c c1" x="415" y="100">orbd puts it on a host with room.</text>
+<text class="k cap c c2" x="415" y="100">A quiet orb sleeps in the store. Its room is free.</text>
+<text class="k cap c c3" x="415" y="100">A new message wakes it on any host with room.</text>
+<text class="k cap c c4" x="415" y="100">Or you move it to the host you choose.</text>
+<!-- what an orb is: a thread, and the computer it works on -->
+<g class="k intro"><g transform="translate(0 34)">
+  <g class="A"><rect class="pill on" x="2" y="196" width="150" height="50" rx="25"/><text class="mid t-on" x="77" y="229">thread A</text></g>
+  <g class="k i1"><rect class="say" x="0" y="272" width="232" height="60" rx="18"/><text x="24" y="311">Fix the tests</text></g>
+  <g class="k i6"><rect class="say" x="0" y="350" width="140" height="60" rx="18"/><text x="24" y="389">Done.</text></g>
+  <g class="k i2"><path class="sig2" d="M250 302H372"/><rect class="card" x="374" y="196" width="454" height="270" rx="20"/><path class="wire" d="M374 278H828"/>
+    <g class="A" transform="translate(426 240)"><use href="#horns"/><circle r="27"/><text class="let" y="10">A</text></g><text x="474" y="249">orb A</text></g>
+  <text class="k i3 mono " x="420" y="330">$ git clone your-repo</text><text class="k i4 mono " x="420" y="378">$ run the tests</text><text class="k i5 mono ok" x="420" y="426">tests pass</text>
+</g></g>
+<g class="k stage">
+<!-- control: thread, coordinator, wires -->
+<g class="k f-thread"><path class="wire" d="M415 180V208"/></g>
+<path class="k f-w1 wire" d="M415 260V270Q415 286 399 286H141Q125 286 125 302V313"/><path class="k f-h2 wire" d="M415 260V313"/><path class="k f-w3 wire" d="M415 260V270Q415 286 431 286H689Q705 286 705 302V313"/>
+<path class="k l0 sig A" pathLength="1" d="M415 180V208"/><path class="k l1 sig A" pathLength="1" d="M415 260V270Q415 286 399 286H141Q125 286 125 302V313"/><path class="k l2 sig" pathLength="1" d="M415 260V313"/><path class="k l3 sig A" pathLength="1" d="M415 260V270Q415 286 431 286H689Q705 286 705 302V313"/>
+<g class="k f-thread A"><rect class="pill" x="316" y="129" width="198" height="50" rx="25"/><rect class="k lit pill on" x="316" y="129" width="198" height="50" rx="25"/><text class="mid t-off" x="415" y="162">thread A</text><text class="k lit mid t-on" x="415" y="162">thread A</text></g>
+<g class="k f-coord"><rect class="coord" x="290" y="208" width="250" height="52" rx="14"/><text class="mid t-coord" x="415" y="242">orbd coordinator</text></g>
+
+<!-- data: hosts, pipes, store -->
+<path class="k f-p1 pipe" d="M177 456V553"/><path class="k f-p2 pipe" d="M467 456V553"/><path class="k f-p3 pipe" d="M757 456V553"/>
+<g class="k f-store"><rect class="store" x="1.5" y="553" width="827" height="76" rx="18"/><text class="mid name" x="415" y="664">object store <tspan class="soft">(optional)</tspan></text></g>
+<g class="k f-h1"><g class=""><rect class="card" x="1" y="313" width="248" height="142" rx="18"/><rect class="k ring1 ring" x="1" y="313" width="248" height="142" rx="18"/>
+  <text class="name" x="22" y="350">host-1</text><rect class="rail" x="142" y="337" width="86" height="8" rx="4"/><rect class="k fill g1" x="142" y="337" width="86" height="8" rx="4"/>
+  <circle class="slot" cx="73" cy="408" r="31"/><circle class="slot" cx="177" cy="408" r="31"/></g></g>
+<g class="k f-h2"><g class="k no"><rect class="card" x="291" y="313" width="248" height="142" rx="18"/><rect class="k ring2 ring" x="291" y="313" width="248" height="142" rx="18"/>
+  <text class="name" x="312" y="350">host-2</text><rect class="rail" x="432" y="337" width="86" height="8" rx="4"/><rect class="fill" x="432" y="337" width="86" height="8" rx="4"/>
+  <circle class="slot" cx="363" cy="408" r="31"/><circle class="slot" cx="467" cy="408" r="31"/><g class="B" transform="translate(363 408)"><use href="#horns"/><circle r="27"/><text class="let" y="10">B</text></g><g class="C" transform="translate(467 408)"><use href="#horns"/><circle r="27"/><text class="let" y="10">C</text></g></g></g>
+<g class="k f-h3"><g class=""><rect class="card" x="581" y="313" width="248" height="142" rx="18"/><rect class="k ring3 ring" x="581" y="313" width="248" height="142" rx="18"/>
+  <text class="name" x="602" y="350">host-3</text><rect class="rail" x="722" y="337" width="86" height="8" rx="4"/><rect class="k fill g3" x="722" y="337" width="86" height="8" rx="4"/>
+  <circle class="slot" cx="653" cy="408" r="31"/><circle class="slot" cx="757" cy="408" r="31"/></g></g>
+
+<!-- orb A, the one that travels -->
+<g transform="translate(177 408)" class="A"><g class="k go"><g class="k size">
+  <circle class="shell" r="26"/><g class="hoop" transform="rotate(-18)"><path class="far" d="M0-26A11 26 0 0 0 0 26M-26 0A26 10 0 0 1 26 0"/><path d="M0-26A11 26 0 0 1 0 26M-26 0A26 10 0 0 0 26 0"/></g>
+  <g class="k horn"><use href="#horns"/></g><g class="k awake"><circle r="27.5"/><text class="let" y="10">A</text></g>
+</g></g></g></g>
+</svg>

@@ -6,6 +6,15 @@
 
 A self-hosted backend for [Amp orbs](https://ampcode.com/docs/orbs/self-hosted).
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/how-orbd-works-dark.svg">
+    <img src="assets/how-orbd-works-light.svg" width="830" alt="orbd runs Amp orbs on your own machines. The coordinator puts a thread's orb on a host with room. A quiet orb sleeps in the optional object store, and a new message wakes it on any host with room. You can also move it to the host you choose.">
+  </picture>
+  <br>
+  <sub>The object store is still being built: today an orb sleeps and wakes on the host it started on.</sub>
+</p>
+
 ## Why
 
 Amp lets you run orbs on your own hardware, but you have to supply the program that
