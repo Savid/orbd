@@ -230,6 +230,9 @@ fn a_long_snapshot_pause_yields_to_a_waiting_job() {
     // Longer than a few of the coordinator's checks for overdue work.
     std::thread::sleep(Duration::from_secs(3));
     assert!(!pause.is_finished(), "nothing waits: it goes on");
+    let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
+    let ahead = log.contains("is ahead of this database");
+    assert!(!ahead, "the agent has no command but the open one");
 
     // 165 s budget → work deadline 125 s after its start, 2 minutes of which are its own:
     // the pause ends after 5 s.
@@ -711,4 +714,162 @@ fn a_removed_agents_commands_end_and_its_unstarted_orbs_move() {
     assert!(ended.stderr.contains("removed"), "{}", ended.stderr);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 placed anew");
     assert!(c.fake_orb("agent-b", "amp-1").running);
+}
+
+/// The only agent, stopping, has saved all of `orbs` for its restart but one, which takes
+/// it seconds.
+fn half_drained(orbs: &[&str]) -> Cluster {
+    let mut c = Cluster::new(&["agent-a"], orbs.len() as u64);
+    c.start_coordinator("");
+    let quick = orbs.len() - 1;
+    let slow = format!("fake::checkpoint_and_stop::delay={quick}*return(100)->return(8000)");
+    c.start_agent("agent-a", &slow);
+    c.wait_connected(1);
+    for orb in orbs {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    c.signal_agent("agent-a", "TERM");
+    wait_until(Duration::from_secs(5), "all but one are saved", || {
+        c.fake_orbs("agent-a").iter().filter(|o| o.running).count() == 1
+    });
+    c
+}
+
+/// The coordinator hears of the orbs while the agent still saves one.
+fn reconnect_while_draining(c: &mut Cluster) {
+    c.start_coordinator("");
+    c.wait_connected(1);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(c.agent_runs("agent-a"), "it still saves the last");
+}
+
+fn restart_drained(c: &mut Cluster) {
+    wait_until(Duration::from_secs(20), "the agent stopped", || {
+        !c.agent_runs("agent-a")
+    });
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+}
+
+fn states(c: &Cluster) -> Vec<String> {
+    c.orb_rows().into_iter().map(|r| r.1).collect()
+}
+
+/// What is booked on the agent: vCPUs.
+fn booked(c: &Cluster) -> i64 {
+    db(c)
+        .query_row("SELECT sum(vcpus) FROM reservations", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// A coordinator that comes back while an agent saves its orbs for a restart hears that
+/// the saved ones sleep. They run again after it, so they count as running all along.
+#[test]
+fn orbs_saved_by_a_draining_agent_are_not_taken_for_asleep() {
+    let mut c = half_drained(&["amp-1", "amp-2"]);
+    c.kill_coordinator();
+    reconnect_while_draining(&mut c);
+    assert_eq!((states(&c), booked(&c)), (vec!["running".into(); 2], 4));
+    restart_drained(&mut c);
+    assert_eq!((states(&c), booked(&c)), (vec!["running".into(); 2], 4));
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("pause", orb, &[]), orb);
+        assert!(!c.fake_orb("agent-a", orb).running, "{orb} was paused");
+    }
+}
+
+/// The same with a coordinator restored from a backup, which knows none of the orbs' last
+/// commands: it takes over their numbers while the agent drains, and what the orbs are
+/// once it is back, also of one that slept when the backup was made.
+#[test]
+fn a_restored_coordinator_does_not_take_saved_orbs_for_asleep() {
+    let orbs = ["amp-1", "amp-2", "amp-3"];
+    let mut c = half_drained(&orbs);
+    let saved: Vec<_> = orbs
+        .into_iter()
+        .filter(|o| !c.fake_orb("agent-a", o).running)
+        .collect();
+    c.kill_coordinator();
+    db(&c)
+        .execute_batch(&format!(
+            r#"UPDATE orbs SET last_issued_generation = 0, observation_generation = 0,
+                   observation_json = json_set(observation_json, '$.generation', 0);
+               UPDATE orbs SET observation_json = json_set(observation_json, '$.state',
+                   json('{ASLEEP}'))
+               WHERE amp_orb_id = '{0}';
+               UPDATE reservations SET vcpus = 0, memory_bytes = 0, disk_bytes = 0,
+                   kind = 'stopped'
+               WHERE orb_id = (SELECT id FROM orbs WHERE amp_orb_id = '{0}');"#,
+            saved[1]
+        ))
+        .unwrap();
+    reconnect_while_draining(&mut c);
+    let state = |c: &Cluster, orb: &str| {
+        let row = c.orb_rows().into_iter().find(|r| r.0 == orb);
+        row.unwrap().1
+    };
+    assert_eq!(
+        (state(&c, saved[0]), state(&c, saved[1])),
+        ("running".into(), "asleep".into()),
+        "as in the backup"
+    );
+    let behind: i64 = db(&c)
+        .query_row(
+            "SELECT count(*) FROM orbs WHERE last_issued_generation = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        behind, 0,
+        "the next command is newer than any the agent took"
+    );
+    restart_drained(&mut c);
+    assert_eq!((states(&c), booked(&c)), (vec!["running".into(); 3], 6));
+    for orb in orbs {
+        assert_ok(&c.dispatch("pause", orb, &[]), orb);
+        assert!(!c.fake_orb("agent-a", orb).running, "{orb} was paused");
+    }
+}
+
+const ASLEEP: &str =
+    r#"{"kind":"known","state":{"kind":"sleeping","checkpoint":{"generation":1}}}"#;
+
+/// An orb recorded asleep that its agent says runs is recorded running, and booked even
+/// where that is more than the agent has: nothing more starts there until there is room.
+#[test]
+fn an_orb_recorded_asleep_that_runs_is_corrected() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.start_all();
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    c.kill_coordinator();
+    db(&c)
+        .execute_batch(&format!(
+            r#"UPDATE orbs SET observation_json = json_set(observation_json, '$.state',
+                   json('{ASLEEP}'))
+               WHERE amp_orb_id = 'amp-1';
+               UPDATE reservations SET vcpus = 0, memory_bytes = 0, disk_bytes = 0,
+                   kind = 'stopped'
+               WHERE orb_id = (SELECT id FROM orbs WHERE amp_orb_id = 'amp-1');
+               UPDATE reservations SET vcpus = 4 WHERE kind = 'running';"#
+        ))
+        .unwrap();
+    assert_eq!(booked(&c), 4);
+    c.start_coordinator("");
+    c.wait_connected(1);
+    wait_until(Duration::from_secs(5), "it is recorded running", || {
+        states(&c) == ["running", "running"]
+    });
+    assert_eq!(booked(&c), 6, "of 4");
+    let j = c.dispatch("spawn", "amp-3", &[]);
+    assert_ne!(j.code, 0);
+    assert!(j.stderr.contains("0 free of 4"), "{}", j.stderr);
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("pause", orb, &[]), orb);
+        assert!(!c.fake_orb("agent-a", orb).running, "{orb} was paused");
+    }
+    assert_eq!(booked(&c), 0);
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "there is room again");
 }

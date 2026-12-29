@@ -14,7 +14,7 @@ pub struct Db {
 }
 
 /// Bump on any schema change. There are no upgrade paths: a database with another
-/// version is refused (delete the state directory to start over).
+/// version is refused, unchanged ([`crate::other_schema`]).
 const SCHEMA_VERSION: i64 = 2;
 
 /// Moves of orbs between agents (see `super::moves`). Added after version 2 without a new
@@ -259,10 +259,6 @@ fn migrate(conn: &mut Connection, path: &Path, schema: &str, version: i64) -> Re
             tx.commit()?;
             Ok(())
         }
-        v => bail!(
-            "{}: schema version {v} is not {version} (this orbd); orbd has no upgrade path: \
-             delete the coordinator state directory to start over",
-            path.display()
-        ),
+        v => bail!("{}: {}", path.display(), crate::other_schema(v, version)),
     }
 }

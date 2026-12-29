@@ -39,7 +39,7 @@
 
 mod archive;
 mod checkpoint_age;
-mod db;
+pub(crate) mod db;
 mod detect;
 mod executor;
 mod gc;

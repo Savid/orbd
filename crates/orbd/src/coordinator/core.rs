@@ -62,6 +62,10 @@ pub enum Msg {
     OrbsReported {
         location: Location,
         orbs: Vec<(OrbId, u64, OrbState)>,
+        /// When it was asked for them; None: it said so unasked.
+        asked_ms: Option<u64>,
+        /// It was shutting down when it answered.
+        draining: bool,
     },
     /// `orbd orb pause|delete`: a job for one orb, queued as if Amp had sent it.
     /// Refusals arrive on `tx` as an error, results as dispatch events.
@@ -268,8 +272,14 @@ impl Core {
                     tracing::error!(error = %format!("{err:#}"), "applying reconcile result failed");
                 }
             }
-            Msg::OrbsReported { location, orbs } => {
-                if let Err(err) = self.orbs_reported(location, orbs).await {
+            Msg::OrbsReported {
+                location,
+                orbs,
+                asked_ms,
+                draining,
+            } => {
+                let done = self.orbs_reported(location, orbs, asked_ms, draining);
+                if let Err(err) = done.await {
                     tracing::error!(error = %format!("{err:#}"), "applying reported orb states failed");
                 }
             }
@@ -1804,7 +1814,8 @@ impl Core {
     /// Asks a host that just became available for every orb it holds. Its VMs may have
     /// died while it was away (a host reboot or freeze), when it could not report them
     /// (`BackendEvent::OrbsObserved`); without this such an orb stays "running", holding
-    /// its compute, until its next command.
+    /// its compute, until its next command. Or it runs orbs recorded asleep
+    /// ([`store::observe_running`]).
     fn reconcile_location(&self, location: Location) {
         let Some(backend) = self.backends.get(location.backend_id()).cloned() else {
             return;
@@ -1819,6 +1830,7 @@ impl Core {
                     orbs: vec![],
                     page_token: page_token.take(),
                 };
+                let asked_ms = Some(unix_ms_now());
                 let page =
                     match tokio::time::timeout(Duration::from_secs(10), backend.reconcile(query))
                         .await
@@ -1837,6 +1849,8 @@ impl Core {
                 let msg = Msg::OrbsReported {
                     location: location.clone(),
                     orbs: page.orbs,
+                    asked_ms,
+                    draining: page.draining,
                 };
                 if tx.send(msg).await.is_err() {
                     return;
@@ -1853,11 +1867,31 @@ impl Core {
         &mut self,
         location: Location,
         orbs: Vec<(OrbId, u64, OrbState)>,
+        asked_ms: Option<u64>,
+        draining: bool,
     ) -> Result<()> {
         for (orb, generation, state) in orbs {
-            self.copy_reported(&location, orb, generation, &state)
+            // Saved for the agent's restart, which it runs again after. One it says is stopped
+            // without its memory stays so.
+            let saved = draining && matches!(state.last_known(), StableOrbState::Sleeping { .. });
+            self.copy_reported(&location, orb, generation, &state, saved)
                 .await?;
             let (loc, st, now) = (location.clone(), state.clone(), unix_ms_now());
+            match (state.last_known(), asked_ms) {
+                _ if saved => continue,
+                (StableOrbState::Running, Some(asked)) => {
+                    let policy = self.policy;
+                    let corrected = self.db.call(move |c| {
+                        let demand = |spec: &SpecTemplate| demand(&policy, spec);
+                        store::observe_running(c, orb, &loc, generation, asked, demand, now)
+                    });
+                    if corrected.await? {
+                        tracing::warn!(%orb, ?location, "orb recorded as asleep runs on its host");
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let replaced = self
                 .db
                 .call(move |c| store::observe_stopped(c, orb, &loc, generation, &st, now))
@@ -1987,7 +2021,7 @@ impl Core {
                 self.move_reported(location, report).await?;
             }
             BackendEvent::OrbsObserved { location, orbs } => {
-                self.orbs_reported(location, orbs).await?;
+                self.orbs_reported(location, orbs, None, false).await?;
             }
         }
         Ok(())

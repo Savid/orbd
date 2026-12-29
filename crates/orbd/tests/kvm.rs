@@ -1049,6 +1049,55 @@ fn line_count(orb: &Path, pat: &str) -> usize {
     console(orb).lines().filter(|l| l.contains(pat)).count()
 }
 
+/// A coordinator that restarts while an agent saves its orbs for a stop hears that the first
+/// is asleep. It runs again with the agent, processes and all, so it counts as running all
+/// along, and a pause then stops it.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn a_coordinator_that_returns_during_a_drain_knows_the_orbs_run() {
+    let mut c = cluster(2);
+    let _vms = Vms(c.root().to_owned());
+    c.start_coordinator("");
+    let slow = point("save::throttle=1*return(100000)->return(25)");
+    c.start_agent("agent-a", &slow);
+    c.wait_connected(1);
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    let orbs = orb_dirs(&c);
+    for o in &orbs {
+        wait_progress(o, (0, 0));
+    }
+    let before: Vec<_> = orbs.iter().map(|o| counts(o)).collect();
+    let running = |c: &Cluster| c.orb_rows().iter().filter(|r| r.1 == "running").count();
+
+    c.signal_agent("agent-a", "TERM");
+    wait_until(Duration::from_secs(60), "the first is saved", || {
+        agent_log(&c).contains("drain: checkpointed")
+    });
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(vmm_pids(c.root()).len(), 1, "the second is being saved");
+    assert_eq!(running(&c), 2);
+
+    wait_until(Duration::from_secs(300), "the agent stopped", || {
+        !c.agent_runs("agent-a")
+    });
+    assert!(vmm_pids(c.root()).is_empty(), "drained orbs hold no VMM");
+    start_again(&mut c, "");
+    assert_eq!((running(&c), vmm_pids(c.root()).len()), (2, 2));
+    for (o, before) in orbs.iter().zip(before) {
+        wait_progress(o, before);
+        assert_continuous(o);
+    }
+    for (orb, left) in [("amp-1", 1), ("amp-2", 0)] {
+        assert_ok(&c.dispatch("pause", orb, &[]), orb);
+        assert_eq!((running(&c), vmm_pids(c.root()).len()), (left, left));
+    }
+}
+
 /// A graceful agent stop (SIGTERM, as a container stop sends) checkpoints both running
 /// orbs and leaves no VMM behind; the next agent start restores them without any Amp
 /// command: processes and nested guests continue, Amp's bootstrap is not restarted, and

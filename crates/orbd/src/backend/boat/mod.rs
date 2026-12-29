@@ -255,6 +255,7 @@ impl ComputeBackend for BoatBackend {
         Ok(ReconcilePage {
             operations,
             orbs: Vec::new(),
+            draining: false,
             next_page_token: None,
         })
     }

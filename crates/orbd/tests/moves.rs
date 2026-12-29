@@ -9,6 +9,8 @@ mod attack;
 mod common;
 #[path = "moves/doubt.rs"]
 mod doubt;
+#[path = "moves/drain.rs"]
+mod drain;
 #[path = "moves/model.rs"]
 mod model;
 #[path = "moves/operator.rs"]

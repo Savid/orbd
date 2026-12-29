@@ -30,7 +30,7 @@ impl Db {
     /// Opens (creating if needed) the database and starts the owning thread.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let mut conn = Connection::open(path)?;
-        init(&mut conn)?;
+        init(&mut conn).map_err(|e| e.context(path.display().to_string()))?;
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("orbd-agent-db".into())
@@ -125,10 +125,7 @@ fn init(conn: &mut Connection) -> anyhow::Result<()> {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
-        v => anyhow::bail!(
-            "agent database schema version {v} is not {SCHEMA_VERSION} (this orbd); orbd has \
-             no upgrade path: delete the agent state directory to start over"
-        ),
+        v => anyhow::bail!(crate::other_schema(v, SCHEMA_VERSION)),
     }
     conn.execute_batch(ADDED)?;
     Ok(())

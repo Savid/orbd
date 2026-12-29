@@ -272,6 +272,63 @@ pub fn observe_stopped(
     Ok(Some(rec.observation.state))
 }
 
+/// Corrects an orb recorded asleep that its host reports running, and books what it holds
+/// (`demand` of its spec): the coordinator was told that it sleeps while its agent had
+/// only saved it for a restart. Only where the report is about this very sleep: by the
+/// orb's own host, for the same `generation`, asked for (`asked_ms`) after the sleep was
+/// recorded, so not from before a pause that has ended since. Never an orb that is
+/// retired, deleted or being moved, or has a command open: those say what it is. Returns
+/// whether it did.
+///
+/// The host runs the orb already, so it is booked even beyond the host's capacity: until
+/// enough others sleep there, nothing more starts or wakes on that host.
+pub fn observe_running(
+    c: &mut Connection,
+    orb: OrbId,
+    location: &Location,
+    generation: u64,
+    asked_ms: u64,
+    demand: impl Fn(&crate::model::SpecTemplate) -> Resources,
+    now: u64,
+) -> Result<bool> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(rec) = get_orb_by_id_live(&tx, orb)? else {
+        return Ok(false);
+    };
+    let asleep = matches!(
+        rec.observation.state,
+        OrbState::Known {
+            state: StableOrbState::Sleeping { .. }
+        }
+    );
+    if !asleep
+        || &rec.location != location
+        || generation != rec.observation.generation
+        || rec.observation.observed_at_unix_ms >= asked_ms
+        || is_tombstoned(&tx, orb)?
+        || open_command(&tx, orb)?.is_some()
+        || super::moves::holding_move(&tx, orb)?.is_some()
+    {
+        return Ok(false);
+    }
+    let running = OrbState::known(StableOrbState::Running);
+    observe(&tx, orb, &running, generation, now)?;
+    let r = demand(&rec.spec.template);
+    tx.execute(
+        "UPDATE reservations SET vcpus = ?2, memory_bytes = ?3, disk_bytes = ?4,
+            kind = 'running'
+         WHERE orb_id = ?1",
+        params![
+            orb.to_string(),
+            r.vcpus as i64,
+            r.memory_bytes as i64,
+            r.disk_bytes as i64
+        ],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
 pub fn get_command(c: &Connection, op: OperationId) -> Result<Option<CmdRow>> {
     Ok(c.query_row(
         &format!("SELECT {CMD_COLS} FROM commands WHERE operation_id = ?1"),
@@ -1523,6 +1580,114 @@ pub(crate) mod tests {
             "faulted"
         );
         assert_eq!(observed(&c, f).state, faulted);
+    }
+
+    /// An orb recorded asleep that its host reports running is recorded so, and booked;
+    /// not on the word of another host or about another command, nor where the record is
+    /// newer than the report, or a command, a move or a delete says what the orb is.
+    #[test]
+    fn observe_running_corrects_the_very_sleep_it_is_about_only() {
+        let mut c = crate::coordinator::db::test_connection();
+        let (here, then, asked, now) = (fleet("agent-a"), 1_000, 2_000, 3_000);
+        let asleep = OrbState::known(StableOrbState::Sleeping {
+            checkpoint: SleepCheckpointRef { generation: 3 },
+        });
+        let running = OrbState::known(StableOrbState::Running);
+        let held = |c: &Connection, id: OrbId| -> (i64, i64, i64, String) {
+            c.query_row(
+                "SELECT vcpus, memory_bytes, disk_bytes, kind FROM reservations WHERE orb_id = ?1",
+                [id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        let sleeper = |c: &Connection, state: &OrbState, at| {
+            let id = orb(c, state, at);
+            c.execute(
+                "INSERT INTO reservations(orb_id, backend_id, pool, vcpus, memory_bytes,
+                    disk_bytes, kind) VALUES (?1, 'fleet', 'agent-a', 0, 0, 0, 'stopped')",
+                [id.to_string()],
+            )
+            .unwrap();
+            id
+        };
+        let demand = |s: &crate::model::SpecTemplate| Resources {
+            disk_bytes: 7,
+            ..s.resources
+        };
+        let said = |c: &mut Connection, id, at: &Location, generation| {
+            observe_running(c, id, at, generation, asked, demand, now).unwrap()
+        };
+
+        let a = sleeper(&c, &asleep, then);
+        assert!(!said(&mut c, a, &fleet("agent-b"), 5), "another host");
+        assert!(!said(&mut c, a, &here, 4), "older than the record");
+        assert!(!said(&mut c, a, &here, 6), "a command not recorded here");
+        let late = sleeper(&c, &asleep, asked);
+        assert!(!said(&mut c, late, &here, 5), "asleep since it was asked");
+        let stopped = OrbState::known(StableOrbState::DiskOnlyStopped {
+            reason: "crash".into(),
+        });
+        for state in [&stopped, &OrbState::known(StableOrbState::Deleted)] {
+            let id = sleeper(&c, state, then);
+            assert!(!said(&mut c, id, &here, 5), "{state:?}");
+        }
+
+        // Each of these holds it back for as long as it is there.
+        let op = OperationId::generate().to_string();
+        let id = a.to_string();
+        for (what, set, unset) in [
+            (
+                "a command is open",
+                format!(
+                    "INSERT INTO commands(operation_id, orb_id, generation, action_json,
+                        command_digest, status, created_ms, work_deadline_ms, cleanup_deadline_ms)
+                     VALUES ('{op}', '{id}', 6, '{}', 'd', 'accepted', 0, 0, 0)",
+                    js(&Action::Spawn)
+                ),
+                "UPDATE commands SET status = 'terminal'",
+            ),
+            (
+                "on its way elsewhere",
+                format!(
+                    "INSERT INTO moves(id, orb_id, source_json, target_json, phase,
+                        observation_json, created_ms)
+                     SELECT '{op}', id, location_json, '{}', 'copying', observation_json, 1
+                     FROM orbs WHERE id = '{id}'",
+                    js(&fleet("agent-b"))
+                ),
+                "DELETE FROM moves",
+            ),
+            (
+                "deleted",
+                format!(
+                    "INSERT INTO delete_tombstones(amp_endpoint, amp_orb_id, orb_id, created_ms)
+                     VALUES ('amp', 'x', '{id}', 1)"
+                ),
+                "DELETE FROM delete_tombstones",
+            ),
+            (
+                "retired",
+                format!("UPDATE orbs SET retired_ms = 1 WHERE id = '{id}'"),
+                "UPDATE orbs SET retired_ms = NULL",
+            ),
+        ] {
+            c.execute(&set, []).unwrap();
+            assert!(!said(&mut c, a, &here, 5), "{what}");
+            c.execute(unset, []).unwrap();
+        }
+        let rec = get_orb(&c, a).unwrap().unwrap().observation;
+        assert_eq!((rec.state, rec.observed_at_unix_ms), (asleep, then));
+        assert_eq!(held(&c, a), (0, 0, 0, "stopped".into()));
+
+        assert!(said(&mut c, a, &here, 5));
+        let rec = get_orb(&c, a).unwrap().unwrap().observation;
+        assert_eq!(
+            (rec.state, rec.generation, rec.observed_at_unix_ms),
+            (running, 5, now)
+        );
+        assert_eq!(held(&c, a), (2, 2 * GIB as i64, 7, "running".into()));
+        assert!(!said(&mut c, a, &here, 5), "no news");
     }
 
     /// A delete of `orb` that `by` asked for, and that its agent refused.

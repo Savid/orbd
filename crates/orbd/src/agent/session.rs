@@ -302,7 +302,11 @@ async fn session_loop(
             .await;
     }
     super::moves::reports(sh, None).await?;
-    let mut tick = tokio::time::interval(Duration::from_millis(heartbeat_ms.max(50)));
+    // Before any question is answered: what this agent says of its orbs while it is
+    // draining is taken differently.
+    sh.send_control(heartbeat(sh));
+    let every = Duration::from_millis(heartbeat_ms.max(50));
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     loop {
         tokio::select! {
             _ = kill.cancelled() => return Ok(()),

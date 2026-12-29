@@ -3,7 +3,7 @@
 //! everything backend-specific lives behind [`crate::backend::ComputeBackend`].
 //!
 //! * `db` — SQLite on one dedicated thread. One schema version and no upgrade paths: a
-//!   database from another orbd version is refused (delete the state directory).
+//!   database with another one is refused, unchanged.
 //! * `store` — typed queries and the multi-statement transactions.
 //! * `core` — the single actor owning admission, queueing, delivery and results.
 //! * `moves` — moving a stopped orb from one agent to another; `strays`: orbs whose agents

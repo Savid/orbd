@@ -125,7 +125,8 @@ struct Session {
     draining: bool,
     tx: mpsc::UnboundedSender<pb::CoordinatorEvent>,
     cancel: CancellationToken,
-    pending_reconcile: HashMap<String, oneshot::Sender<pb::ReconcileResponse>>,
+    /// Answered with whether the agent was draining by then.
+    pending_reconcile: HashMap<String, oneshot::Sender<(pb::ReconcileResponse, bool)>>,
 }
 
 impl AgentSlot {
@@ -624,10 +625,13 @@ impl Inner {
                     .agents
                     .get_mut(agent)
                     .and_then(|s| s.session.as_mut())
-                    .and_then(|s| s.pending_reconcile.remove(&r.correlation_id));
+                    .and_then(|s| {
+                        let w = s.pending_reconcile.remove(&r.correlation_id)?;
+                        Some((w, s.draining))
+                    });
                 match waiter {
-                    Some(w) => {
-                        let _ = w.send(r);
+                    Some((w, draining)) => {
+                        let _ = w.send((r, draining));
                     }
                     None => tracing::debug!(%agent, "reconcile response with no waiter"),
                 }
@@ -844,7 +848,7 @@ impl ComputeBackend for FleetBackend {
                 .map_err(|_| BackendError::Unavailable(format!("agent {agent} session closed")))?;
             session.pending_reconcile.insert(correlation_id.clone(), tx);
         }
-        let resp = match tokio::time::timeout(RECONCILE_TIMEOUT, rx).await {
+        let (resp, draining) = match tokio::time::timeout(RECONCILE_TIMEOUT, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => {
                 return Err(BackendError::Unavailable(format!(
@@ -866,7 +870,10 @@ impl ComputeBackend for FleetBackend {
                 )));
             }
         };
-        page_from_wire(resp).map_err(|e| BackendError::Other(format!("agent {agent}: {e}")))
+        let mut page =
+            page_from_wire(resp).map_err(|e| BackendError::Other(format!("agent {agent}: {e}")))?;
+        page.draining = draining;
+        Ok(page)
     }
 
     async fn acknowledge_completion(
@@ -1058,6 +1065,7 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
     Ok(ReconcilePage {
         operations,
         orbs,
+        draining: false,
         next_page_token: (!resp.next_page_token.is_empty()).then_some(resp.next_page_token),
     })
 }

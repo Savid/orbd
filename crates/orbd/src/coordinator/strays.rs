@@ -631,13 +631,15 @@ impl Core {
     }
 
     /// `at` lists `orb` among those it has. If it is not the orb's agent, that is a copy,
-    /// whatever it says of it; if it is, it may be ahead of this database.
+    /// whatever it says of it; if it is, it may be ahead of this database. `saved`: it only
+    /// saved the orb for its restart, so what the orb is, it says once it is back.
     pub(super) async fn copy_reported(
         &mut self,
         at: &Location,
         orb: OrbId,
         generation: u64,
         state: &OrbState,
+        saved: bool,
     ) -> Result<()> {
         let known = self
             .db
@@ -658,12 +660,13 @@ impl Core {
             };
             return Ok(());
         };
-        let h = Held {
+        let mut h = Held {
             generation,
             state: Some(state.clone()),
             ..Held::new(Holding::Orb)
         };
         if rec.location == *at {
+            h.state.take_if(|_| saved);
             return self.catch_up(&rec, &h).await;
         }
         // What it holds for a move it says itself, more exactly.
@@ -867,11 +870,18 @@ impl Core {
         Ok(())
     }
 
-    /// The orb's own agent has taken commands for it that this database does not know.
+    /// The orb's own agent has taken commands for it that this database does not know, or
+    /// of which it knows the number alone (an agent about to restart said no more).
     pub(super) async fn catch_up(&self, orb: &OrbRecord, h: &Held) -> Result<()> {
         let (issued, said) = (orb.last_issued_generation, h.generation);
         if said <= issued {
-            return Ok(());
+            let id = orb.id;
+            let told = said <= orb.observation.generation;
+            // An open command's outcome will tell.
+            let open = move |c: &mut _| Ok(store::open_command(c, id)?.is_some());
+            if told || self.db.call(open).await? {
+                return Ok(());
+            }
         }
         if sane_generation(issued, said).is_none() {
             tracing::error!(orb = %orb.id, agent = %name(&orb.location), recorded = issued, generation = said, "an orb's agent says that it took far more commands than were ever issued; ignored");

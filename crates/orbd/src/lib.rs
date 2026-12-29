@@ -27,6 +27,16 @@ pub mod seccomp;
 pub mod secrets;
 pub mod telemetry;
 
+/// Why a database with another schema version is refused, and what to do. Not to delete it:
+/// it is the record of the orbs, and beside an agent's are their disks.
+pub(crate) fn other_schema(found: i64, own: i64) -> String {
+    format!(
+        "this database has schema version {found}, this orbd uses {own}. Nothing was changed. \
+         Start the orbd build that wrote it, or update this one; keep the state directory, \
+         the orbs are lost without it"
+    )
+}
+
 /// Crash-test hook. Built with the `failpoints` feature, setting
 /// `FAILPOINTS="<name>=return"` aborts the process at this point (no cleanup, like a
 /// power cut); `<name>=sleep(ms)` / `pause` delay it. Compiles to nothing otherwise.
@@ -46,6 +56,56 @@ pub fn configure_failpoints() {
                 && let Err(e) = fail::cfg(name.trim(), actions.trim())
             {
                 tracing::warn!(failpoint = name, error = %e, "bad failpoint");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A database of another version is left as it is, and nobody is told to delete it.
+    #[test]
+    fn a_database_of_another_version_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let version = |set: Option<i64>| -> (i64, i64) {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            if let Some(v) = set {
+                c.pragma_update(None, "user_version", v).unwrap();
+            }
+            let tables = "SELECT count(*) FROM sqlite_master";
+            (
+                c.pragma_query_value(None, "user_version", |r| r.get(0))
+                    .unwrap(),
+                c.query_row(tables, [], |r| r.get(0)).unwrap(),
+            )
+        };
+        for found in [1, 99] {
+            version(Some(found));
+            for (who, err) in [
+                (
+                    "agent",
+                    crate::agent::db::Db::open(&path).map(|_| ()).unwrap_err(),
+                ),
+                (
+                    "coordinator",
+                    crate::coordinator::db::Db::open(&path)
+                        .map(|_| ())
+                        .unwrap_err(),
+                ),
+            ] {
+                let text = format!("{err:#}");
+                for says in [
+                    path.to_str().unwrap(),
+                    &format!("has schema version {found}, this orbd uses 2"),
+                    "Nothing was changed",
+                    "Start the orbd build that wrote it, or update this one",
+                    "keep the state directory",
+                ] {
+                    assert!(text.contains(says), "{who}: {text}");
+                }
+                assert!(!text.contains("delete"), "{who}: {text}");
+                assert_eq!(version(None), (found, 0), "{who} changed it");
             }
         }
     }
