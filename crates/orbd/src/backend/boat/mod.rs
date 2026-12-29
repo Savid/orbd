@@ -222,6 +222,7 @@ impl ComputeBackend for BoatBackend {
             }),
             has_project_snapshot: false,
             overflow: false,
+            pool: None,
         }])
     }
 

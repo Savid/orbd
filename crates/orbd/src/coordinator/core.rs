@@ -79,6 +79,7 @@ pub enum Msg {
         amp_orb_id: AmpOrbId,
         to: AgentId,
         lose_processes: bool,
+        change_pool: bool,
         reply: super::moves::MoveReply,
     },
     /// `orbd orb move --cancel`.
@@ -299,10 +300,12 @@ impl Core {
                 amp_orb_id,
                 to,
                 lose_processes,
+                change_pool,
                 reply,
             } => {
+                let start = self.start_move(amp_orb_id, to, lose_processes, change_pool, reply);
                 // An error drops `reply`, which its caller sees.
-                if let Err(err) = self.start_move(amp_orb_id, to, lose_processes, reply).await {
+                if let Err(err) = start.await {
                     tracing::error!(error = %format!("{err:#}"), "moving an orb failed");
                 }
             }
@@ -802,7 +805,19 @@ impl Core {
         };
         let mut replaced: Option<(OrbRecord, String)> = None;
         let mut planned = None;
-        if let (Some(u), Some(o)) = (&unstarted, &orb)
+        // Nothing of it is on its host yet: one outside its type's pool is placed there, or
+        // refused.
+        if let (Some(_), Some(o)) = (&unstarted, &orb)
+            && let Some((why, o2)) = self.outside_pool(head, o)
+        {
+            let p = self.plan(head, Some(&o2), None, &mut report, &[]).await?;
+            planned = Some(p.map(|mut p| {
+                p.retire = Some((o.id, o.last_issued_generation));
+                replaced = Some((o.clone(), why));
+                offering = Some(o2);
+                p
+            }));
+        } else if let (Some(u), Some(o)) = (&unstarted, &orb)
             && let Some(why) = refused_for_good(u)
         {
             match self.replace_unstarted(head, o, &mut report).await? {
@@ -1001,12 +1016,7 @@ impl Core {
         old: &OrbRecord,
         report: &mut PlacementReport,
     ) -> Result<std::result::Result<(CreatePlan, Offering), Option<Refusal>>> {
-        let Some(offering) = self
-            .offerings
-            .get(&head.offering_id)
-            .or_else(|| self.offerings.get(&old.offering_id))
-            .cloned()
-        else {
+        let Some(offering) = self.type_anew(head, old).cloned() else {
             return Ok(Err(None));
         };
         let (ep, amp) = (
@@ -1040,6 +1050,22 @@ impl Core {
         p.retire = Some((old.id, old.last_issued_generation));
         *report = placed;
         Ok(Ok((p, offering)))
+    }
+
+    /// The type that `old`, which never started, gets if it is placed anew for `head`.
+    fn type_anew(&self, head: &Req, old: &OrbRecord) -> Option<&Offering> {
+        let ids = [&head.offering_id, &old.offering_id];
+        ids.into_iter().find_map(|id| self.offerings.get(id))
+    }
+
+    /// Why `old`, which never started, may not start where it is, and the type it gets
+    /// elsewhere: its host, or its type, is in another pool by now. Not while the pool of its
+    /// host is not known.
+    fn outside_pool(&self, head: &Req, old: &OrbRecord) -> Option<(String, Offering)> {
+        let offering = self.type_anew(head, old)?;
+        let host = self.move_host(&old.location, old).pool;
+        let why = outside_pool(&self.offerings, offering, &old.location, host)?;
+        Some((why, offering.clone()))
     }
 
     /// Whether the coordinator's refusal `r` of an orb at `location` says that host
@@ -1430,6 +1456,8 @@ impl Core {
                         if seen.kept_out {
                             report.kept_for_wakes = true;
                             r.message.push_str(ASK_FOR_ROOM);
+                        } else if seen.ask_operator {
+                            r.message.push_str(ASK_OPERATOR);
                         }
                         return Ok(Err(r));
                     }
@@ -1503,9 +1531,9 @@ impl Core {
         }
     }
 
-    /// Places a new orb of `offering` on one of its backend's hosts: the chosen
-    /// candidate, what the orb reserves there, and the spec template it runs with.
-    /// Notes in `seen` what kept hosts from taking it.
+    /// Places a new orb of `offering` on one of its backend's hosts (of the agents, one in
+    /// the offering's pool): the chosen candidate, what the orb reserves there, and the spec
+    /// template it runs with. Notes in `seen` what kept hosts from taking it.
     async fn place_new(
         &self,
         offering: &Offering,
@@ -1537,6 +1565,14 @@ impl Core {
             )));
         };
         seen.holder |= cands.iter().any(|c| c.has_project_snapshot);
+        let all = cands.len();
+        let cands: Vec<_> = cands
+            .into_iter()
+            .filter(|c| c.pool == offering.pool)
+            .collect();
+        // Nothing is said of pools where nobody named one.
+        let pool = offering.pool.as_ref();
+        let pool = pool.filter(|p| !p.is_default() || cands.len() < all);
         let available: Vec<PlacementCandidate> = cands
             .iter()
             .filter(|c| {
@@ -1546,9 +1582,14 @@ impl Core {
             .cloned()
             .collect();
         if available.is_empty() {
+            // Which pool these are in is not known.
+            let hosts = backend.move_hosts(&offering.spec.target).into_iter();
+            let unheard = hosts.filter(|(_, h)| pool.is_some() && !h.removed && h.pool.is_none());
+            let unheard: Vec<String> = unheard.map(|(at, _)| super::moves::name(&at)).collect();
+            seen.ask_operator |= pool.is_some();
             return Ok(Err(refuse(
                 FailureCode::BackendUnavailable,
-                no_host_message(&offering.spec, &cands),
+                no_host_message(&offering.spec, &cands, pool, &unheard),
             )));
         }
         let demand = self.demand(&offering.spec);
@@ -1618,8 +1659,9 @@ impl Core {
             return Ok(Err(refuse(
                 limiting(&refusals),
                 format!(
-                    "no host has capacity for this orb ({} vCPUs, {} memory, {} disk \
+                    "no host{} has capacity for this orb ({} vCPUs, {} memory, {} disk \
                              headroom); {}",
+                    in_pool(pool),
                     demand.vcpus,
                     gib(demand.memory_bytes),
                     gib(demand.disk_bytes),
@@ -2830,6 +2872,7 @@ fn kept_for_wakes(short: &[(FailureCode, String)]) -> String {
 /// Ends a refusal for it. A thread's user reads it, who cannot make room; what the
 /// operator can do is in `orbd status`.
 const ASK_FOR_ROOM: &str = ". Ask the operator of these agents to make room (`orbd status`)";
+const ASK_OPERATOR: &str = ". Ask the operator of these agents (`orbd status` says what to do)";
 
 /// How long a host must have been gone (disconnected) before an orb that never started
 /// there is placed anew elsewhere: well beyond an agent's restart or upgrade.
@@ -3073,19 +3116,35 @@ pub(super) fn shortfalls(
     out
 }
 
-/// Why no host can take a new orb of `spec`, given its runtime's hosts (`cands`), none
-/// of them both available and able to run it: the hosts that could run it but are not
-/// available, then what the others lack (once each), or that there are none at all.
-fn no_host_message(spec: &SpecTemplate, cands: &[PlacementCandidate]) -> String {
+fn in_pool(pool: Option<&PoolId>) -> String {
+    pool.map(|p| format!(" in pool {p}")).unwrap_or_default()
+}
+
+/// Why no host can take a new orb of `spec`, given its runtime's hosts (`cands`; only those
+/// of `pool`, if it is to be named), none of them both available and able to run it: the
+/// hosts that could run it but are not available, then what the others lack (once each), or
+/// that there are none at all; and the agents that may be of the pool (`unheard`).
+fn no_host_message(
+    spec: &SpecTemplate,
+    cands: &[PlacementCandidate],
+    pool: Option<&PoolId>,
+    unheard: &[String],
+) -> String {
+    let within = in_pool(pool);
     let mut reasons: Vec<String> = Vec::new();
-    if cands.is_empty()
+    if !unheard.is_empty() {
+        reasons.push(format!(
+            "not heard from since the coordinator started, so their pool is not known: {}",
+            unheard.join(", ")
+        ));
+    } else if cands.is_empty()
         && let ExecutionTarget::Fleet { runtime } = &spec.target
     {
         reasons.push(match runtime {
-            RuntimeKind::Docker => "no agent runs docker orbs (agents run them only with \
-                ORBD_VM_ONLY=false)"
-                .into(),
-            r => format!("no agent runs {} orbs", r.as_str()),
+            RuntimeKind::Docker => format!(
+                "no agent{within} runs docker orbs (agents run them only with ORBD_VM_ONLY=false)"
+            ),
+            r => format!("no agent{within} runs {} orbs", r.as_str()),
         });
     }
     let mut lacking: Vec<CapabilityMismatch> = Vec::new();
@@ -3130,7 +3189,7 @@ fn no_host_message(spec: &SpecTemplate, cands: &[PlacementCandidate]) -> String 
     if let Some(w) = want {
         reasons.push(format!("{} hosts cannot run {w} orbs", have.join(" and ")));
     }
-    let mut message = "no available host can run this offering".to_owned();
+    let mut message = format!("no available host{within} can run this offering");
     if !reasons.is_empty() {
         message = format!("{message} ({})", reasons.join("; "));
     }
@@ -3267,6 +3326,26 @@ impl SnapshotPlacement {
     }
 }
 
+/// Why an orb of `offering` that never started may not start `at` its host, which is in the pool
+/// `host` if that is known: another than its type's.
+pub(super) fn outside_pool(
+    offerings: &HashMap<OfferingId, Offering>,
+    offering: &Offering,
+    at: &Location,
+    host: Option<PoolId>,
+) -> Option<String> {
+    let places = offering.spill_to.iter().filter_map(|id| offerings.get(id));
+    let mut pools = std::iter::once(offering).chain(places);
+    let pool = pools.find_map(|o| o.pool.as_ref())?;
+    let host = match at {
+        // Boat takes orbs of the default pool.
+        Location::External { .. } if pool.is_default() => return None,
+        Location::External { .. } => "none".to_owned(),
+        Location::Fleet { .. } => host?.to_string(),
+    };
+    (host != pool.as_str()).then(|| format!("its host is in pool {host}, its type in {pool}"))
+}
+
 /// What placing a new orb found out about the hosts it tried.
 #[derive(Debug, Default)]
 struct Seen {
@@ -3278,6 +3357,8 @@ struct Seen {
     /// One could take the orb but keeps that room from new ones
     /// ([`Policy::keeps_wake_room`]).
     kept_out: bool,
+    /// None could, for a reason that only the operator can change.
+    ask_operator: bool,
 }
 
 /// What to report of a plan.
@@ -3445,6 +3526,7 @@ mod tests {
             OrbState::known(StableOrbState::Uncreated),
             OrbState::known(StableOrbState::Running),
             OrbState::Faulted {
+                never_ran: false,
                 last_known: StableOrbState::Sleeping {
                     checkpoint: SleepCheckpointRef { generation: 9 },
                 },
@@ -3587,6 +3669,7 @@ mod tests {
             memory: None,
             has_project_snapshot: false,
             overflow: false,
+            pool: None,
         };
         let used = store::PoolUse {
             held,
@@ -3770,6 +3853,7 @@ mod tests {
                 memory: None,
                 has_project_snapshot: false,
                 overflow: false,
+                pool: None,
             };
             let used = store::PoolUse {
                 held: Resources {
@@ -3839,12 +3923,13 @@ mod tests {
                 memory: None,
                 has_project_snapshot: false,
                 overflow: false,
+                pool: None,
             }
         };
         let kvm = spec(true, Arch::Amd64);
         let plain = host("a", Availability::Available, false, Arch::Amd64);
         assert_eq!(
-            no_host_message(&kvm, std::slice::from_ref(&plain)),
+            no_host_message(&kvm, std::slice::from_ref(&plain), None, &[]),
             "no available host can run this offering (its type has kvm, which needs \
              ORBD_NESTED_KVM=true on a host whose KVM nests)"
         );
@@ -3860,24 +3945,24 @@ mod tests {
         ] {
             let nesting = host("b", availability, true, Arch::Amd64);
             assert_eq!(
-                no_host_message(&kvm, &[plain.clone(), nesting]),
+                no_host_message(&kvm, &[plain.clone(), nesting], None, &[]),
                 format!("no available host can run this offering (b: {why})")
             );
         }
         let mac = host("m", Availability::Available, false, Arch::Arm64);
         assert_eq!(
-            no_host_message(&spec(false, Arch::Amd64), &[mac.clone(), mac]),
+            no_host_message(&spec(false, Arch::Amd64), &[mac.clone(), mac], None, &[]),
             "no available host can run this offering (arm64 hosts cannot run amd64 orbs)"
         );
         assert_eq!(
-            no_host_message(&kvm, &[]),
+            no_host_message(&kvm, &[], None, &[]),
             "no available host can run this offering (no agent runs qemu orbs)"
         );
         let mut docker = spec(false, Arch::Amd64);
         docker.target = ExecutionTarget::Fleet {
             runtime: RuntimeKind::Docker,
         };
-        assert!(no_host_message(&docker, &[]).contains("ORBD_VM_ONLY=false"));
+        assert!(no_host_message(&docker, &[], None, &[]).contains("ORBD_VM_ONLY=false"));
     }
 
     /// The current policy of a restricted orb's type goes with its commands: an edited
@@ -3986,6 +4071,7 @@ mod tests {
             }),
             has_project_snapshot: false,
             overflow: false,
+            pool: None,
         };
         // Three running orbs reserve 34 GiB and 17 vCPUs nominally, as on 2026-10-30.
         let used = store::PoolUse {
@@ -4067,6 +4153,7 @@ mod tests {
             }),
             has_project_snapshot: false,
             overflow: false,
+            pool: None,
         };
         let idle = store::PoolUse::default();
         assert_eq!(free(&cand, &idle), r(64, 24, 40));

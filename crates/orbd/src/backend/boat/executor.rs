@@ -258,6 +258,7 @@ fn observed(sb: Option<&Sandbox>, bound: bool) -> OrbState {
     let Some(sb) = sb else {
         return if bound {
             OrbState::Faulted {
+                never_ran: false,
                 last_known: StableOrbState::Running,
                 reason: "its Boat sandbox no longer exists".into(),
             }
@@ -271,6 +272,7 @@ fn observed(sb: Option<&Sandbox>, bound: bool) -> OrbState {
         }),
         "cancelled" => OrbState::known(StableOrbState::Uncreated),
         "error" => OrbState::Faulted {
+            never_ran: false,
             last_known: StableOrbState::Running,
             reason: format!(
                 "Boat sandbox {} failed: {}",
@@ -861,6 +863,7 @@ impl Executor {
             Ok(b) => b,
             Err(e) => {
                 return OrbState::Faulted {
+                    never_ran: false,
                     last_known: StableOrbState::Running,
                     reason: format!("{e:#}"),
                 };
@@ -883,10 +886,12 @@ impl Executor {
         match looked {
             Ok(Ok(sb)) => observed(sb.as_ref(), b.sandbox_id.is_some()),
             Ok(Err(e)) => OrbState::Faulted {
+                never_ran: false,
                 last_known: StableOrbState::Running,
                 reason: format!("state unknown: {e}"),
             },
             Err(_) => OrbState::Faulted {
+                never_ran: false,
                 last_known: StableOrbState::Running,
                 reason: "state unknown: the Boat API did not answer".into(),
             },

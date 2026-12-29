@@ -217,10 +217,13 @@ enum OrbCommand {
         /// lost, and it boots from its disk on its next wake.
         #[arg(long)]
         lose_processes: bool,
+        /// Also move it to an agent of another pool, which the orb then belongs to.
+        #[arg(long)]
+        change_pool: bool,
         /// Give the orb's unfinished move up. Before the orb is the new agent's, it stays
         /// where it is; after, it goes back once the new agent has confirmed that it threw
         /// its copy away. Refused once the orb is there.
-        #[arg(long, conflicts_with_all = ["to", "lose_processes"])]
+        #[arg(long, conflicts_with_all = ["to", "lose_processes", "change_pool"])]
         cancel: bool,
         /// With `--cancel`, when the agent the orb moved to is away, keeps failing or was
         /// removed: go back to the old agent's copy without asking it. What the orb did there,
@@ -366,10 +369,16 @@ struct AgentArgs {
     /// Prometheus listener, e.g. `127.0.0.1:9465`.
     #[arg(long, env = "ORBD_METRICS_LISTEN")]
     metrics_listen: Option<std::net::SocketAddr>,
-    /// Take new orbs only when no other agent fits them, e.g. on a laptop or workstation
+    /// Take new orbs only when no other agent of its pool fits them, e.g. on a laptop or workstation
     /// that is not always on (an orb stays on its agent until an operator moves it).
     #[arg(long, env = "ORBD_OVERFLOW")]
     overflow: bool,
+    /// Take only new orbs whose orb type has this `pool` in the coordinator's
+    /// configuration: any name of lowercase letters, digits, `-` and `.`. Orb types without
+    /// one use the pool `default`.
+    #[arg(long, env = "ORBD_POOL", value_name = "NAME", default_value = "default",
+          value_parser = orbd::model::PoolId::parse)]
+    pool: orbd::model::PoolId,
     /// Private destinations VM orbs may reach, comma-separated
     /// `<tcp|udp|any>:<address or CIDR>[:<port or range>]`, e.g.
     /// `udp:192.168.2.201:41641,tcp:10.0.0.0/8:8000-8100`. Otherwise they reach the
@@ -630,6 +639,7 @@ fn main() -> anyhow::Result<()> {
             orb,
             to,
             lose_processes,
+            change_pool,
             cancel: _,
             old_copy,
             op,
@@ -637,7 +647,8 @@ fn main() -> anyhow::Result<()> {
             let socket = socket(&op.coordinator)?;
             match to {
                 Some(to) => {
-                    orbd::cli::orbs::move_to(&socket, &orb, &to, lose_processes, op.json).await
+                    let (lose, pool) = (lose_processes, change_pool);
+                    orbd::cli::orbs::move_to(&socket, &orb, &to, lose, pool, op.json).await
                 }
                 None => orbd::cli::orbs::cancel_move(&socket, &orb, old_copy, op.json).await,
             }
@@ -703,6 +714,7 @@ fn main() -> anyhow::Result<()> {
             s.metrics_listen = a.metrics_listen;
             s.coordinator_url = a.coordinator_url;
             s.overflow = a.overflow;
+            s.pool = a.pool;
             s.vm_only = a.vm_only;
             s.refuse_nested_kvm = !a.nested_kvm;
             s.allow_unfenced_egress = a.allow_unfenced_egress;

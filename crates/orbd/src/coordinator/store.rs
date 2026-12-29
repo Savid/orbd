@@ -491,17 +491,13 @@ const CAPACITY_CODES: [FailureCode; 3] = [
 /// Whether `orb` never started, and how it was refused: known uncreated by its last
 /// command (`generation`, nothing issued since, none open), none of its commands ever
 /// started or paused it, not retired, no delete begun. Its host said nothing of it
-/// exists there. None if not such an orb.
+/// ever ran there. None if not such an orb.
 pub fn unstarted(c: &Connection, orb: OrbId, generation: u64) -> Result<Option<Unstarted>> {
     let Some(rec) = get_orb_by_id_live(c, orb)? else {
         return Ok(None);
     };
     let unstarted = rec.last_issued_generation == generation
-        && rec.observation.generation == generation
-        && rec.observation.state
-            == OrbState::Known {
-                state: StableOrbState::Uncreated,
-            }
+        && never_started(&rec)
         && open_command(c, orb)?.is_none()
         && last_active(c, orb)?.is_none()
         && !is_tombstoned(c, orb)?;
@@ -667,6 +663,11 @@ pub fn retire_orb(c: &Connection, orb: OrbId) -> Result<()> {
         params![orb.to_string(), crate::model::unix_ms_now() as i64],
     )?;
     Ok(())
+}
+
+/// Whether nothing of the orb ever ran, by its last command.
+pub fn never_started(orb: &OrbRecord) -> bool {
+    orb.observation.state.never_ran() && orb.observation.generation == orb.last_issued_generation
 }
 
 /// Whether the orb has been started: its agent has a disk for it, and is not to make one.
@@ -1570,6 +1571,7 @@ pub(crate) mod tests {
         );
 
         let faulted = OrbState::Faulted {
+            never_ran: false,
             last_known: StableOrbState::Running,
             reason: "inspect failed".into(),
         };
@@ -1808,6 +1810,7 @@ pub(crate) mod tests {
                 reason: "stopped".into(),
             }),
             OrbState::Faulted {
+                never_ran: false,
                 last_known: StableOrbState::Uncreated,
                 reason: "disk is missing".into(),
             },
@@ -1815,6 +1818,15 @@ pub(crate) mod tests {
             let o = orb(&c, &state, 0);
             assert_eq!(unstarted(&c, o, 5).unwrap(), None, "{state:?}");
         }
+        // Its agent could not look, but is sure that nothing of it ran.
+        let faulted = OrbState::Faulted {
+            never_ran: true,
+            last_known: StableOrbState::Uncreated,
+            reason: "inspect failed".into(),
+        };
+        let f = orb(&c, &faulted, 0);
+        command(&c, f, 5, &Action::Spawn, refused(), &faulted);
+        assert!(unstarted(&c, f, 5).unwrap().is_some());
 
         let o = orb(&c, &uncreated, 0);
         c.execute(
@@ -2047,6 +2059,7 @@ pub(crate) mod tests {
         sized_orb(&c, huge, true, &asleep(1), recent, "b", "stopped");
         sized_orb(&c, huge, true, &asleep(1), since - 1, "a", "stopped");
         let faulted = OrbState::Faulted {
+            never_ran: false,
             last_known: StableOrbState::Sleeping {
                 checkpoint: SleepCheckpointRef { generation: 1 },
             },

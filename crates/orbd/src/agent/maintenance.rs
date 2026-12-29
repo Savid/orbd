@@ -355,6 +355,7 @@ async fn checkpoint(
             })
         }
         other => OrbState::Faulted {
+            never_ran: false,
             last_known: StableOrbState::Running,
             reason: format!("{reason}; now {other:?}"),
         },

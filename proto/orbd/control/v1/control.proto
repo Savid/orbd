@@ -240,6 +240,9 @@ message OrbState {
   string disk_only_reason = 3;
   // When set, the orb is faulted and `stable` is the last known state.
   optional string fault = 4;
+  // Only with `fault` and UNCREATED: the agent is sure that nothing of the orb ever ran there,
+  // so nothing is lost if it is deleted.
+  bool never_ran = 5;
 }
 
 message SpawnResult {
@@ -471,6 +474,8 @@ message Hello {
   // The highest controller epoch the agent has accepted (0: none, or an older agent). It
   // refuses a coordinator with a lower one.
   uint64 highest_epoch = 9;
+  // The pool the agent is in (`ORBD_POOL`).
+  string pool = 11;
 }
 
 message Heartbeat {
@@ -835,6 +840,8 @@ message AgentInfo {
   bool heard = 19;
   // It says that it has seen a start of the coordinator that the database does not know.
   bool missing_start = 20;
+  // The pool it is in, as it last said; empty if it has not since the coordinator started.
+  string pool = 24;
 }
 
 message ListAgentsResponse {
@@ -844,6 +851,20 @@ message ListAgentsResponse {
   uint64 restored_unix_ms = 2;
   // RemoveAgent refuses, without force, where orbs would be lost. Older ones do not.
   bool checks_removal = 3;
+  // The orb types (offerings) that run on agents.
+  repeated OrbTypePool orb_type_pools = 5;
+  // The coordinator has a command that wakes sleeping agents for new orbs (`wake:`).
+  bool wakes_agents = 6;
+}
+
+message OrbTypePool {
+  string orb_type = 1;
+  string pool = 2;
+  // It also has a place off the agents.
+  bool off_agents = 3;
+  // The agents that can run it, connected or not and of whichever pool, as they said since the
+  // coordinator started.
+  repeated string able_agents = 4;
 }
 
 message TakeOverRequest {}
@@ -953,6 +974,9 @@ message OrbInfo {
   string moving_to = 23;
   // A move of the orb that is not finished, or what one left behind. Unset: neither.
   optional OrbMove move = 24;
+  // Set if the orb never started and does not start on its agent, but is placed like a new
+  // one: why. Its agent then blocks nothing (wake_blockers).
+  string placed_anew = 25;
 }
 
 message OrbMove {
@@ -1092,6 +1116,8 @@ message MoveOrbRequest {
   // Move the orb without its memory checkpoint if the target cannot restore it. Without
   // this such a move is refused.
   bool lose_processes = 3;
+  // Also to an agent of another pool.
+  bool change_pool = 5;
 }
 
 message CancelMoveRequest {

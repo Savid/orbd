@@ -4,8 +4,8 @@
 //! longer drives.
 
 use super::core::{
-    BACKEND_CALL_TIMEOUT, Msg, OperatorJob, Policy, demand, kept_shortfalls, shortfalls,
-    state_label, wake_demand, wake_room,
+    BACKEND_CALL_TIMEOUT, Msg, OperatorJob, Policy, demand, kept_shortfalls, outside_pool,
+    shortfalls, state_label, wake_demand, wake_room,
 };
 use super::db::Db;
 use super::store::{self, CmdHistory, DeleteLeft};
@@ -194,6 +194,7 @@ impl Orbs for OrbsService {
             amp_orb_id,
             to: crate::model::AgentId::new(r.to_agent),
             lose_processes: r.lose_processes,
+            change_pool: r.change_pool,
             reply,
         })
         .await
@@ -493,11 +494,15 @@ impl OrbsService {
             let stable = state.last_known();
             let starting = open_command.as_ref().is_some_and(|c| c.action == "spawn");
             let mut wake_blockers = Vec::new();
+            let mut placed_anew = None;
             if !matches!(stable, StableOrbState::Running | StableOrbState::Deleted)
                 && !tombstoned
                 && !starting
             {
+                let unstarted = store::never_started(orb);
+                placed_anew = unstarted.then(|| self.must_leave(orb)).flatten();
                 match (backend, host) {
+                    _ if placed_anew.is_some() => {}
                     (None, _) => wake_blockers.push(blocker(
                         FailureCode::BackendUnavailable,
                         format!("backend {} is not configured", orb.location.backend_id()),
@@ -540,6 +545,22 @@ impl OrbsService {
                                 .into_iter()
                                 .map(|(code, msg)| blocker(code, msg)),
                         );
+                        if unstarted
+                            && wake_blockers.is_empty()
+                            && self.policy.keeps_wake_room(&cand.location, cand.overflow)
+                            && let Some(backend) = backend
+                        {
+                            let room = wake_room(&self.db, &**backend, &self.policy, cand, &used);
+                            let short = match room.await {
+                                Ok(room) => kept_shortfalls(cand, &used, need, room),
+                                Err(e) => {
+                                    tracing::warn!(error = %format!("{e:#}"), "room kept for wakes not read");
+                                    vec![]
+                                }
+                            };
+                            let keeps = "its agent keeps room to wake orbs asleep there";
+                            placed_anew = (!short.is_empty()).then(|| keeps.to_owned());
+                        }
                     }
                 }
             }
@@ -619,13 +640,25 @@ impl OrbsService {
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&orb.id)
                     .cloned(),
+                placed_anew: placed_anew.unwrap_or_default(),
             });
         }
         out
     }
 
+    /// Why `orb`, which never started, does not start on its host, as [`Core`](super::core::Core)
+    /// decides it for one whose thread asks for no other type.
+    fn must_leave(&self, orb: &OrbRecord) -> Option<String> {
+        let at = &orb.location;
+        let backend = self.backends.get(at.backend_id());
+        let host = backend.and_then(|b| b.move_host(at, &orb.spec.template.target));
+        let offering = self.offerings.get(&orb.offering_id)?;
+        outside_pool(&self.offerings, offering, at, host.and_then(|h| h.pool))
+    }
+
     /// The room agents keep from new orbs to wake their sleeping ones, and which take no
-    /// new orb for it, as placement decides it. Of the agents that can run an orb type.
+    /// new orb for it, as placement decides it. Of the agents that can run an orb type of
+    /// their pool.
     async fn wake_rooms(&self, snap: &Snapshot) -> anyhow::Result<Vec<pb::AgentWakeRoom>> {
         let mut offerings: Vec<&Offering> = self.offerings.values().collect();
         offerings.sort_by_key(|o| {
@@ -646,7 +679,8 @@ impl OrbsService {
             };
             let cands = tokio::time::timeout(BACKEND_CALL_TIMEOUT, backend.candidates(req)).await;
             for cand in cands.ok().and_then(Result::ok).unwrap_or_default() {
-                if cand.availability == Availability::Available
+                if cand.pool == o.pool
+                    && cand.availability == Availability::Available
                     && self.policy.keeps_wake_room(&cand.location, cand.overflow)
                     && cand.capabilities.check(&o.spec).is_empty()
                 {

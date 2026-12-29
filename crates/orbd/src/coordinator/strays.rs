@@ -1214,6 +1214,7 @@ mod tests {
 
         let host = |connected, runs, moves: bool| MoveHost {
             removed: false,
+            pool: None,
             connected,
             runs,
             support: moves.then(|| MoveSupport {

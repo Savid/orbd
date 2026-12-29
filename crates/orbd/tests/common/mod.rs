@@ -69,6 +69,8 @@ pub struct Cluster {
     pub provider: Option<String>,
     /// Extra agent environment, applied last (e.g. `ORBD_CAPACITY_DISK_GIB`).
     pub agent_env: Vec<(String, String)>,
+    /// `ORBD_POOL` of agents that are given one, whenever they start.
+    pub pools: BTreeMap<String, String>,
     /// Agents with their own config file instead of the shared `agent.yaml`.
     agent_configs: BTreeMap<String, PathBuf>,
     /// Agents run this `orbd` instead of the one under test (e.g. an older release).
@@ -167,6 +169,7 @@ offerings:
                     ("ORBD_SLEEP_HOLD_MINUTES".into(), "0".into()),
                 ],
             },
+            pools: BTreeMap::new(),
             agent_configs: BTreeMap::new(),
             agent_bin: None,
         }
@@ -192,6 +195,19 @@ offerings:
             ),
         );
         self.provider = Some("homelab".into());
+    }
+
+    /// Agents may be silent for 15 s, not 3, before their session ends: on a busy machine a
+    /// test then sees them connected throughout. Before the coordinator starts.
+    pub fn patient(&self) {
+        let path = self.root().join("coordinator.yaml");
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        let (from, to) = (
+            "heartbeat_interval_ms: 1000\n",
+            "heartbeat_interval_ms: 5000\n",
+        );
+        assert!(yaml.contains(from), "{yaml}");
+        write(&path, yaml.replace(from, to));
     }
 
     /// Gives agent `id` its own config file (before it starts).
@@ -328,6 +344,7 @@ offerings:
             .env("NO_COLOR", "1")
             .env("FAILPOINTS", failpoints)
             .envs(self.agent_env.iter().cloned())
+            .envs(self.pools.get(id).map(|p| ("ORBD_POOL", p)))
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);

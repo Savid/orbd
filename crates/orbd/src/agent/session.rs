@@ -135,6 +135,7 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
         project_snapshot_keys,
         overflow: sh.config.agent.overflow,
         highest_epoch,
+        pool: sh.config.agent.pool.to_string(),
     })))
 }
 

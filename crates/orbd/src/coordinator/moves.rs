@@ -148,6 +148,8 @@ pub(super) struct Live {
     memory: bool,
     /// It may be left behind if it cannot.
     lose_processes: bool,
+    /// Also to an agent of another pool.
+    change_pool: bool,
     /// Still asking the target: there is no row yet.
     checking: bool,
     /// Checking, fencing or copying: it takes one of [`MAX_MOVES`].
@@ -191,6 +193,7 @@ impl Live {
             target,
             memory: false,
             lose_processes: false,
+            change_pool: false,
             checking: false,
             busy: false,
             recovered: false,
@@ -257,15 +260,17 @@ fn asleep_on(state: &OrbState) -> Option<SleepCheckpointRef> {
 impl Core {
     /// Moves one orb to the agent `to`, answering `reply` once it is there, was refused,
     /// or stays where it is. `lose_processes`: also without its memory checkpoint, if the
-    /// target cannot restore it.
+    /// target cannot restore it. `change_pool`: also to an agent of another pool.
     pub(super) async fn start_move(
         &mut self,
         amp_orb_id: AmpOrbId,
         to: AgentId,
         lose_processes: bool,
+        change_pool: bool,
         reply: MoveReply,
     ) -> Result<()> {
-        let v = match self.vet_move(&amp_orb_id, &to, lose_processes).await? {
+        let vetted = self.vet_move(&amp_orb_id, &to, lose_processes, change_pool);
+        let v = match vetted.await? {
             Ok(v) => v,
             Err(status) => {
                 let _ = reply.send(Err(status));
@@ -276,6 +281,7 @@ impl Core {
         let live = Live {
             memory: v.memory,
             lose_processes,
+            change_pool,
             checking: true,
             busy: true,
             ..Live::new(amp_orb_id, v.target.clone(), Some(reply))
@@ -297,6 +303,7 @@ impl Core {
         amp_orb_id: &AmpOrbId,
         to: &AgentId,
         lose_processes: bool,
+        change_pool: bool,
     ) -> Result<std::result::Result<Vetted, GrpcStatus>> {
         let no = |m: String| Ok(Err(GrpcStatus::failed_precondition(m)));
         let endpoints = self.endpoints();
@@ -459,12 +466,25 @@ impl Core {
         let asleep = asleep_on(state).is_some();
         let memory =
             asleep && !a.restore_identity.is_empty() && a.restore_identity == b.restore_identity;
+        let mut flags = Vec::new();
+        if !change_pool && (host.pool.is_none() || source.pool != host.pool) {
+            let pool = |h: &MoveHost| h.pool.as_ref().map_or("unknown".into(), |p| p.to_string());
+            flags.push(format!(
+                "{to} is in pool {}, and the orb in pool {} on {from}. Pass --change-pool to \
+                 move it to the other pool",
+                pool(&host),
+                pool(&source)
+            ));
+        }
         if asleep && !memory && !lose_processes {
-            return no(format!(
+            flags.push(format!(
                 "{amp_orb_id} is asleep with its processes in memory, which {to} cannot restore \
                  (another CPU, VMM or directory layout than {from}): moving it loses them, and it \
                  boots from its disk on its next wake. Pass --lose-processes to move it anyway"
             ));
+        }
+        if !flags.is_empty() {
+            return no(flags.join(". "));
         }
         let used = backend
             .orb_disk(&orb.location)
@@ -820,10 +840,10 @@ impl Core {
             self.answer(r.id, Err(GrpcStatus::failed_precondition(m)));
             return Ok(());
         }
-        let (amp, lose) = (l.amp_orb_id.clone(), l.lose_processes);
+        let (amp, lose, change_pool) = (l.amp_orb_id.clone(), l.lose_processes, l.change_pool);
         // Not counted against itself.
         let reply = self.moves.remove(&r.id).and_then(|l| l.reply);
-        let v = match self.vet_move(&amp, &to, lose).await? {
+        let v = match self.vet_move(&amp, &to, lose, change_pool).await? {
             Ok(v) => v,
             Err(status) => {
                 if let Some(reply) = reply {
@@ -836,6 +856,7 @@ impl Core {
         let live = Live {
             memory: v.memory,
             lose_processes: lose,
+            change_pool,
             busy: true,
             total: v.bytes,
             estimate: v.estimate,
@@ -2057,7 +2078,8 @@ pub(super) fn sane_generation(issued: u64, said: u64) -> Option<u64> {
 
 /// Records that `orb` is at `to`, whose last command for it was `generation`, in `state`:
 /// this database is older than the agents'. Commands sent from now on are newer than any
-/// that agent took. The state is left to an open command's outcome.
+/// that agent took. The state is left to an open command's outcome; that nothing of the orb ever
+/// ran is not taken over, as the agent may be starting it just now.
 pub(super) fn adopt(
     c: &mut Connection,
     orb: OrbId,
@@ -2104,7 +2126,7 @@ pub(super) fn adopt(
         "UPDATE orbs SET last_issued_generation = max(last_issued_generation, ?2) WHERE id = ?1",
         params![orb.to_string(), generation as i64],
     )?;
-    if let Some(state) = state.filter(|_| !open) {
+    if let Some(state) = state.filter(|s| !open && !s.never_ran()) {
         store::observe(
             &tx,
             orb,
@@ -2443,6 +2465,25 @@ mod tests {
         adopt(&mut c, o, &at("a"), 3, None, 100).unwrap();
         let now = store::get_orb(&c, o).unwrap().unwrap();
         assert_eq!(now.last_issued_generation, 11, "never back");
+    }
+
+    /// One that never ran, by its agent's last record, may be starting there just now.
+    #[test]
+    fn that_an_orb_never_ran_is_not_adopted() {
+        let mut c = test_connection();
+        let o = orb(&c);
+        let uncreated = OrbState::known(StableOrbState::Uncreated);
+        let sql =
+            "UPDATE orbs SET observation_json = json_set(observation_json, '$.state', json(?1))";
+        c.execute(sql, [serde_json::to_string(&uncreated).unwrap()])
+            .unwrap();
+        adopt(&mut c, o, &at("a"), 9, Some(&uncreated), 100).unwrap();
+        let now = store::get_orb(&c, o).unwrap().unwrap();
+        assert_eq!(now.last_issued_generation, 9);
+        assert!(!store::never_started(&now));
+        let ties = super::super::removal::ties(&c, &at("a"), &Default::default()).unwrap();
+        let said = ties.held.join("\n");
+        assert!(!said.contains("never started"), "{said}");
     }
 
     /// The old copy is the orb again by itself only if no command went to the target.

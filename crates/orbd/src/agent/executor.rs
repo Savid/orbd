@@ -483,6 +483,19 @@ struct Run {
     receipt: Receipt,
     ctx: OpContext,
     progress: Progress,
+    /// The guest may have been given its work by this operation, so the orb may have done some.
+    may_have_run: bool,
+}
+
+/// The state of an orb that the runtime cannot make out. `may_have_run`: in the operation that is
+/// not in `row` yet.
+fn fault(row: Option<&db::OrbRow>, may_have_run: bool, reason: &str) -> OrbState {
+    let last = row.and_then(|r| r.last_state.as_ref());
+    OrbState::Faulted {
+        last_known: last.map_or(StableOrbState::Uncreated, |s| s.last_known().clone()),
+        reason: reason.into(),
+        never_ran: !may_have_run && last.is_none_or(OrbState::never_ran),
+    }
 }
 
 async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
@@ -507,10 +520,9 @@ async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
             "this agent has no runtime for the orb's execution target",
             ProcessDisposition::Unknown,
         );
-        let observed = OrbState::Faulted {
-            last_known: StableOrbState::Uncreated,
-            reason: "no runtime".into(),
-        };
+        let orb = receipt.orb.id;
+        let row = sh.db.call(move |c| db::get_orb(c, orb)).await?;
+        let observed = fault(row.as_ref(), receipt.progress.start.is_some(), "no runtime");
         return finalize(sh, &receipt, fin, observed, action_name).await;
     };
 
@@ -540,6 +552,8 @@ async fn run_op(sh: &Arc<Shared>, op_id: OperationId) -> anyhow::Result<()> {
         sh: sh.clone(),
         rt,
         progress: receipt.progress.clone(),
+        // It got as far as a start before the agent restarted: how much further is not known.
+        may_have_run: receipt.progress.start.is_some(),
         receipt: receipt.clone(),
         ctx,
     };
@@ -722,20 +736,11 @@ impl Run {
         }
     }
 
-    async fn last_known(&self) -> StableOrbState {
-        self.row()
-            .await
-            .ok()
-            .and_then(|r| r.last_state)
-            .map(|s| s.last_known().clone())
-            .unwrap_or(StableOrbState::Uncreated)
-    }
-
     async fn faulted(&self, reason: &str) -> OrbState {
-        OrbState::Faulted {
-            last_known: self.last_known().await,
-            reason: reason.into(),
-        }
+        let row = self.row().await;
+        // Without its row nothing is sure.
+        let may_have_run = self.may_have_run || row.is_err();
+        fault(row.ok().as_ref(), may_have_run, reason)
     }
 
     /// The observed state, from what the runtime sees on the host now.
@@ -796,16 +801,13 @@ impl Run {
         }
     }
 
-    fn fault_result(&self, last_known: StableOrbState, reason: &str) -> Finished {
+    async fn fault_result(&self, reason: &str) -> Finished {
         let mut f = Finished::fail(
             FailureCode::BackendFailure,
             format!("orb is faulted: {reason}"),
             ProcessDisposition::Unknown,
         );
-        f.observed = Some(OrbState::Faulted {
-            last_known,
-            reason: reason.into(),
-        });
+        f.observed = Some(self.faulted(reason).await);
         f
     }
 
@@ -1060,7 +1062,7 @@ impl Run {
                     // A missing disk is a fault, never permission to recreate.
                     let reason = "disk is missing";
                     self.mark_fault(&last_known, reason);
-                    return Ok(self.fault_result(last_known, reason));
+                    return Ok(self.fault_result(reason).await);
                 }
                 // Before anything is resolved or pulled, whatever the coordinator sent.
                 let (InitialDiskSource::Image { image_ref }
@@ -1214,7 +1216,7 @@ impl Run {
             }
             RuntimeObservation::Inconsistent { reason } => {
                 self.mark_fault(&last_known, &reason);
-                return Ok(self.fault_result(last_known, &reason));
+                return Ok(self.fault_result(&reason).await);
             }
         };
         let from = match kind {
@@ -1233,14 +1235,19 @@ impl Run {
                 (false, ProcessDisposition::Preserved)
             }
         };
-        self.progress.start.get_or_insert(StartPlan {
-            kind,
-            checkpoint: None,
-        });
+        if self.progress.start.is_none() {
+            // Before the guest gets its work: see `may_have_run`.
+            self.progress.start = Some(StartPlan {
+                kind,
+                checkpoint: None,
+            });
+            self.save().await?;
+        }
 
         if !self.progress.bootstrapped {
             self.check()?;
             self.log("bootstrapping guest");
+            self.may_have_run = true;
             let generation = self.receipt.command.generation;
             let req = BootstrapRequest {
                 generation,
@@ -1293,7 +1300,7 @@ impl Run {
             RuntimeObservation::Absent if row.created && !row.is_deleted() => {
                 let reason = "disk is missing";
                 self.mark_fault(&last_known, reason);
-                return Ok(self.fault_result(last_known, reason));
+                return Ok(self.fault_result(reason).await);
             }
             RuntimeObservation::Absent => Finished::ok(
                 ActionResult::Paused { checkpoint: None },
@@ -1301,7 +1308,7 @@ impl Run {
             ),
             RuntimeObservation::Inconsistent { reason } => {
                 self.mark_fault(&last_known, &reason);
-                return Ok(self.fault_result(last_known, &reason));
+                return Ok(self.fault_result(&reason).await);
             }
             RuntimeObservation::Stopped { checkpoint } => {
                 if let Some(reason) = self.progress.checkpoint_failed.clone() {

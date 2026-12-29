@@ -76,6 +76,13 @@ pub fn for_target(target: &ExecutionTarget) -> Result<BackendCapabilities, Capab
     }
 }
 
+/// What the agent that said `hello` can do with `runtime`; None if it does not run it.
+pub fn said(runtime: RuntimeKind, hello: &pb::Hello) -> Option<BackendCapabilities> {
+    let kind = pb::RuntimeKind::from(runtime) as i32;
+    let info = hello.runtimes.iter().find(|r| r.kind == kind)?;
+    effective(runtime, info)
+}
+
 /// Ceiling intersected with the agent's advertised flags. Flags never raise a ceiling.
 /// None for a runtime of an architecture this coordinator does not know: it runs nothing.
 pub fn effective(runtime: RuntimeKind, info: &pb::RuntimeInfo) -> Option<BackendCapabilities> {

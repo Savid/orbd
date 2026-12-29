@@ -314,6 +314,7 @@ impl AgentControl for Service {
                 orbd_proto::CONTROL_PROTOCOL_VERSION
             )));
         }
+        let pool = crate::model::PoolId::parse(&hello.pool).map_err(Status::invalid_argument)?;
         let agent = AgentId::new(cert_agent);
         inner
             .hear_epoch(&agent, &cert.key_sha256, hello.highest_epoch)
@@ -326,7 +327,7 @@ impl AgentControl for Service {
             tracing::error!(error = %format!("{e:#}"), "recording that every agent has connected");
         }
         metrics::counter!("orbd_fleet_messages_total", "type" => "hello").increment(1);
-        tracing::info!(%agent, session = %sid, "agent session opened");
+        tracing::info!(%agent, session = %sid, %pool, "agent session opened");
 
         // A session never outlives the certificate that opened it.
         let expires = Duration::from_millis(cert.not_after_ms.saturating_sub(unix_ms_now()));

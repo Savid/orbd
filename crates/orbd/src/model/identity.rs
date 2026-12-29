@@ -56,6 +56,11 @@ string_id!(
     AgentId
 );
 string_id!(
+    /// A pool of agents: any name an agent (`ORBD_POOL`) and orb types (`pool:`) share.
+    /// Whoever names none is in [`PoolId::DEFAULT`].
+    PoolId
+);
+string_id!(
     /// Backend-specific scope for external allocations (provider account/region).
     BackendScopeId
 );
@@ -67,6 +72,42 @@ string_id!(
     /// Project snapshot key derived from Amp's opaque ORB_SNAPSHOT_ID (hash, hex).
     ProjectSnapshotKey
 );
+
+/// Names from the configuration that are printed, and typed again: 1-63 lowercase letters,
+/// digits, `-` and `.`.
+pub fn plain_name(s: &str) -> bool {
+    (1..=63).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.as_bytes()[s.len() - 1].is_ascii_alphanumeric()
+}
+
+impl PoolId {
+    pub const DEFAULT: &str = "default";
+
+    /// Empty: the default pool.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "" => Ok(Self::default()),
+            s if plain_name(s) => Ok(Self::new(s)),
+            s => Err(format!(
+                "invalid pool {:?}: use 1-63 lowercase letters, digits, '-' or '.'",
+                s.escape_debug().to_string()
+            )),
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.0 == Self::DEFAULT
+    }
+}
+
+impl Default for PoolId {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT)
+    }
+}
 
 macro_rules! uuid_id {
     ($(#[$m:meta])* $name:ident) => {

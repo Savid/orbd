@@ -456,12 +456,17 @@ impl TryFrom<&pb::CommandFailure> for CommandFailure {
 impl From<&OrbState> for pb::OrbState {
     fn from(s: &OrbState) -> Self {
         use pb::orb_state::Stable;
-        let (last, fault) = match s {
-            OrbState::Known { state } => (state, None),
-            OrbState::Faulted { last_known, reason } => (last_known, Some(reason.clone())),
+        let (last, fault, never_ran) = match s {
+            OrbState::Known { state } => (state, None, false),
+            OrbState::Faulted {
+                last_known,
+                reason,
+                never_ran,
+            } => (last_known, Some(reason.clone()), *never_ran),
         };
         let mut out = Self {
             fault,
+            never_ran,
             ..Default::default()
         };
         out.stable = match last {
@@ -502,6 +507,7 @@ impl TryFrom<&pb::OrbState> for OrbState {
         Ok(match &s.fault {
             None => OrbState::Known { state: stable },
             Some(reason) => OrbState::Faulted {
+                never_ran: s.never_ran && stable == StableOrbState::Uncreated,
                 last_known: stable,
                 reason: reason.clone(),
             },
@@ -819,6 +825,27 @@ impl TryFrom<&pb::MoveReport> for MoveReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nor does it count for an orb that ran.
+    #[test]
+    fn only_the_agent_says_that_a_faulted_orb_never_ran() {
+        let state = |last_known, never_ran| OrbState::Faulted {
+            last_known,
+            reason: "x".into(),
+            never_ran,
+        };
+        let sure = state(StableOrbState::Uncreated, true);
+        let mut sent = pb::OrbState::from(&sure);
+        assert_eq!(OrbState::try_from(&sent).unwrap(), sure);
+        sent.never_ran = false;
+        let unsure = OrbState::try_from(&sent).unwrap();
+        assert!(sure.never_ran() && !unsure.never_ran());
+        let ran = pb::OrbState::from(&state(StableOrbState::Running, true));
+        assert!(!OrbState::try_from(&ran).unwrap().never_ran());
+        // As the databases have it of orbs that were faulted before this field.
+        let old = r#"{"kind":"faulted","last_known":{"kind":"uncreated"},"reason":"x"}"#;
+        assert_eq!(serde_json::from_str::<OrbState>(old).unwrap(), unsure);
+    }
 
     fn spec(egress: Option<EgressPolicy>) -> OrbSpec {
         OrbSpec {

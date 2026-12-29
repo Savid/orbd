@@ -68,6 +68,9 @@ pub struct OrbJson {
     /// Its delete failed: whether its thread's next message deletes it and its files (else
     /// that message is refused and the orb kept). Null when no delete of it failed.
     pub next_spawn_deletes: Option<bool>,
+    /// It never started, and its next spawn does not start it on its agent but places it like a
+    /// new orb, or is refused: why. Null otherwise.
+    pub placed_anew: Option<String>,
 }
 
 /// Why something was or would be refused. `code` is a failure code in snake_case:
@@ -208,6 +211,7 @@ impl OrbJson {
             open_command: o.open_command.as_ref().map(command),
             queued_requests: o.queued_requests,
             next_spawn_deletes: o.next_spawn_deletes,
+            placed_anew: some(&o.placed_anew),
         }
     }
 
@@ -284,12 +288,22 @@ impl OrbJson {
         format!("`orbd orb delete --force {id}` deletes it now; {next}")
     }
 
+    /// Its last spawn was refused for room.
+    fn refused_for_room(&self) -> bool {
+        let last = self.failures.first();
+        last.is_some_and(|f| f.action == "spawn" && is_capacity(&f.code)) && !self.running()
+    }
+
     /// Its last spawn was refused for room it has now: it wakes on its thread's next
     /// message.
     pub fn refused_but_fits_now(&self) -> bool {
-        self.failures.first().is_some_and(|f| {
-            f.action == "spawn" && is_capacity(&f.code) && self.wake_blockers.is_empty()
-        }) && !self.running()
+        self.refused_for_room() && self.wake_blockers.is_empty() && self.placed_anew.is_none()
+    }
+
+    /// Its last spawn was refused for room, and the next one goes elsewhere or is refused.
+    pub fn refused_and_placed_anew(&self) -> Option<&str> {
+        let why = self.placed_anew.as_deref();
+        why.filter(|_| self.refused_for_room() && self.wake_blockers.is_empty())
     }
 
     /// The resources its blockers name: `memory`, `vCPUs`, `disk`, `agent down`.
@@ -628,7 +642,7 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
         "last active",
         format!("{} ago (last spawn or pause)", ago(o.last_active_unix_ms)),
     );
-    if o.asleep() || o.state == "uncreated" {
+    if o.asleep() || o.state == "uncreated" || o.placed_anew.is_some() {
         let starting = o.open_command.as_ref().is_some_and(|c| c.action == "spawn");
         kv(
             "wake check",
@@ -636,6 +650,12 @@ pub async fn show(socket: &Path, orb: &str, history: u32, json: bool) -> Result<
                 "starting now".into()
             } else if let Some((who, what)) = o.r#move.as_ref().and_then(MoveJson::holds_wake) {
                 format!("waits for {who} to {what}")
+            } else if let Some(why) = o
+                .placed_anew
+                .as_ref()
+                .filter(|_| o.wake_blockers.is_empty())
+            {
+                format!("never started, and is placed like a new orb, or refused: {why}")
             } else if o.wake_blockers.is_empty() {
                 "fits on its agent now".into()
             } else {
@@ -779,7 +799,15 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
             age(t)
         ));
     }
-    if let Some(f) = o.failures.first()
+    if let Some(why) = o
+        .placed_anew
+        .as_ref()
+        .filter(|_| o.wake_blockers.is_empty())
+    {
+        h.push(format!(
+            "it never started, and does not start on {host}: {why}. Its thread's next message places it like a new orb, or is refused if no agent can take one (`orbd status`)"
+        ));
+    } else if let Some(f) = o.failures.first()
         && o.wake_blockers.is_empty()
         && o.fault.is_none()
     {
@@ -1026,6 +1054,7 @@ pub async fn move_to(
     orb: &str,
     to: &str,
     lose_processes: bool,
+    change_pool: bool,
     json: bool,
 ) -> Result<String, CliError> {
     let mut client = orbs_client(socket).await?;
@@ -1033,6 +1062,7 @@ pub async fn move_to(
         amp_orb_id: orb.to_owned(),
         to_agent: to.to_owned(),
         lose_processes,
+        change_pool,
     });
     let r = tokio::select! {
         r = ask => r,

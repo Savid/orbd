@@ -106,6 +106,7 @@ Static binaries for x86_64 and aarch64 are attached to each release.
    `arm64`, or a list in order of preference, e.g. `[amd64, arm64]` to use arm64 agents
    when no amd64 one has room. An orb keeps the architecture it was placed with. arm64
    orbs run on [macOS agents](#macos-agents), without `kvm`.
+   `pool` names the agents that take its orbs, if not all should: see [Pools](#pools).
    `retired_token_files` under `provider` lists tokens of providers you are moving
    away from: they are still served, so their threads keep their orbs, and new orbs from
    them get the default orb type.
@@ -310,7 +311,8 @@ every new orb to the agent with the most free memory however full its disk, and 
 move between agents only when told to (`orbd orb move`). An agent started with
 `ORBD_OVERFLOW=true`, e.g. on a laptop or a workstation that is not always on, gets one only
 when no other agent fits it, since an orb stays on its agent and cannot wake while that
-host is off. `orbd agent list` marks such agents `(overflow)`.
+host is off. `orbd agent list` marks such agents `(overflow)`. [Pools](#pools) limit an orb type
+to some of the agents.
 
 Orbs asleep or stopped on an agent can wake only there, so a new orb, which can go
 anywhere, prefers an agent that still has room to wake the largest of the orbs that went
@@ -528,7 +530,8 @@ agent, e.g. off one that has no room to wake it, and returns once it is there:
 - Only `firecracker` orbs, between agents of one architecture that both run an orbd that can
   move orbs. It is refused, with nothing changed, for a running orb (pause it first), one
   that is faulted, being deleted or has a job, and when the other agent is away, short of
-  disk, too small for the orb, or does not allow its image or egress policy.
+  disk, too small for the orb, in another [pool](#pools) (without `--change-pool`), or does not
+  allow its image or egress policy.
 - The disk always moves (an archived one as it is, but the other agent must have room for all
   of the disk). The memory checkpoint moves only to an
   agent that can restore it: the same Firecracker, host kernel release, CPU model, stepping,
@@ -659,7 +662,7 @@ and tells the coordinator in its next heartbeat.
 The coordinator places a new orb that names a project snapshot on an agent holding
 it when one fits. `orbd_project_snapshot_placements_total{result}` counts these
 placements: `hit`, `elsewhere` (the agents holding it could not take the orb: full,
-down, overflow or of another architecture), `wake_room` (an agent holding it could, but
+down, overflow, of another architecture or pool), `wake_room` (an agent holding it could, but
 only with the room it keeps to wake its own orbs, see above), `absent` (no agent of the
 backends tried holds it) and `unsupported` (placed where project snapshots are not kept,
 e.g. on Boat); each `elsewhere`, `wake_room` and `absent` is logged. An agent counts orbs it creates from the
@@ -701,7 +704,8 @@ waits at most `timeout_secs` in total.
 
 `wake:` is one target for all agents. It runs only when no agent can take a spawn, so
 with several agents a sleeping host is not woken because another is full, and the
-sleep runs only once every agent is idle. It suits a single host that scales to zero.
+sleep runs only once every agent is idle. It suits a single host that scales to zero, and cannot
+be combined with [pools](#pools).
 
 The coordinator keeps the Amp CLI current with `amp update` (every
 `amp_cli_update_interval_secs`, 6 h by default) and puts each new version on probation.
@@ -752,6 +756,52 @@ networks (see above). A sleeping orb wakes only on the VMM build and CPU it slep
 after an upgrade it cold-boots once; the agent deletes such memory checkpoints when it
 starts, as it deletes every checkpoint that was restored or superseded.
 
+### Pools
+
+A pool keeps orb types to some of the agents. Here new `spot-` orbs go only to agents that may go
+away at any time, and all other new orbs to the rest:
+
+```yaml
+orb_types:
+  - { id: 4vcpu-8gb, vcpus: 4, memory_mib: 8192, disk_gib: 40 }               # pool: default
+  - { id: spot-4vcpu-8gb, vcpus: 4, memory_mib: 8192, disk_gib: 40, pool: spot }
+```
+
+The agents for them are started with `ORBD_POOL=spot` in their environment. A pool is only a name
+(1-63 lowercase letters, digits, `-` and `.`): there can be any number, listed nowhere. An agent
+or orb type that names none is in the pool `default`.
+
+- A new orb goes only to agents of its type's pool, whichever have room; `ORBD_OVERFLOW` and
+  `wake_room_orbs` count among those. If none can take it, it is refused with a message that names
+  the pool. Orbs of a pool other than `default` never go to Boat.
+- An orb that exists stays on its agent and wakes there, whatever pool that agent or its type is
+  given later. One that never started follows its type: its next spawn starts it in that pool.
+- `orbd orb move` to an agent of another pool needs `--change-pool`.
+- `orbd agent list` and `orbd status` say each agent's pool once one is named.
+  With or without pools, `orbd status` says which orb types no agent can take now, and why
+  (`no_agent_for_type`); it is an error if a pool looks misspelt. It also names agents whose pool
+  no type uses (`pool_unused`).
+- A pool steers placement and is no security boundary: it is what the agent says of itself. An
+  agent started again without its `ORBD_POOL` is in `default`, and gets that pool's orbs.
+- Project snapshots stay on their agent: an orb does not leave its pool for one.
+- The coordinator refuses a file that has both `wake:` and an orb type in a named pool, since the
+  one wake command is for all agents. With `wake:`, give no agent an `ORBD_POOL` either.
+
+To start using pools:
+
+1. Set `ORBD_POOL` on some agents and restart them, leaving enough in the old pool. Do it while
+   no orb is being started on them: one that is may still start there. They get no new orbs until
+   the next step, and an overflow or ARM agent taken out of `default` is no longer there for its
+   types when the others are full or cannot run them.
+2. Add `pool:` to the configuration, best on a new orb type, and restart the coordinator.
+3. Move the other agents.
+
+A type that a single agent can run cannot change pool without a gap in which its new orbs are
+refused.
+
+To stop using them, take every `pool:` out of the configuration and restart the coordinator, then
+start each agent without its `ORBD_POOL`: until then it gets no new orbs. Orbs stay where they are.
+
 ### Swapping an orb
 
 A thread's owner can move it to another orb type, or to another provider or Amp's own
@@ -761,9 +811,9 @@ replaces the orb: Amp saves the thread's work, deletes the orb and restores the 
 a new one. orbd needs no setup for it beyond orb types named in Amp exactly as in
 `orbd.yaml`. When a spawn follows a delete of the same orb, orbd starts a new orb of the
 type the spawn names, with that type's size, architecture and egress and a fresh disk, on
-whichever agent has room, which need not be the old one's. The old orb's room is free by
-then, but with `wake_room_orbs` the new one counts as a new orb: it can be refused for the
-room kept for others, where the old one could have woken.
+whichever agent of that type's pool has room, which need not be the old one's. The old
+orb's room is free by then, but with `wake_room_orbs` the new one counts as a new orb: it
+can be refused for the room kept for others, where the old one could have woken.
 
 **Only Git work moves.** By Amp's docs (the page above and
 [Idle Orb Cleanup](https://ampcode.com/docs/orbs/self-hosted#idle-orb-cleanup)), Amp

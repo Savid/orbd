@@ -916,6 +916,35 @@ fn an_orb_its_agent_refused_before_creating_it_is_placed_anew() {
     assert_eq!(c.fake_orbs("agent-b").len(), 1, "amp-2 is not re-placed");
 }
 
+/// `orb show` and `status` do not say that an orb fits its agent if it never started and that
+/// agent keeps its room for wakes.
+#[test]
+fn an_unstarted_orb_is_not_promised_room_kept_for_wakes() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.patient();
+    keep_wake_room(&c, 1);
+    c.start_coordinator("");
+    c.start_agent("agent-a", "agent::admit=1*return");
+    c.wait_connected(1);
+    assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+    let said = |args: &[&str]| c.admin(args).stdout;
+    let show: [&[&str]; 2] = [&["orb", "show", "amp-1"], &["status"]];
+    for args in show {
+        assert!(said(args).contains("fits"), "{}", said(args));
+    }
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2");
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "amp-2 sleeps");
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "amp-3");
+    for args in show {
+        let out = said(args);
+        let keeps = "its agent keeps room to wake orbs asleep there";
+        assert!(out.contains(keeps) && !out.contains("fits"), "{out}");
+    }
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    let why = "agent-a: keeps room to wake orbs asleep there";
+    assert!(j.code != 0 && j.stderr.contains(why), "{}", j.stderr);
+}
+
 const PLACED_ANEW: &str = "spawn of an orb that never started: placing it anew";
 
 /// An agent that runs only tools images (`ORBD_IMAGE_ALLOW`), with room for `orbs`.

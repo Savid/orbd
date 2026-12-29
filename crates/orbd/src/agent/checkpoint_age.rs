@@ -384,6 +384,7 @@ mod tests {
         }
         let mut faulted = row(None);
         faulted.last_state = Some(OrbState::Faulted {
+            never_ran: false,
             last_known: asleep(3),
             reason: "disk is missing".into(),
         });

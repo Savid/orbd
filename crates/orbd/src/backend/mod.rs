@@ -23,7 +23,7 @@ pub mod fleet;
 
 use crate::model::{
     BackendCapabilities, BackendId, CommandKey, CommandOutcome, ExecutionBudget, ExecutionTarget,
-    Location, OrbDefinition, Resources,
+    Location, OrbDefinition, PoolId, Resources,
 };
 use crate::secrets::PermittedGuestEnv;
 use async_trait::async_trait;
@@ -93,8 +93,10 @@ pub struct PlacementCandidate {
     pub memory: Option<crate::model::MemoryReport>,
     /// True when the location already holds the requested project snapshot.
     pub has_project_snapshot: bool,
-    /// The location takes new orbs only when no other location fits them.
+    /// The location takes new orbs only when no other location of its pool fits them.
     pub overflow: bool,
+    /// The pool it is in; None off the agent fleet.
+    pub pool: Option<PoolId>,
 }
 
 /// Domain form of a delivery. `secrets` is secret-bearing: never logged.
@@ -254,6 +256,8 @@ pub struct MoveHost {
     pub runs: Option<bool>,
     /// Set if it said then that it can move orbs of that runtime.
     pub support: Option<crate::model::MoveSupport>,
+    /// The pool it is in; None if it has not connected since this process started.
+    pub pool: Option<PoolId>,
 }
 
 #[async_trait]

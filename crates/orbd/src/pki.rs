@@ -51,13 +51,7 @@ pub fn url_host(url: &str) -> Result<String, String> {
 
 /// Agent ids end up in DNS SANs: lowercase letters, digits, `-` and `.`, 1–63 chars.
 pub fn validate_agent_id(id: &str) -> Result<(), String> {
-    let ok = (1..=63).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-        && id.as_bytes()[0].is_ascii_alphanumeric()
-        && id.as_bytes()[id.len() - 1].is_ascii_alphanumeric();
-    if ok {
+    if crate::model::plain_name(id) {
         Ok(())
     } else {
         Err(format!(

@@ -402,6 +402,19 @@ fn new_orbs_spill_to_boat_only_when_the_agents_are_full() {
         "delete the spilled orb",
     );
     assert!(fake.lock().unwrap().sandboxes.is_empty());
+
+    // The agent leaves for another pool: the type is not without a host.
+    c.terminate_agent("agent-a", std::time::Duration::from_secs(30));
+    c.pools.insert("agent-a".into(), "spot".into());
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+    let status = c.admin(&["status", "--json"]).stdout;
+    assert!(
+        status.contains("pool_unused") && !status.contains("no_agent_for_type"),
+        "{status}"
+    );
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "third spawn");
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
 }
 
 /// New orbs prefer Boat and spill to the agent. Once Boat refuses a start with 429, the
@@ -467,6 +480,26 @@ fn new_orbs_spill_to_the_agent_while_boat_refuses_starts() {
         "the retry does not name Boat's start quota:\n{out}"
     );
     assert_eq!(creates(&fake.lock().unwrap()), 2);
+
+    // Its type gets a pool, which Boat is not in: it goes there, or nowhere.
+    c.kill_coordinator();
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let yaml = yaml
+        .replace("runtime: boat\n", "runtime: fake\n    pool: spot\n")
+        .replace(&format!("    spill_to: [{agent_offering}]\n"), "");
+    std::fs::write(&path, yaml).unwrap();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    let refused = c.dispatch("spawn", "amp-1", &[]);
+    assert_ne!(refused.code, 0);
+    let why = "no agent in pool spot runs fake orbs";
+    assert!(refused.stderr.contains(why), "{}", refused.stderr);
+    c.pools.insert("spot-1".into(), "spot".into());
+    c.start_agent("spot-1", "");
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 in its pool");
+    assert!(c.fake_orb("spot-1", "amp-1").running);
+    assert_eq!(creates(&fake.lock().unwrap()), 2, "Boat was asked again");
 }
 
 /// `wake_room_orbs` is for agents: Boat's room is only a quota, and its new orbs may use

@@ -15,6 +15,8 @@ mod drain;
 mod model;
 #[path = "moves/operator.rs"]
 mod operator;
+#[path = "moves/pools.rs"]
+mod pools;
 #[path = "moves/recovery.rs"]
 mod recovery;
 use common::*;
