@@ -201,18 +201,23 @@ async fn a_cancelled_put_keeps_what_the_last_one_had() {
     chunk_at(&e.p("disk"), 0, &noise(CHUNK));
     let r = Records::default();
     let cancel = Cancel::default();
-    // Slow enough to be cancelled after the first chunks.
+    // The first 16 chunks are read at once, the next after 1024 s.
+    let read = Arc::new(Pace::new(1024));
     let o = PutOptions {
-        read: Arc::new(Pace::new(4 << 20)),
+        read: read.clone(),
         threads: 1,
         cancel: cancel.clone(),
         ..small()
     };
     let (x, ()) = tokio::join!(e.put(Some(full), o, &r), async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // It asks for the next ones when it has handed on the first, with the new chunk.
+        while read.wait(0) < Duration::from_secs(1500) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         cancel.cancel();
     });
     assert!(x.unwrap_err().is::<Cancelled>());
+    assert!(!r.last().complete && r.count() == 1);
     let p = e.put(Some(r.last().manifest), small(), &r).await.unwrap();
     assert_eq!(p.new_chunks, 0);
     e.comes_back(&r.last().manifest).await;
