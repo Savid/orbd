@@ -304,9 +304,12 @@ impl OrbJson {
     }
 
     /// Its last spawn was refused for room it has now: it wakes on its thread's next
-    /// message.
+    /// message. Not known of Boat, which has quotas and a wallet of its own.
     pub fn refused_but_fits_now(&self) -> bool {
-        self.refused_for_room() && self.wake_blockers.is_empty() && self.placed_anew.is_none()
+        self.refused_for_room()
+            && self.wake_blockers.is_empty()
+            && self.placed_anew.is_none()
+            && self.agent_id.is_some()
     }
 
     /// Its last spawn was refused for room, and the next one goes elsewhere or is refused.
@@ -332,7 +335,7 @@ impl OrbJson {
                 "insufficient_memory" => "memory",
                 "quota_exceeded" => "vCPUs",
                 "insufficient_disk" => "disk",
-                "backend_unavailable" if self.agent_id.is_none() => "not configured",
+                "backend_unavailable" if self.agent_id.is_none() => "unavailable",
                 "backend_unavailable" => "agent down",
                 other => other,
             })
@@ -805,15 +808,18 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
         return h;
     }
     if o.agent_id.is_none() && o.blocked_by("backend_unavailable") {
-        h.push(format!(
-            "it lives on {host}, which is not in the coordinator's configuration: put `{host}:` back"
-        ));
+        let why = o.wake_blockers.iter().map(|b| b.message.as_str());
+        h.extend(why.map(String::from));
     } else if o.blocked_by("backend_unavailable") {
         h.push(format!(
             "its agent {host} is down, and its disk is there: it wakes once the agent is back (`orbd agent list`)"
         ));
     }
-    if o.blocked_by_room() {
+    if o.blocked_by_room() && o.agent_id.is_none() {
+        h.push(format!(
+            "the orbs that run on {host} hold its `capacity` in the coordinator's configuration: raise that, or pause or delete idle ones there"
+        ));
+    } else if o.blocked_by_room() {
         h.push(format!(
             "it needs {} on {host}, which is full. Move it to an agent with room (`orbd orb move <id> --to <agent>`, firecracker orbs), or make room there: delete orbs whose threads are gone (`orbd orb delete --force <id>`, no checkpoint written) or pause idle ones (`orbd orb list --agent {host} --state running`)",
             gib(o.memory_bytes)
@@ -918,10 +924,29 @@ pub async fn delete(
             min_asleep_secs: min_asleep.unwrap_or_default().as_secs(),
             force: min_asleep.is_none(),
             give_up,
+            drop_given_up: false,
         })
         .await
         .map_err(|s| job_error(&s, &format!("{orb} not deleted")))?;
-    done(orb, "deleted", r.into_inner().message, json)
+    let message = r.into_inner().message;
+    let what = match message.contains("goes on trying to delete it") {
+        true => "given up",
+        false => "deleted",
+    };
+    done(orb, what, message, json)
+}
+
+pub async fn drop_given_up(socket: &Path, orb: &str, json: bool) -> Result<String, CliError> {
+    let r = orbs_client(socket)
+        .await?
+        .delete_orb(pb::DeleteOrbRequest {
+            amp_orb_id: orb.to_owned(),
+            drop_given_up: true,
+            ..Default::default()
+        })
+        .await
+        .map_err(|s| CliError::from_status(&s, Some(&format!("{orb} not dropped"))))?;
+    done(orb, "dropped", r.into_inner().message, json)
 }
 
 pub async fn pause(socket: &Path, orb: &str, json: bool) -> Result<String, CliError> {

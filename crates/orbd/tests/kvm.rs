@@ -813,16 +813,17 @@ fn sleep_preserves_processes_and_nested_guest() {
         console.contains("landlock: Up and running."),
         "the guest kernel must enable Landlock"
     );
+    let unit = without_kernel_messages(&console);
     // Read as `user` (securityfs is readable without root); the exact list is checked
     // by assert_guest_security.
     assert!(
-        console.contains("guest lsm: capability,landlock,yama"),
+        unit.contains("guest lsm: capability,landlock,yama"),
         "/sys/kernel/security/lsm must list Landlock and Yama; console tail:\n{}",
         tail(&console)
     );
     // ABI 8 added LANDLOCK_RESTRICT_SELF_TSYNC; multithreaded sandboxers (go-landlock)
     // otherwise signal every thread, which seccomp filters blocking tkill break.
-    let abi: i64 = console
+    let abi: i64 = unit
         .lines()
         .find_map(|l| l.split("guest landlock abi: ").nth(1))
         .and_then(|v| v.trim().parse().ok())

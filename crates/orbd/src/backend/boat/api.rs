@@ -97,6 +97,9 @@ pub struct Sandbox {
     /// Set once Boat deleted the disk of a sandbox stopped for at least 14 days.
     #[serde(default)]
     pub data_expired_at: Option<String>,
+    /// The account that made it.
+    #[serde(default)]
+    pub created_by_id: Option<String>,
     #[serde(default)]
     labels: Option<HashMap<String, String>>,
 }
@@ -201,6 +204,20 @@ impl Client {
         self.call(get, "/sandboxes", &limit, &[], None, REQUEST_TIMEOUT)
             .await
             .map(drop)
+    }
+
+    /// The id of the key's account. None if Boat does not tell, e.g. as the key may not ask.
+    pub async fn account(&self) -> Result<Option<String>, ApiError> {
+        let get = reqwest::Method::GET;
+        let r = self.call(get, "/me", &[], &[], None, REQUEST_TIMEOUT).await;
+        match r {
+            Ok(v) => Ok(v
+                .pointer("/user/id")
+                .and_then(Value::as_str)
+                .map(String::from)),
+            Err(e) if matches!(e.status(), Some(403 | 404)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     async fn call(
@@ -338,7 +355,7 @@ impl Client {
         }
     }
 
-    /// None when Boat no longer knows the sandbox.
+    /// None when Boat does not know the sandbox, or this key's account cannot see it.
     pub async fn get(&self, id: &str) -> Result<Option<Sandbox>, ApiError> {
         match self
             .call(
@@ -421,7 +438,8 @@ impl Client {
         .map(drop)
     }
 
-    /// Irreversibly deletes the sandbox and its snapshots. False if Boat does not know it.
+    /// Irreversibly deletes the sandbox and its snapshots. False if Boat does not know it, or
+    /// this key's account cannot see it.
     pub async fn delete(&self, id: &str) -> Result<bool, ApiError> {
         match self
             .call(

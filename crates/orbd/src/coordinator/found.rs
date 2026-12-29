@@ -370,6 +370,10 @@ impl Core {
 
     /// For an operator who named an orb that is not known here.
     pub(super) async fn no_orb(&self, amp: &AmpOrbId) -> Result<String> {
+        if let Some(o) = self.given_up(amp).await?.first() {
+            let left = super::core::left_on(o.location.backend_id());
+            return Ok(format!("{amp} was given up or deleted already. {left}"));
+        }
         let found = self.found_of(amp).await?;
         Ok(format!("no orb {amp}") + &found.map_or_else(String::new, |f| format!(": {f}")))
     }

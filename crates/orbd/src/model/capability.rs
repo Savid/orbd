@@ -61,52 +61,6 @@ pub enum SnapshotCapability {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CapacityModel {
-    BinPackedHosts,
-    QuotaLimited,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResumeLocality {
-    /// Resumes only on the recorded host.
-    RecordedHost,
-    /// The provider manages physical placement. Does not authorise orbd to re-place.
-    BackendManaged,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StateStore {
-    None,
-    OwnerLocal,
-    BackendShared,
-    ProviderManaged,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StateLocation {
-    pub disk: StateStore,
-    pub sleep_checkpoint: StateStore,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IdleCharge {
-    None,
-    Charged,
-    DeploymentDependent,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdleCost {
-    pub compute: IdleCharge,
-    pub storage: IdleCharge,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendCapabilities {
     /// Architecture of the host's orbs; None for any (a ceiling, before a host reports).
     pub arch: Option<super::Arch>,
@@ -115,10 +69,6 @@ pub struct BackendCapabilities {
     /// Enforces an orb type's restricted egress (`egress`): agents with Linux VM runtimes.
     pub egress_policy: Support,
     pub project_snapshots: SnapshotCapability,
-    pub capacity: CapacityModel,
-    pub resume_locality: ResumeLocality,
-    pub state_location: StateLocation,
-    pub idle_cost: IdleCost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

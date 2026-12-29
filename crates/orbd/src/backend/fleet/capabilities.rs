@@ -3,9 +3,8 @@
 
 use crate::backend::CapabilityError;
 use crate::model::{
-    BackendCapabilities, CapacityModel, ExecutionTarget, IdleCharge, IdleCost,
-    NestedStatePreservation, ResumeLocality, RuntimeKind, SleepCapability, SleepingCompute,
-    SnapshotCapability, SnapshotScope, StateLocation, StateStore, Support,
+    BackendCapabilities, ExecutionTarget, NestedStatePreservation, RuntimeKind, SleepCapability,
+    SleepingCompute, SnapshotCapability, SnapshotScope, Support,
 };
 use orbd_proto::control::v1 as pb;
 
@@ -53,16 +52,6 @@ pub fn ceiling(runtime: RuntimeKind) -> BackendCapabilities {
         egress_policy,
         project_snapshots: SnapshotCapability::Supported {
             scope: SnapshotScope::RecordedLocation,
-        },
-        capacity: CapacityModel::BinPackedHosts,
-        resume_locality: ResumeLocality::RecordedHost,
-        state_location: StateLocation {
-            disk: StateStore::OwnerLocal,
-            sleep_checkpoint: StateStore::OwnerLocal,
-        },
-        idle_cost: IdleCost {
-            compute: IdleCharge::None,
-            storage: IdleCharge::DeploymentDependent,
         },
     }
 }

@@ -39,6 +39,7 @@ pub struct OrbsService {
     pub(super) providers_down: crate::amp::provider::Down,
     pub(super) unknown: super::found::Views,
     pub(super) backups: crate::backend::fleet::backup::Handle,
+    pub(super) state_dir: std::path::PathBuf,
 }
 
 /// Commands read per orb for its failures and its open command.
@@ -102,6 +103,11 @@ impl Orbs for OrbsService {
                 .values()
                 .filter_map(|b| Some((b.id().to_string(), b.broken()?.to_owned())))
                 .collect(),
+            places: self.places(&live, &snap),
+            given_up: {
+                let all = self.given_up().await.map_err(internal)?;
+                all.into_iter().map(|(_, o)| o).collect()
+            },
             wake_rooms: self.wake_rooms(&snap).await.map_err(internal)?,
             providers_down: {
                 let down = self.providers_down.lock();
@@ -192,15 +198,19 @@ impl Orbs for OrbsService {
     ) -> Result<Response<pb::DeleteOrbResponse>, Status> {
         let r = request.into_inner();
         let min_asleep = (!r.force).then(|| Duration::from_secs(r.min_asleep_secs));
-        let message = self
-            .job(
-                &r.amp_orb_id,
-                OperatorJob::Delete {
-                    min_asleep,
-                    give_up: r.give_up,
-                },
-            )
-            .await?;
+        let mut amp_orb_id = r.amp_orb_id;
+        let job = match r.drop_given_up {
+            true => {
+                let (id, amp) = self.named_given_up(&amp_orb_id).await?;
+                amp_orb_id = amp;
+                OperatorJob::DropGivenUp(id)
+            }
+            false => OperatorJob::Delete {
+                min_asleep,
+                give_up: r.give_up,
+            },
+        };
+        let message = self.job(&amp_orb_id, job).await?;
         Ok(Response::new(pb::DeleteOrbResponse { message }))
     }
 
@@ -842,12 +852,102 @@ impl OrbsService {
     fn must_leave(&self, orb: &OrbRecord) -> Option<String> {
         let at = &orb.location;
         let backend = self.backends.get(at.backend_id());
-        let host = backend.and_then(|b| b.move_host(at, &orb.spec.template.target));
         let offering = self.offerings.get(&orb.offering_id);
-        let pool = host.and_then(|h| h.pool);
-        let outside = offering.and_then(|o| outside_pool(&self.offerings, o, at, pool));
+        let pool = backend.and_then(|b| b.pool(at));
+        let outside = offering.and_then(|o| outside_pool(o, pool));
         let closed = || backend?.closed(at).map(|c| format!("its agent is {c}"));
         outside.or_else(closed)
+    }
+
+    async fn given_up(&self) -> anyhow::Result<Vec<(OrbId, pb::GivenUpOrb)>> {
+        let mut orbs = self.db.call(|c| store::retired_undeleted(c)).await?;
+        orbs.retain(|o| o.off_agents());
+        // Boat may not be configured or started, so its executor is not asked.
+        let mut ids = crate::backend::boat::sandbox_ids(&self.state_dir, &orbs);
+        let pb = |o: store::RetiredUndeleted| {
+            let given_up = pb::GivenUpOrb {
+                external_id: ids.remove(&o.id).unwrap_or_default(),
+                backend_id: o.location.backend_id().to_string(),
+                amp_orb_id: o.amp_orb_id,
+                since_unix_ms: o.retired_ms,
+                failed: o.failed.unwrap_or_default(),
+            };
+            (o.id, given_up)
+        };
+        Ok(orbs.into_iter().map(pb).collect())
+    }
+
+    /// The one given-up orb that `query` names: by its Amp orb or thread id, or, as a thread may
+    /// have given up several, by its sandbox's id, or its own where that is not known.
+    async fn named_given_up(&self, query: &str) -> Result<(OrbId, String), Status> {
+        let amp = amp_id(query);
+        let mut all = self.given_up().await.map_err(internal)?;
+        all.retain(|(id, o)| {
+            Some(&o.amp_orb_id) == amp.as_ref() || o.external_id == query || id.to_string() == query
+        });
+        match all.as_slice() {
+            [] => Err(Status::failed_precondition(format!(
+                "no orb {query} was given up that is still to be deleted"
+            ))),
+            [(id, o)] => Ok((*id, o.amp_orb_id.clone())),
+            several => {
+                let ids = several.iter().map(|(id, o)| match o.external_id.as_str() {
+                    "" => id.to_string(),
+                    sandbox => sandbox.to_owned(),
+                });
+                Err(Status::failed_precondition(format!(
+                    "{query} gave up {} orbs; name the sandbox that is gone: {}",
+                    several.len(),
+                    ids.collect::<Vec<_>>().join(", ")
+                )))
+            }
+        }
+    }
+
+    /// The backends that are places themselves, and the orb types that go there last.
+    fn places(&self, live: &[Live], snap: &Snapshot) -> Vec<pb::BackendPlace> {
+        let mut types: Vec<&Offering> = self.offerings.values().collect();
+        // The other places of an orb type are offerings `<type>@...`.
+        types.retain(|o| {
+            let base =
+                o.id.as_str()
+                    .split_once('@')
+                    .map(|(b, _)| OfferingId::new(b));
+            base.is_none_or(|b| !self.offerings.contains_key(&b))
+        });
+        types.sort_by_key(|o| o.id.to_string());
+        let mut out = Vec::new();
+        for (id, backend) in &self.backends {
+            let Some(p) = backend.place() else {
+                continue;
+            };
+            let goes = |o: &Offering| {
+                let mut places = std::iter::once(o)
+                    .chain(o.spill_to.iter().filter_map(|s| self.offerings.get(s)));
+                places.any(|s| s.backend_id == *id && s.pool == p.pool)
+            };
+            let of = |there: bool| {
+                let these = types.iter().filter(|o| goes(o) == there);
+                let these = these.filter(|o| there || o.pool == p.pool);
+                these.map(|o| o.id.to_string()).collect()
+            };
+            let (orb_types, other_types) = (of(true), of(false));
+            let key = (id.to_string(), p.capacity_pool);
+            let used = snap.pools.get(&key).copied().unwrap_or_default();
+            let on = live.iter().filter(|(o, ..)| o.location.backend_id() == id);
+            out.push(pb::BackendPlace {
+                backend_id: id.to_string(),
+                pool: p.pool.to_string(),
+                capacity: Some(p.capacity_ceiling.into()),
+                reserved: Some(used.held.into()),
+                orbs: on.count() as u32,
+                running_orbs: used.running,
+                refuses: p.refuses,
+                orb_types,
+                other_types,
+            });
+        }
+        out
     }
 
     /// The room agents keep from new orbs to wake their sleeping ones, and which take no
@@ -873,7 +973,7 @@ impl OrbsService {
             };
             let cands = tokio::time::timeout(BACKEND_CALL_TIMEOUT, backend.candidates(req)).await;
             for cand in cands.ok().and_then(Result::ok).unwrap_or_default() {
-                if cand.pool == o.pool
+                if cand.pool.as_ref() == Some(&o.pool)
                     && backend.closed(&cand.location).is_none()
                     && cand.availability == Availability::Available
                     && self.policy.keeps_wake_room(&cand.location, cand.overflow)

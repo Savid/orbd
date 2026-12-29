@@ -102,8 +102,8 @@ pub struct CoordinatorConfig {
     /// image: its files and processes are gone and Amp runs setup again.
     #[serde(default = "default_idle_orb_ttl_days")]
     pub idle_orb_ttl_days: u64,
-    /// Boat (boat.dev) sandboxes: offerings with `runtime: boat` (v1), or orb types of a
-    /// Boat size that `prefer` allows on Boat (v2).
+    /// Boat (boat.dev) sandboxes: offerings with `runtime: boat` (v1), or a last place for
+    /// new orbs of the orb types of its pool that Boat can run (v2).
     pub boat: Option<BoatConfig>,
     /// Backups of the agents' orbs in an S3-compatible store.
     pub backup: Option<BackupConfig>,
@@ -117,10 +117,8 @@ pub struct CoordinatorConfig {
     pub providers: Vec<ProviderConfig>,
     /// v2: the Amp orb provider serving every orb type.
     pub provider: Option<ProviderV2Config>,
-    /// v2: where new orbs go, in order; default `[local, boat]`. Boat takes an orb type
-    /// only without `kvm` and in a Boat size; local runs it on the agents, in QEMU with
-    /// `kvm`, else in Firecracker. An orb stays where it was first placed.
-    pub prefer: Option<Vec<Prefer>>,
+    /// Not a setting any more: refused with what to write instead.
+    prefer: Option<serde::de::IgnoredAny>,
     /// v2: what threads can ask for, named as orb types in Amp; the first is used when a
     /// spawn has none.
     #[serde(default)]
@@ -187,15 +185,12 @@ pub struct ProviderV2Config {
     pub retired_token_files: Vec<PathBuf>,
 }
 
-/// v2: where new orbs may go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Prefer {
-    /// The agents.
-    Local,
-    /// Boat (needs `boat:`).
-    Boat,
-}
+const NO_PREFER: &str = "prefer is gone: remove it. New orbs go to the agents of their orb \
+    type's pool, then to Boat if `boat:` is in that pool, as with `[local, boat]`; both are in \
+    the pool `default` unless they name one. For `[boat]`, give those orb types and `boat:` a \
+    `pool` that no agent is in; for `[local]`, remove `boat:`, or give it a `pool` that no orb \
+    type has while orbs live there. `[boat, local]` has no equivalent, nor has `[boat]` with \
+    `wake:`, which allows no orb type a pool";
 
 /// v2: one orb type: what an orb gets, not where it runs.
 #[derive(Debug, Deserialize)]
@@ -221,8 +216,9 @@ pub struct OrbTypeConfig {
     /// never on Boat. See [`crate::model::egress`].
     #[serde(default)]
     pub egress: Option<crate::model::EgressPolicy>,
-    /// New orbs of this type go only to agents of this pool (`ORBD_POOL`), not to Boat.
-    /// Without it they go to the pool `default`, as do agents that name none.
+    /// New orbs of this type go only to agents of this pool (`ORBD_POOL`), and last to Boat if
+    /// it is in it (`boat.pool`). Without it they go to the pool `default`, in which agents and
+    /// Boat are that name none.
     #[serde(default)]
     pub pool: Option<PoolId>,
 }
@@ -265,6 +261,10 @@ pub struct ProviderConfig {
 pub struct BoatConfig {
     /// File holding the Boat API key (`boat_...`).
     pub api_key_file: PathBuf,
+    /// Boat is the last place for new orbs of the orb types of this pool, after its agents;
+    /// the pool `default` without it.
+    #[serde(default)]
+    pub pool: PoolId,
     /// What running Boat orbs may hold together (sleeping ones hold nothing): the
     /// spending cap. Keep it within the plan's "sandboxes at once".
     pub capacity: BoatCapacity,
@@ -405,9 +405,18 @@ pub struct OfferingConfig {
     /// Restricted egress, as an orb type's `egress` (QEMU, Firecracker and fake only).
     #[serde(default)]
     pub egress: Option<crate::model::EgressPolicy>,
-    /// The agents' pool, as an orb type's `pool`.
+    /// The pool of the hosts, as an orb type's `pool`.
     #[serde(default)]
     pub pool: Option<PoolId>,
+}
+
+fn check_pool(pool: &PoolId, of: &str) -> Result<(), ConfigError> {
+    let bad = |e: &str| ConfigError::Invalid(format!("{of}: {e}"));
+    if pool.as_str().is_empty() {
+        return Err(bad("pool is empty"));
+    }
+    PoolId::parse(pool.as_str()).map_err(|e| bad(&e))?;
+    Ok(())
 }
 
 /// None for the default pool, however it is named.
@@ -450,18 +459,13 @@ impl OfferingConfig {
             )));
         }
         if let Some(p) = &self.pool {
-            let bad = |e: &str| ConfigError::Invalid(format!("offering {}: {e}", self.id));
-            if p.as_str().is_empty() {
-                return Err(bad("pool is empty"));
-            }
-            PoolId::parse(p.as_str()).map_err(|e| bad(&e))?;
+            check_pool(p, &format!("offering {}", self.id))?;
         }
         // Hypervisor.framework does not nest: arm64 orbs get no /dev/kvm.
         let nested_kvm = match self.runtime {
             OfferingRuntime::Qemu if !arm64 => NestedKvmRequirement::GuestDevice,
             _ => NestedKvmRequirement::NotRequired,
         };
-        let fleet = self.runtime.fleet().is_some();
         let (backend, target) = match self.runtime.fleet() {
             Some(runtime) => (FLEET_BACKEND, ExecutionTarget::Fleet { runtime }),
             None => {
@@ -489,7 +493,7 @@ impl OfferingConfig {
             amp_endpoint: AmpEndpointId::new(AMP_ENDPOINT),
             backend_id: BackendId::new(backend),
             spill_to: self.spill_to.clone(),
-            pool: fleet.then(|| self.pool.clone().unwrap_or_default()),
+            pool: self.pool.clone().unwrap_or_default(),
             spec: SpecTemplate {
                 target,
                 resources: self.resources.to_resources()?,
@@ -556,16 +560,19 @@ impl CoordinatorConfig {
     }
 
     /// Turns a v2 file into v1 offerings and providers. Each orb type becomes an
-    /// offering with its id on the first place `prefer` and its `arch` list allow,
-    /// spilling to the others (hidden offerings `<id>@<runtime>`, `<id>@arm64`).
-    /// Within a place, archs go in the orb type's order. An orb records the orb type it
+    /// offering with its id on the agents, for the first of its `arch` list, spilling to
+    /// the other architectures and last to Boat, if Boat is in its pool and can run it
+    /// (hidden offerings `<id>@arm64`, `<id>@boat`). An orb records the orb type it
     /// was created as, wherever it was placed. The provider and each retired token serve
     /// every orb type.
     pub fn normalize(&mut self) -> Result<(), ConfigError> {
         let inv = |m: &str| Err(ConfigError::Invalid(m.into()));
+        if self.prefer.is_some() {
+            return inv(NO_PREFER);
+        }
         if self.config_version == ConfigVersion::V1 {
-            if self.provider.is_some() || self.prefer.is_some() || !self.orb_types.is_empty() {
-                return inv("provider, prefer and orb_types need config_version: v2");
+            if self.provider.is_some() || !self.orb_types.is_empty() {
+                return inv("provider and orb_types need config_version: v2");
             }
             return Ok(());
         }
@@ -577,18 +584,6 @@ impl CoordinatorConfig {
         if self.orb_types.is_empty() {
             return inv("orb_types is empty");
         }
-        let prefer = match self.prefer.clone() {
-            Some(p) => {
-                if p.is_empty() || p.iter().enumerate().any(|(i, x)| p[..i].contains(x)) {
-                    return inv("prefer lists local and boat, each at most once");
-                }
-                if p.contains(&Prefer::Boat) && self.boat.is_none() {
-                    return inv("prefer: boat needs a `boat:` section");
-                }
-                p
-            }
-            None => vec![Prefer::Local, Prefer::Boat],
-        };
         for t in &self.orb_types {
             let bad = |m: &str| Err(ConfigError::Invalid(format!("orb type {}: {m}", t.id)));
             if let Some(Err(e)) = t.egress.as_ref().map(|p| p.check_config()) {
@@ -606,33 +601,28 @@ impl CoordinatorConfig {
             if t.kvm && archs.contains(&Arch::Arm64) {
                 return bad("kvm orbs are amd64 only (Apple Silicon does not nest)");
             }
-            // Boat runs amd64 orbs without kvm and restricted egress, in its own sizes. A
-            // named pool's orbs run on that pool's agents or nowhere.
-            let boat = !t.kvm
-                && named(&t.pool).is_none()
-                && t.egress.is_none()
-                && archs.contains(&Arch::Amd64)
-                && self.boat.is_some()
-                && crate::backend::boat::size_for(t.vcpus, t.memory_mib).is_some();
             // On the agents: kvm and arm64 orbs in QEMU, other amd64 orbs in Firecracker.
             let local = |a: Arch| match a {
                 Arch::Amd64 if !t.kvm => OfferingRuntime::Firecracker,
                 _ => OfferingRuntime::Qemu,
             };
-            let mut places: Vec<(OfferingRuntime, Arch)> = Vec::new();
-            for p in &prefer {
-                match p {
-                    Prefer::Local => places.extend(archs.iter().map(|&a| (local(a), a))),
-                    Prefer::Boat if boat => places.push((OfferingRuntime::Boat, Arch::Amd64)),
-                    Prefer::Boat => {}
-                }
-            }
-            if places.is_empty() {
-                return bad(&format!(
-                    "nowhere in prefer can run it (Boat runs no kvm, no arm64, no egress, no \
-                     pool and only {})",
-                    crate::backend::boat::describe_sizes()
-                ));
+            let mut places: Vec<_> = archs.iter().map(|&a| (local(a), a)).collect();
+            let needs = CapabilityRequirements {
+                release_compute_when_paused: true,
+                nested_kvm: match t.kvm {
+                    true => NestedKvmRequirement::GuestDevice,
+                    false => NestedKvmRequirement::NotRequired,
+                },
+                project_snapshots: SnapshotRequirement::NotRequired,
+                arch: Arch::Amd64,
+                egress: t.egress.clone(),
+            };
+            if let Some(b) = &self.boat
+                && b.pool == t.pool.clone().unwrap_or_default()
+                && archs.contains(&Arch::Amd64)
+                && crate::backend::boat::can_run(&needs, t.vcpus, t.memory_mib)
+            {
+                places.push((OfferingRuntime::Boat, Arch::Amd64));
             }
             let id = |i: usize, (r, a): (OfferingRuntime, Arch)| match (i, a) {
                 (0, _) => t.id.clone(),
@@ -659,10 +649,7 @@ impl CoordinatorConfig {
                     },
                     arch,
                     egress: t.egress.clone(),
-                    pool: match runtime {
-                        OfferingRuntime::Boat => None,
-                        _ => t.pool.clone(),
-                    },
+                    pool: t.pool.clone(),
                 });
             }
         }
@@ -758,10 +745,22 @@ impl CoordinatorConfig {
                 }
             }
         }
-        if let Some(b) = &self.boat
-            && (b.capacity.vcpus == 0 || b.capacity.memory_mib == 0)
-        {
-            return inv("boat.capacity must be non-zero".into());
+        if let Some(b) = &self.boat {
+            check_pool(&b.pool, "boat")?;
+            let on_boat = |o: &&OfferingConfig| o.runtime == OfferingRuntime::Boat;
+            for o in self.offerings.iter().filter(on_boat) {
+                if let Some(p) = o.pool.as_ref().filter(|p| **p != b.pool) {
+                    return inv(format!(
+                        "offering {} runs on Boat but is in pool {p}, and Boat in pool {}: no \
+                         orb could start. Write `pool: {}` in the offering, or `pool: {p}` under \
+                         `boat:`",
+                        o.id, b.pool, b.pool
+                    ));
+                }
+            }
+            if b.capacity.vcpus == 0 || b.capacity.memory_mib == 0 {
+                return inv("boat.capacity must be non-zero".into());
+            }
         }
         if let Some(w) = &self.wake {
             if let Some(o) = self.offerings.iter().find(|o| named(&o.pool).is_some()) {
@@ -957,12 +956,12 @@ mod tests {
         boat: { api_key_file: /t/boat, capacity: { vcpus: 8, memory_mib: 16384 } }\n\
         provider: { token_file: /t/p, retired_token_files: [/t/old-a, /t/old-b] }\n";
 
-    /// Each orb type is an offering named after it, placed where `prefer` says first and
-    /// spilling to the rest; kvm runs only in QEMU, Boat only takes its own sizes.
+    /// Each orb type is an offering named after it, on the agents and then on Boat; kvm runs
+    /// only in QEMU, Boat only takes its own sizes.
     #[test]
-    fn v2_orb_types_become_offerings_in_prefer_order() {
+    fn v2_orb_types_become_offerings() {
         let yaml = format!(
-            "{V2}prefer: [boat, local]\norb_types:\n\
+            "{V2}orb_types:\n\
              \x20 - {{ id: small, vcpus: 2, memory_mib: 4096, disk_gib: 20 }}\n\
              \x20 - {{ id: odd, vcpus: 1, memory_mib: 2048, disk_gib: 20 }}\n\
              \x20 - {{ id: kvm, vcpus: 4, memory_mib: 8192, disk_gib: 30, kvm: true }}\n"
@@ -983,8 +982,8 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("small", Boat, vec!["small@firecracker"]),
-                ("small@firecracker", Firecracker, vec![]),
+                ("small", Firecracker, vec!["small@boat"]),
+                ("small@boat", Boat, vec![]),
                 ("odd", Firecracker, vec![]),
                 ("kvm", Qemu, vec![]),
             ]
@@ -1013,14 +1012,6 @@ mod tests {
         let types = "orb_types:\n  - { id: small, vcpus: 2, memory_mib: 4096, disk_gib: 20 }\n";
         let c = load_str(&(V2.replace(line, "") + types)).unwrap();
         assert_eq!((c.providers.len(), c.offerings.is_empty()), (0, false));
-
-        // Default prefer: the agents first, Boat as overflow.
-        let yaml = format!(
-            "{V2}orb_types:\n  - {{ id: small, vcpus: 2, memory_mib: 4096, disk_gib: 20 }}\n"
-        );
-        let c = load_str(&yaml).unwrap();
-        assert_eq!(c.offerings[0].runtime, Firecracker);
-        assert_eq!(c.offerings[0].spill_to, [OfferingId::new("small@boat")]);
     }
 
     /// `arch` lists the architectures a new orb may get, in order: arm64 in QEMU without
@@ -1077,46 +1068,85 @@ mod tests {
         }
     }
 
-    /// An orb type's `pool` holds for every place on the agents, and keeps a named one's orbs
-    /// off Boat. Without it, or with `default`, all is as before.
+    /// An orb type's `pool` holds for all its places; Boat is one only for the types of its
+    /// own pool. Without either, or with `default`, it is for all of them.
     #[test]
     fn v2_orb_type_pools() {
         let small = |more: &str| {
             format!("orb_types:\n  - {{ id: a, vcpus: 2, memory_mib: 4096, disk_gib: 20{more} }}\n")
         };
-        let places = |yaml: &str| -> Vec<(String, Option<String>)> {
-            let c = load_str(&format!("{V2}{yaml}")).unwrap();
+        let places = |yaml: &str| -> Vec<(String, String)> {
+            let c = load_str(yaml).unwrap();
             let all = c.offerings.iter().map(|o| {
-                let pool = o.to_offering().unwrap().pool.map(|p| p.to_string());
+                let pool = o.to_offering().unwrap().pool.to_string();
                 (o.id.to_string(), pool)
             });
             all.collect()
         };
-        let some = |id: &str, pool: &str| (id.to_owned(), Some(pool.to_owned()));
+        let is = |id: &str, pool: &str| (id.to_owned(), pool.to_owned());
+        let boat_in = |pool: &str| V2.replace("boat: {", &format!("boat: {{ pool: {pool},"));
         for own in ["", ", pool: default"] {
-            assert_eq!(
-                places(&small(own)),
-                [some("a", "default"), ("a@boat".into(), None)]
-            );
+            for v2 in [V2, &boat_in("default")] {
+                assert_eq!(
+                    places(&format!("{v2}{}", small(own))),
+                    [is("a", "default"), is("a@boat", "default")]
+                );
+            }
         }
+        let spot = small(", pool: spot, arch: [amd64, arm64]");
+        let on_agents = [is("a", "spot"), is("a@arm64", "spot")];
+        assert_eq!(places(&format!("{V2}{spot}")), on_agents);
         assert_eq!(
-            places(&small(", pool: spot, arch: [amd64, arm64]")),
-            [some("a", "spot"), some("a@arm64", "spot")]
+            places(&format!("{}{}", boat_in("cloud"), small(""))),
+            [is("a", "default")]
         );
+        let all = [&on_agents[..], &[is("a@boat", "spot")]].concat();
+        assert_eq!(places(&format!("{}{spot}", boat_in("spot"))), all);
         let any: Vec<_> = (0..40).map(|i| format!("p{i}")).collect();
         let types = any.iter().map(|p| {
             format!("  - {{ id: t-{p}, vcpus: 2, memory_mib: 4096, disk_gib: 20, pool: {p} }}\n")
         });
-        let got = places(&format!("orb_types:\n{}", types.collect::<String>()));
+        let got = places(&format!("{V2}orb_types:\n{}", types.collect::<String>()));
         assert_eq!(got.len(), 40, "any number of pools, nowhere declared");
 
         for bad in ["\"\"", "Spot", "a b", "-a", "a_b", "\"a\\nb\""] {
             let e = load_str(&format!("{V2}{}", small(&format!(", pool: {bad}")))).unwrap_err();
             assert!(e.contains("offering a") && e.contains("pool"), "{bad}: {e}");
         }
-        let e = load_str(&format!("{V2}prefer: [boat]\n{}", small(", pool: spot"))).unwrap_err();
-        assert!(e.contains("Boat runs") && e.contains("no pool"), "{e}");
-        assert!(load_str(&format!("{V2}prefer: [boat]\n{}", small(""))).is_ok());
+        let e = load_str(&format!("{}{}", boat_in("Spot"), small(""))).unwrap_err();
+        assert!(e.contains("boat: ") && e.contains("pool"), "{e}");
+    }
+
+    /// `prefer` is gone; its refusal says what to write instead, in a v1 file too.
+    #[test]
+    fn prefer_is_refused_with_what_to_write_instead() {
+        for prefer in ["[boat, local]", "[local]", "boat"] {
+            let e = load_str(&format!("{V2}prefer: {prefer}\n")).unwrap_err();
+            assert!(e.contains("prefer is gone") && e.contains("`pool`"), "{e}");
+        }
+    }
+
+    /// A v1 offering on Boat that names another pool than Boat's could start no orb.
+    #[test]
+    fn a_boat_offering_is_in_the_pool_of_boat() {
+        let load = |of_boat: &str, of_offering: &str| {
+            load_str(&format!(
+                "public_url: https://c.example:7443\nboat: {{ api_key_file: /t/boat, capacity: {{ vcpus: 8, memory_mib: 16384 }}{of_boat} }}\n\
+                 offerings:\n  - id: b\n    runtime: boat\n{of_offering}    \
+                 resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 51 }}\n"
+            ))
+        };
+        assert!(load("", "").is_ok());
+        assert!(load("", "    pool: default\n").is_ok());
+        assert!(load(", pool: spot", "    pool: spot\n").is_ok());
+        let e = load("", "    pool: spot\n").unwrap_err();
+        assert!(
+            e.contains("offering b runs on Boat but is in pool spot"),
+            "{e}"
+        );
+        assert!(e.contains("Write `pool: default` in the offering"), "{e}");
+        let e = load(", pool: cloud", "    pool: spot\n").unwrap_err();
+        assert!(e.contains("Write `pool: cloud` in the offering"), "{e}");
     }
 
     /// One wake command cannot tell which pool's hosts are needed.
@@ -1187,36 +1217,23 @@ mod tests {
         let json = serde_json::to_string(&req("open")).unwrap();
         assert!(!json.contains("egress"), "{json}");
 
-        let bad = |egress: &str, prefer: &str, want: &str| {
+        let bad = |egress: &str, want: &str| {
             let yaml = format!(
-                "{V2}{prefer}orb_types:\n  - {{ id: a, vcpus: 2, memory_mib: 4096, disk_gib: 20, \
+                "{V2}orb_types:\n  - {{ id: a, vcpus: 2, memory_mib: 4096, disk_gib: 20, \
                  egress: {egress} }}\n"
             );
             let e = load_str(&yaml).expect_err(egress);
             assert!(e.contains(want), "{egress}: {e}");
         };
-        bad("{ domains: [\"*\"] }", "", "egress.domains");
-        bad("{ domains: [\"*.com\"] }", "", "wildcard");
-        bad("{ domains: [\"*.co.uk\"] }", "", "anyone can have names");
-        bad(
-            "{ domains: [\"*.ts.net\"] }",
-            "",
-            "orb type a: egress.domains",
-        );
-        bad("{ domains: [a.com, A.com] }", "", "twice");
-        bad("{ domains: [a.com], ports: [] }", "", "ports is empty");
-        bad(
-            "{ domains: [a.com], ports: [\"icmp:1\"] }",
-            "",
-            "egress.ports",
-        );
-        bad("{ allow: [\"tcp:169.254.169.254\"] }", "", "link-local");
-        bad("{ domain: [a.com] }", "", "unknown field");
-        bad(
-            "{ domains: [a.com] }",
-            "prefer: [boat]\n",
-            "nowhere in prefer",
-        );
+        bad("{ domains: [\"*\"] }", "egress.domains");
+        bad("{ domains: [\"*.com\"] }", "wildcard");
+        bad("{ domains: [\"*.co.uk\"] }", "anyone can have names");
+        bad("{ domains: [\"*.ts.net\"] }", "orb type a: egress.domains");
+        bad("{ domains: [a.com, A.com] }", "twice");
+        bad("{ domains: [a.com], ports: [] }", "ports is empty");
+        bad("{ domains: [a.com], ports: [\"icmp:1\"] }", "egress.ports");
+        bad("{ allow: [\"tcp:169.254.169.254\"] }", "link-local");
+        bad("{ domain: [a.com] }", "unknown field");
         // `egress: {}` reaches nothing but the proxy, which answers nothing.
         let yaml = format!(
             "{V2}orb_types:\n  - {{ id: a, vcpus: 2, memory_mib: 4096, disk_gib: 20, egress: {{}} }}\n"
@@ -1250,15 +1267,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_refuses_what_it_cannot_place_and_v1_fields() {
-        let only_boat = format!(
-            "{V2}prefer: [boat]\norb_types:\n  - {{ id: kvm, vcpus: 4, memory_mib: 8192, disk_gib: 20, kvm: true }}\n"
-        );
-        assert!(
-            load_str(&only_boat)
-                .unwrap_err()
-                .contains("orb type kvm: nowhere")
-        );
+    fn v2_and_v1_fields_do_not_mix() {
         let mixed = format!(
             "{V2}orb_types:\n  - {{ id: a, vcpus: 2, memory_mib: 4096, disk_gib: 20 }}\n\
              offerings:\n  - {{ id: b, runtime: qemu, resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 20 }} }}\n"

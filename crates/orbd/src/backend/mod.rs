@@ -95,7 +95,7 @@ pub struct PlacementCandidate {
     pub has_project_snapshot: bool,
     /// The location takes new orbs only when no other location of its pool fits them.
     pub overflow: bool,
-    /// The pool it is in; None off the agent fleet.
+    /// The pool it is in; None if that is not known.
     pub pool: Option<PoolId>,
 }
 
@@ -298,6 +298,17 @@ pub struct MoveHost {
     pub restores: bool,
 }
 
+/// A backend that is one place for orbs itself, without agents, as operators see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub pool: PoolId,
+    /// As in its [`PlacementCandidate`]s.
+    pub capacity_pool: String,
+    pub capacity_ceiling: Resources,
+    /// Why it takes no new orbs now, or none of some kind.
+    pub refuses: Vec<String>,
+}
+
 #[async_trait]
 pub trait ComputeBackend: Send + Sync {
     fn id(&self) -> &BackendId;
@@ -354,6 +365,14 @@ pub trait ComputeBackend: Send + Sync {
     /// Set if an operator closed the host at `location`. The one thing that keeps orbs from
     /// it: `candidates` lists it all the same.
     fn closed(&self, _location: &Location) -> Option<Closed> {
+        None
+    }
+
+    /// The pool that the host at `location` is in; None if that is not known.
+    fn pool(&self, location: &Location) -> Option<PoolId>;
+
+    /// None if its orbs live on agents.
+    fn place(&self) -> Option<Place> {
         None
     }
 

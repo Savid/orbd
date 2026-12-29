@@ -1316,6 +1316,11 @@ message ListOrbsResponse {
   // Since when a new coordinator makes no new orbs, as hosts that it does not know may have
   // the threads' orbs (ConfirmHosts); 0: it makes them.
   uint64 hosts_unconfirmed_since_unix_ms = 11;
+  // Backends that are one place for orbs themselves, without agents (`boat`).
+  repeated BackendPlace places = 12;
+  // Orbs that left their thread, given up or deleted, and are not known for sure to be deleted
+  // where they were, off the agents.
+  repeated GivenUpOrb given_up = 13;
 }
 message UnknownOrb {
   string agent_id = 1;
@@ -1329,6 +1334,33 @@ message ProviderDown {
   // The last that it said, or why it did not start.
   string why = 3;
 }
+message GivenUpOrb {
+  string amp_orb_id = 1;
+  string backend_id = 2;
+  // Its id there, if known.
+  string external_id = 3;
+  uint64 since_unix_ms = 4;
+  // Why the last delete failed.
+  string failed = 5;
+}
+
+message BackendPlace {
+  string backend_id = 1;
+  // It is the last place for new orbs of this pool's orb types, after the pool's agents.
+  string pool = 2;
+  Resources capacity = 3;
+  // Held by the orbs that run there.
+  Resources reserved = 4;
+  uint32 orbs = 5;
+  uint32 running_orbs = 6;
+  // Why it takes no new orbs now, or none of some kind.
+  repeated string refuses = 7;
+  // The orb types whose new orbs go there last, and those of its pool whose do not: it cannot
+  // run them.
+  repeated string orb_types = 8;
+  repeated string other_types = 9;
+}
+
 message AgentWakeRoom {
   string agent_id = 1;
   Resources kept = 2;
@@ -1363,8 +1395,12 @@ message DeleteOrbRequest {
   // Delete whatever the orb's state; min_asleep_secs is ignored.
   bool force = 3;
   // With force, for an orb that its agent moved on to another: also while agents
-  // that may have it cannot be asked.
+  // that may have it cannot be asked. Of an orb off the agents: its thread is freed at once,
+  // and orbd goes on trying to delete it.
   bool give_up = 4;
+  // Deletes nothing: the operator says that nothing is left of the given-up orb of this name,
+  // and orbd stops trying to delete it. The other fields are ignored.
+  bool drop_given_up = 5;
 }
 
 message DeleteOrbResponse {

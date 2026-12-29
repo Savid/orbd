@@ -20,18 +20,21 @@ mod executor;
 
 use super::{
     Availability, BackendError, BackendHandle, CancelRequest, CapabilityError, CommandDelivery,
-    ComputeBackend, PlacementCandidate, PlacementRequest, ReconcilePage, ReconcileQuery,
+    ComputeBackend, Place, PlacementCandidate, PlacementRequest, ReconcilePage, ReconcileQuery,
 };
 use crate::config::coordinator::{BOAT_BACKEND, BoatConfig};
+use crate::coordinator::store::RetiredUndeleted;
 use crate::model::{
-    AllocationId, BackendCapabilities, BackendId, BackendScopeId, CapacityModel, CommandKey,
-    DiskReport, ExecutionTarget, IdleCharge, IdleCost, Location, MIB, Resources, ResumeLocality,
-    SleepCapability, SleepingCompute, SnapshotCapability, StateLocation, StateStore, Support,
+    AllocationId, BackendCapabilities, BackendId, BackendProfileId, BackendScopeId,
+    CapabilityRequirements, CommandKey, DiskReport, ExecutionTarget, Location, MIB, OperationId,
+    OrbId, PausePolicy, PoolId, Resources, SleepCapability, SleepingCompute, SnapshotCapability,
+    SpecTemplate, Support,
 };
 use crate::secrets::SecretKey;
 use anyhow::Context;
 use async_trait::async_trait;
 use futures::StreamExt;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -82,11 +85,31 @@ pub fn describe_sizes() -> String {
     all.join(", ")
 }
 
+/// Boat keeps the disk of a stopped sandbox at least this long, and may delete it then.
+pub const DISK_KEPT_DAYS: u64 = 14;
+
+/// Whether orbs that need this can run on Boat, in one of its sizes.
+pub fn can_run(needs: &CapabilityRequirements, vcpus: u32, memory_mib: u64) -> bool {
+    size_for(vcpus, memory_mib).is_some_and(|size| {
+        let spec = SpecTemplate {
+            target: ExecutionTarget::Provider {
+                profile: BackendProfileId::new(size.name),
+            },
+            resources: Resources::default(),
+            requirements: needs.clone(),
+            pause_policy: PausePolicy::DiskOnly,
+        };
+        capabilities().check(&spec).is_empty()
+    })
+}
+
 /// The one capacity pool and scope: the configured Boat account.
 const POOL: &str = "boat";
 
 pub struct BoatBackend {
     id: BackendId,
+    /// The agents' pool it is the last place of.
+    pool: PoolId,
     ceiling: Resources,
     /// Or why it could not be started.
     executor: Result<Arc<executor::Executor>, String>,
@@ -97,11 +120,21 @@ impl BoatBackend {
     /// Boat does not run, not the coordinator with it.
     pub async fn start(
         config: &BoatConfig,
+        idle_orb_ttl_days: u64,
         state_dir: &std::path::Path,
         key: Arc<SecretKey>,
+        cancelled: HashSet<OperationId>,
     ) -> BackendHandle {
+        if !(1..DISK_KEPT_DAYS).contains(&idle_orb_ttl_days) {
+            tracing::warn!(
+                idle_orb_ttl_days,
+                "Boat may delete the disk of a sandbox stopped for {DISK_KEPT_DAYS} days, and its \
+                 orb cannot start again then; set idle_orb_ttl_days below {DISK_KEPT_DAYS} so \
+                 orbd deletes idle Boat orbs first"
+            );
+        }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let executor = Self::executor(config, state_dir, key, tx).await;
+        let executor = Self::executor(config, state_dir, key, &cancelled, tx).await;
         let executor = executor.map_err(|e| {
             let why = format!("{e:#}");
             tracing::error!(
@@ -112,6 +145,7 @@ impl BoatBackend {
         });
         let backend = Arc::new(BoatBackend {
             id: BackendId::new(BOAT_BACKEND),
+            pool: config.pool.clone(),
             ceiling: Resources {
                 vcpus: config.capacity.vcpus,
                 memory_bytes: config.capacity.memory_mib.saturating_mul(MIB),
@@ -130,6 +164,7 @@ impl BoatBackend {
         config: &BoatConfig,
         state_dir: &std::path::Path,
         key: Arc<SecretKey>,
+        cancelled: &HashSet<OperationId>,
         events: tokio::sync::mpsc::UnboundedSender<super::BackendEvent>,
     ) -> anyhow::Result<Arc<executor::Executor>> {
         let api_key = std::fs::read_to_string(&config.api_key_file)
@@ -140,13 +175,13 @@ impl BoatBackend {
         }
         let api = api::Client::new(&config.api_url, api_key.to_owned().into())?;
         let executor = executor::Executor::open(
-            &state_dir.join("boat.sqlite"),
+            &state_dir.join(STORE),
             api,
             key,
             (config.auto_stop_secs > 0).then_some(config.auto_stop_secs),
             events,
         )?;
-        executor.recover().await?;
+        executor.recover(cancelled).await?;
         executor.watch();
         Ok(executor)
     }
@@ -167,6 +202,31 @@ impl BoatBackend {
     }
 }
 
+/// The executor's store, in the coordinator's state directory.
+const STORE: &str = "boat.sqlite";
+
+/// The ids at Boat of the sandboxes of `orbs`, as far as the store can be read and has them.
+pub(crate) fn sandbox_ids(
+    state_dir: &std::path::Path,
+    orbs: &[RetiredUndeleted],
+) -> HashMap<OrbId, String> {
+    let mut ids = HashMap::new();
+    if orbs.is_empty() {
+        return ids;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let Ok(db) = rusqlite::Connection::open_with_flags(state_dir.join(STORE), flags) else {
+        return ids;
+    };
+    for o in orbs {
+        let sql = "SELECT sandbox_id FROM sandboxes WHERE orb_id = ?1 AND sandbox_id IS NOT NULL";
+        if let Ok(id) = db.query_row(sql, [o.id.to_string()], |r| r.get(0)) {
+            ids.insert(o.id, id);
+        }
+    }
+    ids
+}
+
 fn capabilities() -> BackendCapabilities {
     BackendCapabilities {
         arch: Some(crate::model::Arch::Amd64),
@@ -174,20 +234,11 @@ fn capabilities() -> BackendCapabilities {
         sleep: SleepCapability::DiskOnly {
             compute: SleepingCompute::Released,
         },
-        nested_kvm: Support::Supported,
+        // Its machines have /dev/kvm, but orbd gives none to orbs there.
+        nested_kvm: Support::Unsupported,
         // Boat's network is its own.
         egress_policy: Support::Unsupported,
         project_snapshots: SnapshotCapability::Unsupported,
-        capacity: CapacityModel::QuotaLimited,
-        resume_locality: ResumeLocality::BackendManaged,
-        state_location: StateLocation {
-            disk: StateStore::ProviderManaged,
-            sleep_checkpoint: StateStore::None,
-        },
-        idle_cost: IdleCost {
-            compute: IdleCharge::None,
-            storage: IdleCharge::None,
-        },
     }
 }
 
@@ -262,8 +313,25 @@ impl ComputeBackend for BoatBackend {
             }),
             has_project_snapshot: false,
             overflow: false,
-            pool: None,
+            pool: Some(self.pool.clone()),
         }])
+    }
+
+    fn pool(&self, location: &Location) -> Option<PoolId> {
+        self.check_location(location).ok()?;
+        Some(self.pool.clone())
+    }
+
+    fn place(&self) -> Option<Place> {
+        Some(Place {
+            pool: self.pool.clone(),
+            capacity_pool: POOL.into(),
+            capacity_ceiling: self.ceiling,
+            refuses: match &self.executor {
+                Ok(e) => e.refusals(),
+                Err(_) => vec!["it was not started".into()],
+            },
+        })
     }
 
     async fn submit(&self, delivery: CommandDelivery) -> Result<(), BackendError> {

@@ -23,7 +23,7 @@ orb_types:
     disk_gib: 40               # the most it may use; at least 5, the size of Amp's image
 #    kvm: false                # /dev/kvm in the orb, on agents with ORBD_NESTED_KVM=true
 #    arch: amd64               # arm64 for Macs; a list is tried in order: [amd64, arm64]
-#    pool: default             # only hosts with this ORBD_POOL take it
+#    pool: default             # only hosts with this ORBD_POOL take it, and Boat if in it
   # Orbs that reach only these destinations, see docs/security.md. Example:
 #  - id: untrusted-2vcpu-4gb
 #    vcpus: 2
@@ -66,8 +66,7 @@ orb_types:
 #  capacity: { vcpus: 4, memory_mib: 8192 }  # what may run at once: your spending limit
 #  auto_stop_secs: 86400                     # the default; 0: never. The free trial needs 7200
 #  api_url: https://boat.dev/api/v1
-# Where new orbs go, in this order. Only together with `boat:`.
-#prefer: [local, boat]
+#  pool: default                             # after its hosts, orb types of this pool go there
 
 # Starts your hosts when an orb needs one, and stops them when none runs. One command for
 # all hosts, so not with pools. Program and arguments, no shell. Off by default. Example:

@@ -245,8 +245,8 @@ impl Db {
     }
 
     /// Opens a database with its own schema (backend-private stores, e.g. Boat's).
-    pub(crate) fn open_with(path: &Path, schema: &str, version: i64) -> Result<Self> {
-        Self::open_and(path, schema, version, "")
+    pub(crate) fn open_with(path: &Path, schema: &str, version: i64, always: &str) -> Result<Self> {
+        Self::open_and(path, schema, version, always)
     }
 
     /// `always`: run at every open, after the schema exists.
@@ -260,7 +260,7 @@ impl Db {
         migrate(&mut conn, path, schema, version)?;
         let tx = conn.transaction()?;
         tx.execute_batch(always)?;
-        if !always.is_empty() && tx.prepare("SELECT generation FROM moves").is_err() {
+        if always == MOVES && tx.prepare("SELECT generation FROM moves").is_err() {
             tx.execute_batch("ALTER TABLE moves ADD COLUMN generation INTEGER")?;
         }
         tx.commit()?;

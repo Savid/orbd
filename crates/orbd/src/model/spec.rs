@@ -170,10 +170,10 @@ pub struct Offering {
     /// An orb lives where it was placed: a spilled orb resumes on the spill target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spill_to: Vec<OfferingId>,
-    /// The agents that take its new orbs; None off the fleet. Not part of an orb: one that
-    /// exists belongs to the pool of the agent it is on, whatever its type says now.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pool: Option<super::PoolId>,
+    /// Whose hosts take its new orbs. Not part of an orb: one that exists belongs to the pool
+    /// of the host it is on, whatever its type says now.
+    #[serde(default)]
+    pub pool: super::PoolId,
 }
 
 /// How a new orb's disk is created. Resolved once, before first execution.

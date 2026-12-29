@@ -203,7 +203,10 @@ impl OrbType {
                 let spec = place.to_offering()?.spec;
                 match spec.target {
                     ExecutionTarget::Fleet { .. } => t.places.push(spec),
-                    ExecutionTarget::Provider { .. } => t.elsewhere = true,
+                    ExecutionTarget::Provider { .. } => {
+                        let there = config.boat.as_ref().map(|b| &b.pool);
+                        t.elsewhere |= there == Some(&place.pool.clone().unwrap_or_default());
+                    }
                 }
             }
             if !t.places.is_empty() {
@@ -1100,6 +1103,11 @@ impl ComputeBackend for FleetBackend {
     fn closed(&self, location: &Location) -> Option<super::Closed> {
         let agent = self.inner.agent_of(location).ok()?;
         self.inner.lock().agents.get(&agent)?.closed
+    }
+
+    fn pool(&self, location: &Location) -> Option<PoolId> {
+        let agent = self.inner.agent_of(location).ok()?;
+        self.inner.lock().agents.get(&agent)?.pool()
     }
 
     fn move_host(&self, location: &Location, target: &ExecutionTarget) -> Option<super::MoveHost> {

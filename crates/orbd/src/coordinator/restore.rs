@@ -351,7 +351,7 @@ impl Core {
             let source = backend.move_host(&orb.location, runtime);
             let source = source.and_then(|h| h.pool).or_else(|| {
                 let offering = self.offerings.get(&orb.offering_id)?;
-                offering.pool.clone()
+                Some(offering.pool.clone())
             });
             if host.pool.is_none() || host.pool != source {
                 let from = name(&orb.location);

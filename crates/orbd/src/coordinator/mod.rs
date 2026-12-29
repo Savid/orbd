@@ -154,7 +154,14 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     .context("starting agent fleet")?;
     let mut handles = vec![handle];
     if let Some(boat) = &config.boat {
-        handles.push(crate::backend::boat::BoatBackend::start(boat, &state_dir, key.clone()).await);
+        let boat = crate::backend::boat::BoatBackend::start(
+            boat,
+            config.idle_orb_ttl_days,
+            &state_dir,
+            key.clone(),
+            db.call(|c| store::cancelled(c)).await?,
+        );
+        handles.push(boat.await);
     }
     for BackendHandle {
         backend,
@@ -207,21 +214,14 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         wake_room_orbs = config.wake_room_orbs,
         "placement policy"
     );
-    if config.boat.is_some() && !(1..14).contains(&config.idle_orb_ttl_days) {
-        tracing::warn!(
-            idle_orb_ttl_days = config.idle_orb_ttl_days,
-            "Boat may delete the disk of a sandbox stopped for 14 days, and its orb cannot \
-             start again then; set idle_orb_ttl_days below 14 so orbd deletes idle Boat \
-             orbs first"
-        );
-    }
     let live = db.call(|c| store::live_orbs_created(c)).await?;
     for (backend, orbs) in on_missing_backends(&live, |b| backends.contains_key(b)) {
         tracing::error!(
             orbs = %orbs.join(", "),
             "{} orbs live on {backend}, which is not configured: they can neither wake, pause \
              nor be deleted, and what runs there goes on. Put its section (`{backend}:`) \
-             back, at least until they are deleted",
+             back until they are deleted; `orbd orb delete --force --give-up` frees a thread \
+             of its orb before that",
             orbs.len()
         );
     }
@@ -275,6 +275,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         moves,
         unknown,
         backups: admin.backups(),
+        state_dir: state_dir.clone(),
     });
     // The admin socket first: once the dispatch socket exists, both accept.
     let admin = serve_unix(
