@@ -113,6 +113,15 @@ fn move_bg(c: &Cluster, to: &str) -> std::thread::JoinHandle<Job> {
     })
 }
 
+/// Waits for a move's job to end well and the orb to be at its new host. A job also ends
+/// well when that takes more than 10 s: the move goes on by itself.
+fn finish(c: &Cluster, job: std::thread::JoinHandle<Job>, what: &str) {
+    assert_ok(&job.join().unwrap(), what);
+    wait_until(Duration::from_secs(45), "the orb at its new host", || {
+        moves(c).iter().all(|(_, phase)| phase != "committed")
+    });
+}
+
 /// The agents that have the orb `id`, as their runtimes see it.
 fn holders(c: &Cluster, id: OrbId) -> Vec<&'static str> {
     [A, B]

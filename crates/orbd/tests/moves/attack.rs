@@ -248,7 +248,7 @@ fn z2_a_cancel_overtaken_by_locate_is_answered() {
     let job = move_bg(&c, B);
     wait_phase(&c, "committed");
     c.kill_agent(A);
-    assert_ok(&job.join().unwrap(), "move");
+    finish(&c, job, "move");
     c.wait_connected(1);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
     c.kill_agent(B);

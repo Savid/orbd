@@ -8,7 +8,7 @@ use orbd::model::OrbId;
 use orbd::runtime::fake::{FakeOrbState, load_orb_state};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
 pub const OFFERING: &str = "fake-2vcpu-2gb";
 pub const TOKEN: &str = "orb-token-value-that-must-never-be-logged";
 
-/// A port no other cluster of this process was given, free when it was handed out. Taken
-/// from below the ephemeral ranges (Linux 32768-60999, macOS 49152-65535): a port that
+/// A TCP port no other cluster has, of this test process or another, while the socket is
+/// held: it has the UDP port of the same number, which nothing else here uses. Taken from
+/// below the ephemeral ranges (Linux 32768-60999, macOS 49152-65535): a port that
 /// `bind(:0)` handed out and released can be any outbound connection's before the
 /// coordinator binds it ("Address already in use").
-fn free_port() -> u16 {
+fn free_port() -> (u16, UdpSocket) {
     use std::sync::atomic::{AtomicU32, Ordering};
     const FIRST: u32 = 20000;
     const PORTS: u32 = 12000;
@@ -34,8 +35,11 @@ fn free_port() -> u16 {
     );
     loop {
         let port = (FIRST + NEXT.fetch_add(1, Ordering::Relaxed) % PORTS) as u16;
+        let Ok(held) = UdpSocket::bind(("127.0.0.1", port)) else {
+            continue;
+        };
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+            return (port, held);
         }
     }
 }
@@ -49,8 +53,13 @@ pub struct Cluster {
     pub dir: tempfile::TempDir,
     control_port: u16,
     metrics_port: u16,
+    _ports_held: [UdpSocket; 2],
     coordinator: Option<Child>,
     agents: BTreeMap<String, Option<Child>>,
+    /// Where the log of each agent's process, and of the coordinator's, begins in its
+    /// file, to which all of them append.
+    agent_log_from: BTreeMap<String, u64>,
+    coordinator_log_from: u64,
     /// Each agent's join token, passed on every start like a container's ORBD_JOIN.
     tokens: BTreeMap<String, String>,
     agent_orbs: u64,
@@ -108,8 +117,8 @@ impl Cluster {
         };
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let control_port = free_port();
-        let metrics_port = free_port();
+        let (control_port, control_held) = free_port();
+        let (metrics_port, metrics_held) = free_port();
         write(
             &root.join("coordinator.yaml"),
             format!(
@@ -118,7 +127,7 @@ extra_urls: [https://127.0.0.1:{control_port}]
 listen: 127.0.0.1:{control_port}
 state_dir: {root}/coordinator
 metrics_listen: 127.0.0.1:{metrics_port}
-heartbeat_interval_ms: 300
+heartbeat_interval_ms: 1000
 running_orb_disk_headroom_gib: 1
 offerings:
   - id: {offering}
@@ -134,8 +143,11 @@ offerings:
             dir,
             control_port,
             metrics_port,
+            _ports_held: [control_held, metrics_held],
             coordinator: None,
             agents: agent_ids.iter().map(|a| (a.to_string(), None)).collect(),
+            agent_log_from: BTreeMap::new(),
+            coordinator_log_from: 0,
             tokens: BTreeMap::new(),
             agent_orbs,
             offering,
@@ -220,6 +232,7 @@ offerings:
         };
         cmd.args(args)
             .env("RUST_LOG", "info,orbd=debug")
+            .env("NO_COLOR", "1")
             .env("FAILPOINTS", failpoints)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -234,14 +247,19 @@ offerings:
 
     pub fn start_coordinator(&mut self, failpoints: &str) {
         let cfg = self.coordinator_config();
+        self.coordinator_log_from = self.log_len("coordinator.log");
         let child = self.spawn_orbd(
             &["coordinator", "--config", &cfg],
             "coordinator.log",
             failpoints,
         );
-        self.coordinator = Some(child);
         let sock = self.dispatch_socket();
-        wait_until(Duration::from_secs(20), "dispatch socket", || sock.exists());
+        let child = self.coordinator.insert(child);
+        // Not that the file exists: a killed one leaves its own. A crash point may end it first.
+        wait_until(Duration::from_secs(20), "dispatch socket", || {
+            std::os::unix::net::UnixStream::connect(&sock).is_ok()
+                || child.try_wait().unwrap().is_some()
+        });
     }
 
     /// Runs an admin command (`join-token`, `agent list|remove`) against the coordinator.
@@ -307,6 +325,7 @@ offerings:
             .env("ORBD_CAPACITY_VCPUS", (2 * n).to_string())
             .env("ORBD_CAPACITY_MEMORY_MIB", (2048 * n).to_string())
             .env("RUST_LOG", "info,orbd=debug")
+            .env("NO_COLOR", "1")
             .env("FAILPOINTS", failpoints)
             .envs(self.agent_env.iter().cloned())
             .stdin(Stdio::null())
@@ -321,23 +340,24 @@ offerings:
             let token = self.join_token(id);
             self.tokens.insert(id.to_string(), token);
         }
-        let child = self
-            .agent_command(id, &self.tokens[id], failpoints)
-            .spawn()
-            .unwrap();
-        self.agents.insert(id.to_string(), Some(child));
+        let cmd = self.agent_command(id, &self.tokens[id], failpoints);
+        self.run_agent(id, cmd);
+    }
+
+    fn run_agent(&mut self, id: &str, mut cmd: Command) {
+        let from = self.log_len(&format!("agent-{id}.log"));
+        self.agent_log_from.insert(id.to_string(), from);
+        self.agents
+            .insert(id.to_string(), Some(cmd.spawn().unwrap()));
     }
 
     /// Starts agent `id` (minting its token) with extra environment on top of `agent_env`.
     pub fn start_agent_with_env(&mut self, id: &str, env: &[(&str, &str)]) {
         let token = self.join_token(id);
         self.tokens.insert(id.to_string(), token.clone());
-        let child = self
-            .agent_command(id, &token, "")
-            .envs(env.iter().map(|(k, v)| (k.to_string(), v.to_string())))
-            .spawn()
-            .unwrap();
-        self.agents.insert(id.to_string(), Some(child));
+        let mut cmd = self.agent_command(id, &token, "");
+        cmd.envs(env.iter().copied());
+        self.run_agent(id, cmd);
     }
 
     /// Starts agent `id` (minting its token) with `failpoints` and extra environment on
@@ -345,12 +365,9 @@ offerings:
     pub fn start_agent_with(&mut self, id: &str, failpoints: &str, env: &[(&str, &str)]) {
         let token = self.join_token(id);
         self.tokens.insert(id.to_string(), token.clone());
-        let child = self
-            .agent_command(id, &token, failpoints)
-            .envs(env.iter().map(|(k, v)| (k.to_string(), v.to_string())))
-            .spawn()
-            .unwrap();
-        self.agents.insert(id.to_string(), Some(child));
+        let mut cmd = self.agent_command(id, &token, failpoints);
+        cmd.envs(env.iter().copied());
+        self.run_agent(id, cmd);
     }
 
     /// Starts agent `id` as `wrap` makes of its usual command, e.g. in namespaces of its own.
@@ -370,13 +387,10 @@ offerings:
             .append(true)
             .open(self.root().join(format!("agent-{id}.log")))
             .unwrap();
-        let child = cmd
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        self.agents.insert(id.to_string(), Some(child));
+            .stderr(log);
+        self.run_agent(id, cmd);
     }
 
     /// Starts an agent that is not part of the initial cluster, with a given token.
@@ -394,15 +408,6 @@ offerings:
             self.start_agent(a, "");
         }
         self.wait_connected(ids.len());
-        wait_until(
-            Duration::from_secs(20),
-            "agents reported their disks",
-            || {
-                let m = self.metrics().unwrap_or_default();
-                ids.iter()
-                    .all(|a| m.contains(&format!("orbd_agent_disk_free_bytes{{agent=\"{a}\"}}")))
-            },
-        );
     }
 
     /// The pid of agent `id`, if it runs.
@@ -503,24 +508,61 @@ offerings:
             .map(|v| v as u64)
     }
 
-    /// Waits until `n` agents are connected and have each sent a heartbeat: placement
-    /// refuses an agent whose disk it has not heard about yet.
+    /// Waits until `n` agents are connected, each with a session of its process that runs
+    /// now, and have each sent a heartbeat: placement refuses an agent whose disk it has
+    /// not heard about yet.
     pub fn wait_connected(&self, n: usize) {
         wait_until(Duration::from_secs(20), "agents connected", || {
-            let Some(m) = self.metrics() else {
-                return false;
-            };
-            let connected = m
-                .lines()
-                .find(|l| l.starts_with("orbd_fleet_connected_agents"))
-                .and_then(|l| l.split_whitespace().last())
-                .and_then(|v| v.parse::<f64>().ok());
-            let reported = m
-                .lines()
-                .filter(|l| l.starts_with("orbd_agent_disk_free_bytes{"))
-                .count();
-            connected == Some(n as f64) && reported >= n
+            let sessions = self.sessions();
+            // The coordinator notices late that an agent was killed.
+            let live = sessions.iter().all(|(agent, id)| self.opened(agent, id));
+            let m = self.metrics().unwrap_or_default();
+            let reported = |a| m.contains(&format!("orbd_agent_disk_free_bytes{{agent=\"{a}\"}}"));
+            let connected = sessions.len() == n && self.connected_agents() == Some(n as u64);
+            connected && live && sessions.keys().all(reported)
         });
+    }
+
+    /// The open sessions, by agent, as the coordinator that runs now logged them.
+    fn sessions(&self) -> BTreeMap<String, String> {
+        let mut open = BTreeMap::new();
+        for l in self
+            .log_since("coordinator.log", self.coordinator_log_from)
+            .lines()
+        {
+            let field = |name: &str| {
+                let v = l.split(name).nth(1)?;
+                v.split_whitespace().next().map(str::to_owned)
+            };
+            if let Some(agent) = field("agent session opened agent=") {
+                open.insert(agent, field(" session=").unwrap());
+            } else if let Some(agent) =
+                field("agent session ended agent=").or_else(|| field("agent removed agent="))
+            {
+                open.remove(&agent);
+            }
+        }
+        open
+    }
+
+    /// Whether the process of `agent` that runs now has the session `id`.
+    fn opened(&self, agent: &str, id: &str) -> bool {
+        let runs = self.agents.get(agent).is_some_and(|a| a.is_some());
+        let from = self.agent_log_from.get(agent).copied().unwrap_or(0);
+        // Some tests have the agent log JSON.
+        runs && self
+            .log_since(&format!("agent-{agent}.log"), from)
+            .lines()
+            .any(|l| l.contains("control session established") && l.contains(id))
+    }
+
+    fn log_len(&self, file: &str) -> u64 {
+        std::fs::metadata(self.root().join(file)).map_or(0, |m| m.len())
+    }
+
+    fn log_since(&self, file: &str, from: u64) -> String {
+        let all = std::fs::read(self.root().join(file)).unwrap_or_default();
+        String::from_utf8_lossy(all.get(from as usize..).unwrap_or_default()).into_owned()
     }
 
     fn dispatch_cmd(&self, op: &str, orb: &str, extra: &[(&str, &str)]) -> Command {

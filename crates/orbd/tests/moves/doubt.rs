@@ -11,7 +11,7 @@ fn moved_while_a_is_away() -> (Cluster, OrbId) {
     let job = move_bg(&c, B);
     wait_phase(&c, "committed");
     c.kill_agent(A);
-    assert_ok(&job.join().unwrap(), "move");
+    finish(&c, job, "move");
     c.wait_connected(1);
     assert_eq!(moves(&c)[0].1, "releasing");
     (c, id)
@@ -192,7 +192,7 @@ fn a_known_orb_gets_no_empty_disk() {
     let job = move_bg(&c, B);
     wait_phase(&c, "committed");
     c.kill_agent(A);
-    assert_ok(&job.join().unwrap(), "move");
+    finish(&c, job, "move");
     c.wait_connected(1);
     c.kill_agent(B);
     restore(&c, B, &old);
@@ -283,7 +283,7 @@ fn an_old_coordinator_never_takes_the_old_copy_by_itself() {
             old = Some(backup(&c, "coordinator"));
         }
         c.kill_agent(A);
-        assert_ok(&job.join().unwrap(), "move");
+        finish(&c, job, "move");
         c.wait_connected(1);
         let old = old.unwrap_or_else(|| backup(&c, "coordinator"));
         assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
@@ -327,7 +327,7 @@ fn a_target_that_does_not_know_the_move_is_not_the_last_word() {
         if *then == "wiped" {
             c.kill_agent(A);
         }
-        assert_ok(&job.join().unwrap(), "to B");
+        finish(&c, job, "to B");
         if *then == "came back" {
             settle(&c, "to B");
             move_orb(&c, A);
@@ -371,7 +371,7 @@ fn files_without_records_are_kept_and_said() {
         let old = backup(&c, "coordinator");
         wait_phase(&c, "committed");
         c.kill_agent(A);
-        assert_ok(&job.join().unwrap(), "move");
+        finish(&c, job, "move");
         c.wait_connected(1);
         assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
         write_work(&c, B, id);
@@ -440,6 +440,7 @@ fn an_orb_on_its_way_back_is_not_deleted() {
     assert_ok(&move_to(&c, B, &[]), "move");
     settle(&c, "moved");
     c.kill_agent(B);
+    c.wait_connected(1);
     c.start_agent(B, "agent::move::part_ms=return(1000)");
     c.wait_connected(2);
     let job = move_bg(&c, A);

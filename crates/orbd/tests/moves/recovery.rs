@@ -153,7 +153,7 @@ fn a_restored_coordinator_does_not_use_the_old_copy() {
         let job = move_bg(&c, B);
         wait_phase(&c, "committed");
         c.kill_agent(A);
-        assert_ok(&job.join().unwrap(), "move");
+        finish(&c, job, "move");
         c.wait_connected(1);
         assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");
         write_work(&c, B, id);
@@ -311,7 +311,7 @@ fn the_last_copy_outlives_a_removed_target() {
         let job = move_bg(&c, B);
         wait_phase(&c, "committed");
         c.kill_agent(A);
-        assert_ok(&job.join().unwrap(), "move");
+        finish(&c, job, "move");
         c.wait_connected(1);
         if *used {
             assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on B");

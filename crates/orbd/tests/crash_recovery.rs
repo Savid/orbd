@@ -532,12 +532,15 @@ fn a_forced_delete_does_not_reach_the_orb_that_replaced_its_own() {
 fn a_spawn_wakes_the_host_to_delete_the_old_orb_first() {
     let mut c = Cluster::new(&["agent-a"], 2);
     let log = c.root().join("hooks.log");
+    // Not before the test is there: with no agent yet, the coordinator counts as idle too.
+    let ready = c.root().join("ready");
     let config = c.root().join("coordinator.yaml");
     let mut yaml = std::fs::read_to_string(&config).unwrap();
     yaml += &format!(
         "wake:\n  command: [sh, -c, \"echo wake >> {log}\"]\n  timeout_secs: 60\n  \
-         sleep_command: [sh, -c, \"echo sleep >> {log}\"]\n  sleep_after_idle_secs: 2\n",
-        log = log.display()
+         sleep_command: [sh, -c, \"test -e {ready} && echo sleep >> {log}\"]\n  sleep_after_idle_secs: 2\n",
+        log = log.display(),
+        ready = ready.display()
     );
     std::fs::write(&config, yaml).unwrap();
     let hooks = |want: &str| {
@@ -552,6 +555,7 @@ fn a_spawn_wakes_the_host_to_delete_the_old_orb_first() {
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     let old = c.orb_id("amp-1");
     assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "delete fails");
+    std::fs::write(&ready, "").unwrap();
     hooks("sleep\n");
 
     let job = c.dispatch_bg("spawn", "amp-1", &[]);
