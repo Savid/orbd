@@ -2,6 +2,7 @@
 //! `join_tokens`). The database is the source of truth; the backend keeps a cache of
 //! `agents` in its in-memory state, updated only after a commit.
 
+use crate::backend::Closed;
 use crate::coordinator::removal::{self, Abilities, Ties};
 use crate::model::{Location, unix_ms_now};
 use crate::pki::{self, Ca};
@@ -15,12 +16,14 @@ pub struct AgentRow {
     pub cert_not_after_ms: u64,
     pub enrolled_ms: u64,
     pub removed: bool,
+    pub closed: Option<Closed>,
 }
 
 pub fn load(c: &Connection) -> Result<Vec<AgentRow>> {
     let mut st = c.prepare(
-        "SELECT id, key_sha256, cert_not_after_ms, enrolled_ms, removed_ms IS NOT NULL
-         FROM agents",
+        "SELECT id, key_sha256, cert_not_after_ms, enrolled_ms, removed_ms IS NOT NULL,
+                since_ms
+         FROM agents LEFT JOIN closed_agents ON agent_id = id",
     )?;
     let rows = st.query_map([], |r| {
         Ok(AgentRow {
@@ -29,6 +32,9 @@ pub fn load(c: &Connection) -> Result<Vec<AgentRow>> {
             cert_not_after_ms: r.get::<_, i64>(2)? as u64,
             enrolled_ms: r.get::<_, i64>(3)? as u64,
             removed: r.get(4)?,
+            closed: r.get::<_, Option<i64>>(5)?.map(|ms| Closed {
+                since_ms: ms as u64,
+            }),
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -151,6 +157,7 @@ pub fn redeem(
             cert_not_after_ms: info.not_after_ms,
             enrolled_ms: now,
             removed: false,
+            closed: None,
         },
         cert_der,
         new: true,
@@ -182,6 +189,33 @@ pub fn is_removed(c: &Connection, agent_id: &str) -> Result<bool> {
     Ok(c.prepare_cached(sql)?.exists([agent_id])?)
 }
 
+/// Closes an agent to new orbs. One that is closed stays so since when it was. None: there is no
+/// such agent, or no more.
+pub fn close(c: &Connection, agent_id: &str) -> Result<Option<Closed>> {
+    if !registered(c, agent_id)? || is_removed(c, agent_id)? {
+        return Ok(None);
+    }
+    let since: i64 = c.query_row(
+        "INSERT INTO closed_agents (agent_id, since_ms) VALUES (?1, ?2)
+         ON CONFLICT (agent_id) DO UPDATE SET since_ms = since_ms
+         RETURNING since_ms",
+        params![agent_id, unix_ms_now() as i64],
+        |r| r.get(0),
+    )?;
+    Ok(Some(Closed {
+        since_ms: since as u64,
+    }))
+}
+
+/// Whether it was closed. None: there is no such agent, or no more.
+pub fn open(c: &Connection, agent_id: &str) -> Result<Option<bool>> {
+    if !registered(c, agent_id)? || is_removed(c, agent_id)? {
+        return Ok(None);
+    }
+    let n = c.execute("DELETE FROM closed_agents WHERE agent_id = ?1", [agent_id])?;
+    Ok(Some(n > 0))
+}
+
 pub enum Removal {
     /// Neither an agent nor a token exists for the id.
     Unknown,
@@ -203,7 +237,7 @@ pub fn remove(
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let ties = match is_removed(&tx, agent_id)? {
         true => Ties::default(),
-        false => removal::ties(&tx, at, can)?,
+        false => removal::ties(&tx, at, can, true)?,
     };
     if !force && (!ties.held.is_empty() || ties.unknown.is_some()) {
         return Ok(Removal::Refused(ties));
@@ -212,6 +246,7 @@ pub fn remove(
         "UPDATE agents SET removed_ms = ?2 WHERE id = ?1 AND removed_ms IS NULL",
         params![agent_id, now],
     )?;
+    tx.execute("DELETE FROM closed_agents WHERE agent_id = ?1", [agent_id])?;
     let tokens = tx.execute(
         "UPDATE join_tokens SET revoked_ms = ?2
          WHERE agent_id = ?1 AND redeemed_ms IS NULL AND revoked_ms IS NULL",

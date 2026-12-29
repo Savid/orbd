@@ -145,3 +145,42 @@ fn hook_timeout_is_configurable() {
     });
     assert_eq!(hooks(&log), "", "the command was killed before it finished");
 }
+
+/// No wake command helps a new orb while every agent that can run it is connected and closed: it
+/// is refused at once. With one away it is tried, and `orbd status` says why it was in vain.
+#[test]
+fn a_new_orb_wakes_no_agent_if_all_are_there_and_closed() {
+    let mut c = Cluster::new(&["agent-a", "agent-b", "arm"], 2);
+    let log = with_wake(&c, "  timeout_secs: 2\n", false);
+    let arm = "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n    \
+               disk: { free_gib: 1000, total_gib: 2000 }\n";
+    c.set_agent_yaml("arm", arm);
+    c.start_coordinator("");
+    c.start_agent("agent-a", "");
+    c.start_agent("arm", "");
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-old", &[]), "amp-old");
+    assert_ok(&c.dispatch("pause", "amp-old", &[]), "pause");
+    assert_ok(&c.admin(&["agent", "close", "agent-a"]), "close");
+    let ask = ". Ask the operator of these agents (`orbd status` says what to do)";
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_eq!((j.code, hooks(&log).as_str()), (75, ""), "{}", j.stderr);
+    for part in ["agent-a is closed since", ask] {
+        assert!(j.stderr.contains(part), "{part}: {}", j.stderr);
+    }
+    assert!(!j.stderr.contains("wake command"), "{}", j.stderr);
+    // One that is there wakes as ever.
+    assert_ok(&c.dispatch("spawn", "amp-old", &[]), "amp-old");
+
+    c.start_agent("agent-b", "");
+    c.wait_connected(3);
+    assert_ok(&c.admin(&["agent", "close", "agent-b"]), "close");
+    c.terminate_agent("agent-b", Duration::from_secs(30));
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_eq!((j.code, hooks(&log).as_str()), (75, "wake\n"));
+    let end = format!("no agent connected within 2s of the wake command{ask}");
+    for part in ["agent-a is closed since", &end] {
+        assert!(j.stderr.contains(part), "{part}: {}", j.stderr);
+    }
+    assert_eq!(c.admin(&["status", "--check"]).code, 6);
+}

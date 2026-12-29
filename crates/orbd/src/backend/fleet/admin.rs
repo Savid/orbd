@@ -22,6 +22,12 @@ impl AdminService {
     }
 }
 
+fn no_agent(id: &AgentId) -> Status {
+    Status::not_found(format!(
+        "no agent {id} (`orbd agent list` lists them; a removed one stays so)"
+    ))
+}
+
 fn internal(e: anyhow::Error) -> Status {
     tracing::error!(error = %format!("{e:#}"), "admin request failed");
     Status::internal(format!("{e:#}"))
@@ -111,6 +117,7 @@ impl Admin for AdminService {
                     heard: s.heard(),
                     missing_start: s.missing_start,
                     pool: s.pool().map(|p| p.to_string()).unwrap_or_default(),
+                    closed_since_unix_ms: s.closed.map_or(0, |c| c.since_ms),
                 }
             })
             .collect();
@@ -170,6 +177,34 @@ impl Admin for AdminService {
         }))
     }
 
+    async fn close_agent(
+        &self,
+        request: Request<pb::CloseAgentRequest>,
+    ) -> Result<Response<pb::CloseAgentResponse>, Status> {
+        let id = AgentId::new(request.into_inner().agent_id);
+        let done = self.0.close(&id).await.map_err(internal)?;
+        let (closed, ties) = done.ok_or_else(|| no_agent(&id))?;
+        Ok(Response::new(pb::CloseAgentResponse {
+            since_unix_ms: closed.since_ms,
+            held: ties.held,
+            moves: ties.others,
+            unknown: ties.unknown.unwrap_or_default(),
+        }))
+    }
+
+    async fn open_agent(
+        &self,
+        request: Request<pb::OpenAgentRequest>,
+    ) -> Result<Response<pb::OpenAgentResponse>, Status> {
+        let id = AgentId::new(request.into_inner().agent_id);
+        let was = self.0.open(&id).await.map_err(internal)?;
+        let (was_closed, connected) = was.ok_or_else(|| no_agent(&id))?;
+        Ok(Response::new(pb::OpenAgentResponse {
+            was_closed,
+            connected,
+        }))
+    }
+
     async fn remove_agent(
         &self,
         request: Request<pb::RemoveAgentRequest>,
@@ -182,7 +217,10 @@ impl Admin for AdminService {
             ))),
             Removal::Refused(t) => {
                 let first = match t.held.is_empty() {
-                    true => "Connect it first (all agents, if the database is from a backup)",
+                    true => {
+                        "Connect it first (all agents, if the database is from a backup), and try again a \
+                             moment later"
+                    }
                     false => "Move or delete them first",
                 };
                 Err(Status::failed_precondition(format!(
@@ -222,7 +260,7 @@ fn status(s: Status) -> anyhow::Error {
     anyhow::anyhow!("{}", s.message())
 }
 
-/// What removing an agent costs, a line for each orb, and what is not known.
+/// What removing an agent costs, or would, a line for each orb, and what is not known.
 fn lines(t: &crate::coordinator::removal::Ties) -> Vec<String> {
     let unknown = t.unknown.iter();
     let unknown = unknown.map(|why| format!("not known: whether it has other orbs; {why}"));

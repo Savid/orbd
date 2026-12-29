@@ -37,6 +37,8 @@ struct World {
     coordinator: Option<PathBuf>,
     agents: [Option<AgentBackup>; 2],
     up: [bool; 2],
+    /// The moves that had begun to an agent when it was closed.
+    closed: [Option<Vec<String>>; 2],
     log: Vec<String>,
 }
 
@@ -82,8 +84,71 @@ impl World {
         holders(&self.c, self.id).contains(&agent) && self.value(agent) == Some(self.written)
     }
 
+    /// The moves to `agent`, as the coordinator's database has them.
+    fn moves_to(&self, agent: usize) -> Vec<String> {
+        let db = rusqlite::Connection::open(super::recovery::db_of(&self.c, "coordinator"));
+        let db = db.unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let mut st = db
+            .prepare("SELECT id FROM moves WHERE target_json LIKE '%' || ?1 || '%'")
+            .unwrap();
+        let ids = st.query_map([AGENTS[agent]], |r| r.get(0)).unwrap();
+        ids.collect::<Result<_, _>>().unwrap()
+    }
+
+    /// Closes an open agent, and opens a closed one.
+    fn close_or_open(&mut self, agent: usize) -> String {
+        let op = if self.closed[agent].is_some() {
+            "open"
+        } else {
+            "close"
+        };
+        let name = AGENTS[agent];
+        // It may just be starting, or a failpoint may have ended it.
+        for _ in 0..200 {
+            self.restart_crashed();
+            let j = self.c.admin(&["agent", op, name]);
+            if j.code == 0 {
+                self.see_closed(&[agent]);
+                assert_eq!(self.closed[agent].is_some(), op == "close");
+                return format!("{op} {name}");
+            }
+            // 1: it ended meanwhile, and may have saved that.
+            let unknown = j.code == 1 && j.stderr.contains("it is not known whether");
+            assert!(
+                j.code == 5 || unknown,
+                "{op} {name}: {} {}",
+                j.code,
+                j.stderr
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("{op} {name}: the coordinator is not there");
+    }
+
+    /// Which of `agents` are closed now, by the coordinator's database.
+    fn see_closed(&mut self, agents: &[usize]) {
+        let db = super::recovery::db_of(&self.c, "coordinator");
+        let db = rusqlite::Connection::open(db).unwrap();
+        for &i in agents {
+            let sql = "SELECT count(*) FROM closed_agents WHERE agent_id = ?1";
+            let n: u32 = db.query_row(sql, [AGENTS[i]], |r| r.get(0)).unwrap();
+            self.closed[i] = (n > 0).then(|| self.moves_to(i));
+        }
+    }
+
     /// What must hold at any time.
     fn check(&self, after: &str) {
+        for (i, a) in AGENTS.iter().enumerate() {
+            let Some(before) = &self.closed[i] else {
+                continue;
+            };
+            assert!(
+                self.moves_to(i).iter().all(|m| before.contains(m)),
+                "{after}: a move began to {a}, which is closed\n{}",
+                self.log.join("\n")
+            );
+        }
         let r = running(&self.c, self.id);
         assert!(
             r.len() < 2,
@@ -205,6 +270,7 @@ impl World {
                 let old = self.coordinator.clone().filter(|_| self.r.below(3) > 0);
                 if let Some(old) = &old {
                     restore(&self.c, "coordinator", old);
+                    self.see_closed(&[0, 1]);
                 }
                 let points = self.r.of(&COORDINATOR_CRASHES);
                 self.c.start_coordinator(points);
@@ -219,6 +285,7 @@ impl World {
                 format!("backup of {name}")
             }
             19 => return self.restore_agent(agent),
+            20 | 21 => self.close_or_open(agent),
             22 | 23 => return self.forget_a_commit(),
             _ => {
                 let pause = 100 * (1 + self.r.below(15));
@@ -271,6 +338,7 @@ impl World {
             self.log.push("the coordinator forgets the move".into());
             self.c.kill_coordinator();
             restore(&self.c, "coordinator", &old);
+            self.see_closed(&[0, 1]);
             self.c.start_coordinator("");
         }
         // The source may be back alone: it must not run the orb.
@@ -348,6 +416,13 @@ impl World {
             "{}",
             self.log.join("\n")
         );
+        // Closed until here: its orb woke there all the same.
+        for a in 0..2 {
+            if self.closed[a].is_some() {
+                let did = self.close_or_open(a);
+                self.log.push(did);
+            }
+        }
     }
 
     /// Waits until the moves are over, or say that they need an operator.
@@ -518,6 +593,7 @@ fn random_moves_keep_one_orb() {
                 coordinator: None,
                 agents: [None, None],
                 up: [true; 2],
+                closed: [None, None],
                 log: vec![format!("seed {seed}")],
             };
             for _ in 0..30 {

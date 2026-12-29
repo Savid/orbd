@@ -38,7 +38,7 @@ fn an_agent_with_orbs_is_not_removed() {
             "running",
             "",
             "",
-            "once it is paused, `orbd orb move amp-1",
+            "`orbd orb pause amp-1`, then `orbd orb move amp-1",
             gone,
         ),
         (

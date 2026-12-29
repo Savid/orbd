@@ -302,7 +302,8 @@ its orbs stay recorded on it, and no job for them works any more, a delete neith
 it says what becomes of unfinished moves. `orbd agent list` shows
 each agent's orbs, its reservations against its capacity, and its disk: free, allocated
 by orbd, reserved and limit (also exported as `orbd_agent_disk_*_bytes` and
-`orbd_reserved_disk_bytes`).
+`orbd_reserved_disk_bytes`). `orbd agent close <id>` keeps new orbs off an agent for a while
+(*Emptying a host*, below).
 
 A new orb goes to the agent with the most room that fits it: the most of whichever of its
 memory (capacity less running orbs) and its disk (free space less the reserve and running
@@ -367,12 +368,14 @@ it recorded of it, when:
   memory admitted moments ago frees up); or
 - the coordinator finds that agent cannot take it now: no room, unable to run it, gone
   for more than 30 minutes (longer than a restart or upgrade), or removed with
-  `orbd agent remove` (which also ends the commands it was sent and never answered).
+  `orbd agent remove` (which also ends the commands it was sent and never answered); or
+- that agent is closed (`orbd agent close`).
 
 It goes to an agent of the same kind (always-on, or overflow) that has not refused it in
 the last 24 hours; when only agents that refused it fit, it stays where it is, as it does
-after four new placements in a day. Not when its agent asked it to wait (its image being
-prepared there).
+after four new placements in a day. Neither holds it on a closed agent: from there it goes to
+any other that a new orb could go to. Not when its agent asked it to wait (its image being
+prepared there), unless that is closed.
 
 Running orbs reserve their vCPUs and memory; sleeping orbs reserve nothing. An orb type's
 `disk_gib` is each orb's disk size, a sparse file that grows as the orb writes, so disk is
@@ -661,7 +664,7 @@ and tells the coordinator in its next heartbeat.
 
 The coordinator places a new orb that names a project snapshot on an agent holding
 it when one fits. `orbd_project_snapshot_placements_total{result}` counts these
-placements: `hit`, `elsewhere` (the agents holding it could not take the orb: full,
+placements: `hit`, `elsewhere` (the agents holding it could not take the orb: full, closed,
 down, overflow, of another architecture or pool), `wake_room` (an agent holding it could, but
 only with the room it keeps to wake its own orbs, see above), `absent` (no agent of the
 backends tried holds it) and `unsupported` (placed where project snapshots are not kept,
@@ -801,6 +804,43 @@ refused.
 
 To stop using them, take every `pool:` out of the configuration and restart the coordinator, then
 start each agent without its `ORBD_POOL`: until then it gets no new orbs. Orbs stay where they are.
+
+### Emptying a host
+
+`orbd agent close <id>` keeps new orbs and moves off an agent until `orbd agent open <id>`, over
+restarts of either side. Its orbs run, sleep and wake there as before, and moves that have begun go
+on. It says what is still on the agent and how each orb gets off; run it again to see what is left.
+
+If no other open agent of its [pool](#pools) can run an orb type, new orbs of that type are refused
+meanwhile, whatever room other pools have: `close` says so, and `orbd status` has the error
+`no_agent_for_type`. To avoid that, start another agent first, with the same `ORBD_POOL`. Without
+one, its orbs can only move to another pool, with `--change-pool`, and then belong to that.
+
+**State directory kept** (a reboot, a repair): close the agent, `orbd orb pause` what runs, do the
+work, open it.
+
+**State directory lost** (a reinstall, a new disk):
+
+1. `orbd agent close agent-1`, and get off each orb it lists (`orbd orb move <orb> --to agent-2`).
+2. `orbd agent remove agent-1`, without `--force`: it refuses while anything would be lost. Only
+   then wipe the host.
+3. Join it under a new name (`orbd join-token agent-1b`), with the same `ORBD_POOL`; the old name
+   cannot be used again.
+
+Only Firecracker orbs can be moved. The owner of another's thread can swap it for a new one, which
+starts on an open agent, but only Git work goes along ([below](#swapping-an-orb)). Otherwise
+`orbd orb delete <orb>` deletes it with all it has.
+
+With `wake_room_orbs`, the agents that orbs were moved to keep room to wake those as well, and may
+take no new orbs for it (`agent_keeps_room`) until the host is back. The closed one keeps none:
+only its own orbs use its room.
+
+With `wake:`, a new orb is refused at once while every agent that can run it is closed and none is
+away. If another one is away, the wake command runs, and the orb is refused only after
+`timeout_secs`; so it is if a closed one is away. `sleep_command` still runs for a closed idle host.
+
+`orbd status` shows closed agents (metric: `orbd_fleet_closed_agents`). A coordinator database
+restored from before the close has the agent open again: close it once more.
 
 ### Swapping an orb
 

@@ -206,11 +206,11 @@ pub enum BackendEvent {
     Removed {
         location: Location,
     },
-    /// The host is about to be removed: which orbs it has, by what hosts have said, each with
-    /// its name (see `coordinator::removal`)?
+    /// The host is about to be removed, or was closed: which orbs it has, by what hosts have
+    /// said, each with its name (see `coordinator::removal`)?
     Removing {
         location: Location,
-        reply: tokio::sync::mpsc::UnboundedSender<Vec<(String, String)>>,
+        reply: tokio::sync::mpsc::UnboundedSender<OrbsSaid>,
     },
     /// A host's answer to a [`MoveOrder`](crate::model::MoveOrder), or what it still
     /// holds of a move as it connects.
@@ -243,6 +243,38 @@ pub struct OrbDiskUse {
 pub struct WakeRelease {
     pub checkpoint_generation: u64,
     pub bytes: u64,
+}
+
+/// A host that an operator closed (`orbd agent close`): it gets no new orbs, and none is moved
+/// to it. Those on it run, sleep, wake and leave as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closed {
+    pub since_ms: u64,
+}
+
+impl Closed {
+    /// Why nothing goes to `agent`.
+    pub fn refusal(&self, agent: &str) -> String {
+        format!(
+            "{agent} is {self}: no orbs are placed on it or moved to it until `orbd agent open \
+             {agent}`"
+        )
+    }
+}
+
+impl std::fmt::Display for Closed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "closed since {}", crate::cli::utc(self.since_ms))
+    }
+}
+
+/// The answer to [`BackendEvent::Removing`].
+#[derive(Debug)]
+pub struct OrbsSaid {
+    /// Name of each orb, and what is said of it.
+    pub orbs: Vec<(String, String)>,
+    /// The host has listed all it has since this process started: there are no others.
+    pub listed: bool,
 }
 
 /// A host as a party to a move of an orb (see `coordinator::moves`).
@@ -305,6 +337,12 @@ pub trait ComputeBackend: Send + Sync {
     /// or disconnected since its last heartbeat this coordinator saw. None while it is
     /// connected (draining included) or when it cannot tell.
     fn host_absence(&self, _location: &Location) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Set if an operator closed the host at `location`. The one thing that keeps orbs from
+    /// it: `candidates` lists it all the same.
+    fn closed(&self, _location: &Location) -> Option<Closed> {
         None
     }
 

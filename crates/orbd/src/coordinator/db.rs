@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS moves (
     -- The orb's last command at the commit: more since, and it was used at the target.
     generation INTEGER
 );
+-- Agents that take no new orbs (`orbd agent close`).
+CREATE TABLE IF NOT EXISTS closed_agents (
+    agent_id TEXT PRIMARY KEY,
+    since_ms INTEGER NOT NULL
+);
 CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
 DROP TRIGGER IF EXISTS orbs_identity_immutable;
 CREATE TRIGGER orbs_identity_immutable

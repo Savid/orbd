@@ -135,6 +135,23 @@ enum AgentCommand {
         #[command(flatten)]
         coordinator: CoordinatorArgs,
     },
+    /// Close an agent to new orbs, e.g. before work on its host: none is placed on it or moved
+    /// to it until `orbd agent open`. Says what is still on it, and how each orb gets off; they
+    /// run, sleep and wake as before. The agent need not be connected. It stays closed
+    /// when it or the coordinator restarts.
+    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
+    Close {
+        agent_id: String,
+        #[command(flatten)]
+        coordinator: CoordinatorArgs,
+    },
+    /// Open a closed agent again.
+    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
+    Open {
+        agent_id: String,
+        #[command(flatten)]
+        coordinator: CoordinatorArgs,
+    },
     /// Revoke an agent for good: it can never connect again. Refused while orbs are on it,
     /// which would be lost with it; it lists them, and which of them can be moved.
     Remove {
@@ -564,6 +581,26 @@ fn main() -> anyhow::Result<()> {
             ..
         } => run_cli(&rt, op.json, async {
             orbd::cli::status::agent_list(&socket(&op.coordinator)?, op.json).await
+        }),
+        Command::Agent {
+            manage:
+                Some(AgentCommand::Close {
+                    agent_id,
+                    coordinator,
+                }),
+            ..
+        } => run_cli(&rt, false, async {
+            orbd::cli::status::agent_close(&socket(&coordinator)?, &agent_id).await
+        }),
+        Command::Agent {
+            manage:
+                Some(AgentCommand::Open {
+                    agent_id,
+                    coordinator,
+                }),
+            ..
+        } => run_cli(&rt, false, async {
+            orbd::cli::status::agent_open(&socket(&coordinator)?, &agent_id).await
         }),
         Command::Agent {
             manage: Some(AgentCommand::TakeOver { coordinator }),

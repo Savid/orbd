@@ -198,6 +198,186 @@ fn new_orbs_spill_across_architectures_and_stay_on_theirs() {
     assert_eq!(kept_out(&c, "diverted"), 1);
 }
 
+/// `orbd agent close`: no new orb goes there, in whatever state the agent is, until it is
+/// opened. It is durable, may be repeated, and is said wherever the agent is or would be used.
+#[test]
+fn closed_agents_get_no_new_orbs() {
+    let mut c = Cluster::new(&["agent-a", "agent-b"], 2);
+    c.start_all();
+    let agent = |c: &Cluster, id: &str| {
+        let j = c.admin(&["agent", "list", "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&j.stdout).unwrap();
+        let all = v["agents"].as_array().unwrap().clone();
+        all.into_iter().find(|a| a["agent_id"] == id).unwrap()
+    };
+    let on = |c: &Cluster, id: &str| c.fake_orbs(id).len();
+    assert!(agent(&c, "agent-a")["closed_since_unix_ms"].is_null());
+
+    // Away or not.
+    c.terminate_agent("agent-a", Duration::from_secs(30));
+    c.wait_connected(1);
+    close(&c, "agent-a");
+    let since = agent(&c, "agent-a")["closed_since_unix_ms"].clone();
+    assert!(since.as_u64().unwrap() > 0);
+    c.start_agent("agent-a", "");
+    c.wait_connected(2);
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(2);
+
+    let a = agent(&c, "agent-a");
+    assert_eq!(a["closed_since_unix_ms"], since);
+
+    // Again: since when stays.
+    let said = close(&c, "agent-a");
+    assert!(!said.contains("refused"), "agent-b takes them: {said}");
+    let a = agent(&c, "agent-a");
+    assert_eq!(a["closed_since_unix_ms"], since);
+    assert_eq!(a["state"], "connected");
+    let list = c.admin(&["agent", "list"]).stdout;
+    assert!(list.contains("agent-a\tconnected, closed since "), "{list}");
+    let status = c.admin(&["status", "--check"]);
+    assert_eq!(status.code, 0, "no error: {}", status.stdout);
+    for part in ["connected, closed", "`orbd agent open agent-a`"] {
+        assert!(status.stdout.contains(part), "{part}: {}", status.stdout);
+    }
+
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    assert_eq!((on(&c, "agent-a"), on(&c, "agent-b")), (0, 2));
+    let refused = |c: &Cluster, parts: &[&str]| {
+        let j = c.dispatch("spawn", "amp-3", &[]);
+        assert_ne!(j.code, 0, "{}", j.stdout);
+        for p in parts {
+            assert!(j.stderr.contains(p), "{p}: {}", j.stderr);
+        }
+    };
+    let why = "agent-a is closed since";
+    let ask = "`. Ask the operator of these agents (`orbd status` says what to do)";
+    refused(&c, &["no host has capacity", "agent-b: ", why, ask]);
+    let closed = |c: &Cluster| {
+        let m = c.metrics().unwrap();
+        let mut n = m
+            .lines()
+            .filter_map(|l| l.strip_prefix("orbd_fleet_closed_agents "));
+        n.next().map(str::to_owned)
+    };
+    assert_eq!(closed(&c).as_deref(), Some("1"));
+    let said = close(&c, "agent-b");
+    let none = "new orbs of type fake-2vcpu-2gb are refused now: no other agent can take them";
+    assert!(said.contains(none), "{said}");
+    assert_eq!(closed(&c).as_deref(), Some("2"));
+    let status = c.admin(&["status", "--check"]);
+    assert_eq!(status.code, 6, "{}", status.stdout);
+    let none = "no agent can take new orbs of type fake-2vcpu-2gb now: agent-a is closed; agent-b \
+                is closed";
+    assert!(status.stdout.contains(none), "{}", status.stdout);
+    let all = "every connected agent that can run this offering is closed";
+    refused(
+        &c,
+        &[
+            all,
+            why,
+            "agent-b is closed since",
+            "`orbd agent open agent-b`",
+        ],
+    );
+    // Those on it are as before.
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+
+    for said in ["agent-a is open", "agent-a was open already"] {
+        let j = c.admin(&["agent", "open", "agent-a"]);
+        assert_ok(&j, "open");
+        assert!(j.stdout.contains(said), "{}", j.stdout);
+    }
+    assert!(agent(&c, "agent-a")["closed_since_unix_ms"].is_null());
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "amp-3");
+    assert_eq!((on(&c, "agent-a"), on(&c, "agent-b")), (1, 2));
+
+    assert_eq!(closed(&c).as_deref(), Some("1"));
+
+    // No such agent, or no more.
+    assert_ok(
+        &c.admin(&["agent", "remove", "agent-b", "--force"]),
+        "remove",
+    );
+    assert_eq!(closed(&c).as_deref(), Some("0"));
+    for id in ["agent-b", "agent-x"] {
+        for op in ["close", "open"] {
+            let j = c.admin(&["agent", op, id]);
+            assert_eq!(j.code, 3, "{op} {id}: {}", j.stderr);
+        }
+    }
+}
+
+fn close(c: &Cluster, id: &str) -> String {
+    let j = c.admin(&["agent", "close", id]);
+    assert_ok(&j, "close");
+    j.stdout
+}
+
+/// Without pools: the only always-on agent is closed, and no other can take a new orb now. The
+/// refusal, `orbd status` and `--check` say so, also once the coordinator has forgotten what
+/// agents that are away can run.
+#[test]
+fn a_closed_agent_that_leaves_none_is_an_error() {
+    let mut c = Cluster::new(&[], 4);
+    c.patient();
+    let arm = "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n";
+    c.set_agent_yaml("mac", arm);
+    c.start_coordinator("");
+    c.start_agent("srv", "");
+    c.start_agent("mac", "");
+    start_spare(&mut c, 4);
+    c.wait_connected(3);
+    let ok = |c: &Cluster| c.admin(&["status", "--check"]).code == 0;
+    assert!(!close(&c, "srv").contains("refused"), "spare takes them");
+    assert!(ok(&c));
+    c.terminate_agent("spare", Duration::from_secs(30));
+    c.wait_connected(2);
+
+    let since = "since the coordinator started";
+    let says = |c: &Cluster, why: &str, refusal: &str| {
+        let said = close(c, "srv");
+        let none = "new orbs of type fake-2vcpu-2gb are refused now";
+        assert!(said.contains(none), "{said}");
+        let status = c.admin(&["status", "--check"]);
+        assert_eq!(status.code, 6, "{why}: {}", status.stdout);
+        let none = "error  no agent can take new orbs of type fake-2vcpu-2gb now: ";
+        for part in [&format!("{none}{why}\n"), "`orbd agent open srv`"] {
+            assert!(status.stdout.contains(part), "{part}: {}", status.stdout);
+        }
+        let j = c.dispatch("spawn", "amp-1", &[]);
+        assert_ne!(j.code, 0, "{}", j.stdout);
+        let ask = ". Ask the operator of these agents (`orbd status` says what to do)";
+        for part in [refusal, ask] {
+            assert!(j.stderr.contains(part), "{part}: {}", j.stderr);
+        }
+    };
+    let closed = "srv is closed since";
+    says(&c, "srv is closed; not connected: spare", closed);
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(2);
+    let unheard = format!("srv is closed; not connected {since}: spare");
+    says(&c, &unheard, closed);
+    // The host is off for the work.
+    c.terminate_agent("srv", Duration::from_secs(30));
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    let both = format!("srv is closed (not connected {since}); not connected {since}: spare");
+    let refusal = format!("; srv is closed, and has not connected {since}. Ask");
+    says(&c, &both, &refusal);
+
+    c.start_agent("spare", "");
+    c.wait_connected(2);
+    assert!(!close(&c, "srv").contains("refused"));
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "on spare");
+}
+
 /// `orbd agent remove` cuts the agent off for good: its session ends, it cannot
 /// reconnect, and its orbs stay recorded on it (unavailable, never moved elsewhere).
 #[test]

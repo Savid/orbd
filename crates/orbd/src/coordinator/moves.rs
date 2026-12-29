@@ -408,6 +408,9 @@ impl Core {
         else {
             return Ok(Err(GrpcStatus::not_found(format!("no agent {to}"))));
         };
+        if let Some(closed) = self.closed(&target) {
+            return no(closed.refusal(to.as_str()));
+        }
         for (agent, h) in [(from, &source), (to, &host)] {
             if !h.connected {
                 return Ok(Err(GrpcStatus::unavailable(format!(
@@ -2372,7 +2375,7 @@ mod tests {
         ));
         revert(&mut c, id, false).unwrap();
         // Until the source has said that it has it, the other copy may be the only one.
-        let ties = super::super::removal::ties(&c, &at("b"), &Default::default()).unwrap();
+        let ties = super::super::removal::ties(&c, &at("b"), &Default::default(), true).unwrap();
         assert!(
             ties.held[0].contains("may be the only one"),
             "{:?}",
@@ -2481,7 +2484,7 @@ mod tests {
         let now = store::get_orb(&c, o).unwrap().unwrap();
         assert_eq!(now.last_issued_generation, 9);
         assert!(!store::never_started(&now));
-        let ties = super::super::removal::ties(&c, &at("a"), &Default::default()).unwrap();
+        let ties = super::super::removal::ties(&c, &at("a"), &Default::default(), true).unwrap();
         let said = ties.held.join("\n");
         assert!(!said.contains("never started"), "{said}");
     }

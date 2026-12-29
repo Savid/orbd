@@ -43,3 +43,20 @@ fn a_move_that_needs_both_flags_says_so() {
     let both = ["--change-pool", "--lose-processes"];
     assert_ok(&move_to(&c, B, &both), "with both");
 }
+
+/// Whatever the pool, and the flag.
+#[test]
+fn no_orb_moves_to_a_closed_agent_of_another_pool() {
+    let mut c = Cluster::new(&[A, B], 4);
+    c.patient();
+    c.pools.insert(B.into(), "spot".into());
+    let c = asleep_on_a_with(c, "", "");
+    assert_ok(&c.admin(&["agent", "close", B]), "close");
+    for flags in [&[][..], &["--change-pool"]] {
+        let j = move_to(&c, B, flags);
+        assert_eq!(j.code, 4, "{flags:?}: {}", j.stderr);
+        assert!(j.stderr.contains("agent-b is closed since"), "{}", j.stderr);
+        assert!(!j.stderr.contains("--change-pool"), "{}", j.stderr);
+    }
+    assert!(moves(&c).is_empty());
+}

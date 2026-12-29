@@ -1,10 +1,10 @@
 //! What `orbd agent remove` would lose: an agent is removed for good, and nobody can start,
-//! move or delete what only it has afterwards.
+//! move or delete what only it has afterwards. `orbd agent close` says so too, beforehand.
 
 use super::core::state_label;
 use super::moves::{MoveRow, Phase, all_moves, name};
-use super::store::{has_disk, live_orbs_created, never_started};
-use crate::model::{ExecutionTarget, Location, OrbRecord, OrbState, StableOrbState};
+use super::store::{self, DeleteLeft, has_disk, live_orbs_created, never_started};
+use crate::model::{Action, ExecutionTarget, Location, OrbRecord, OrbState, StableOrbState};
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
 use rusqlite::Connection;
@@ -34,8 +34,8 @@ pub(crate) struct Ties {
 }
 
 /// What ties orbs to the agent `at`. In the transaction that removes it, so that no move can
-/// be committed between the two.
-pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities) -> Result<Ties> {
+/// be committed between the two; without `removing`, it only might be removed, and moves go on.
+pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities, removing: bool) -> Result<Ties> {
     let mut moves: HashMap<_, Vec<MoveRow>> = HashMap::new();
     for m in all_moves(c)? {
         moves.entry(m.orb).or_default().push(m);
@@ -59,7 +59,7 @@ pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities) -> Result<Tie
             Some(m) if m.source == *at => gone(&m.target)?,
             _ => false,
         };
-        let said = row.and_then(|m| Some((m, moving(m, at, id.as_str(), lost)?)));
+        let said = row.and_then(|m| Some((m, moving(m, at, id.as_str(), lost, removing)?)));
         let only_copy = |m: &MoveRow| match m.phase {
             Phase::Committed => m.source == *at,
             Phase::Releasing => m.source == *at && lost,
@@ -75,7 +75,7 @@ pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities) -> Result<Tie
             Some((_, what)) => out.others.push(format!("{id}: {what}")),
             None if here => out
                 .held
-                .push(format!("{id}: {}", stands(&orb, deleting, can))),
+                .push(format!("{id}: {}", stands(c, &orb, deleting, can)?)),
             None => {}
         }
     }
@@ -86,14 +86,39 @@ pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities) -> Result<Tie
 }
 
 /// How an orb that no move holds is, and whether it can be moved off its agent.
-fn stands(orb: &OrbRecord, deleting: bool, can: &Abilities) -> String {
+fn stands(c: &Connection, orb: &OrbRecord, deleting: bool, can: &Abilities) -> Result<String> {
     let id = &orb.identity.amp_orb_id;
-    let state = state_label(&orb.observation.state);
-    if deleting {
-        return "being deleted: nothing of it is needed any more".into();
+    let open = store::open_command(c, orb.id)?.map(|cmd| cmd.action);
+    if deleting && open == Some(Action::Delete) {
+        return Ok("being deleted: nothing of it is needed any more".into());
     }
-    if never_started(orb) {
-        return "never started: nothing is lost, its next spawn goes to another agent".into();
+    if deleting {
+        let failed = store::failed_delete(c, orb.id)?;
+        let next = match failed.left {
+            DeleteLeft::Finish => "Amp asked for that, so its thread's next message does too",
+            _ => "until then orbd keeps it, and refuses its thread's messages",
+        };
+        return Ok(format!(
+            "its delete failed ({}). Once nothing on its disk is needed, `orbd orb delete --force \
+             {id}` deletes it; {next}",
+            failed.why
+        ));
+    }
+    let starting = open == Some(Action::Spawn);
+    let state = match &open {
+        Some(Action::Spawn) => "being started there now".into(),
+        Some(Action::Pause { .. }) => "being paused there now".into(),
+        _ => state_label(&orb.observation.state),
+    };
+    if never_started(orb) && !starting {
+        let delete = match can.connected {
+            true => format!("`orbd orb delete --force {id}` clears it; so does"),
+            false => "it is cleared by".into(),
+        };
+        return Ok(format!(
+            "never started: no work of it is there. {delete} its next spawn, once this agent is \
+             closed or removed and another one has room"
+        ));
     }
     let movable = match &orb.spec.template.target {
         ExecutionTarget::Fleet { runtime } => can
@@ -102,25 +127,36 @@ fn stands(orb: &OrbRecord, deleting: bool, can: &Abilities) -> String {
         ExecutionTarget::Provider { .. } => false,
     };
     let to = format!("`orbd orb move {id} --to <agent>`");
-    match &orb.observation.state {
+    Ok(match &orb.observation.state {
         _ if !can.connected => {
-            format!("{state}; cannot be moved while its agent is not connected")
+            format!("{state}; cannot be moved while its agent is not connected: start that first")
         }
-        _ if !movable => format!("{state}; its agent cannot move orbs of its runtime"),
+        _ if !movable => format!(
+            "{state}; its agent cannot move orbs of its runtime. Change Orb… in its thread has Amp \
+             save its work into a new orb; `orbd orb delete {id}` deletes it with all it has"
+        ),
+        _ if matches!(open, Some(Action::Pause { .. })) => {
+            format!("{state}; once it is, {to} moves it")
+        }
+        _ if starting => {
+            format!("{state}; once it runs, `orbd orb pause {id}`, then {to}, moves it")
+        }
         OrbState::Known {
             state: StableOrbState::Running,
-        } => format!("{state}; once it is paused, {to} moves it"),
+        } => format!("{state}; `orbd orb pause {id}`, then {to}, moves it"),
         OrbState::Known { .. } if !has_disk(orb) => {
             format!("{state} when last heard of, but it may have run since")
         }
         OrbState::Known { .. } => format!("{state}; {to} moves it"),
-        OrbState::Faulted { .. } => format!("{state}; cannot be moved as it is"),
-    }
+        OrbState::Faulted { .. } => {
+            format!("{state}; cannot be moved as it is: `orbd orb show {id}` says why")
+        }
+    })
 }
 
-/// What removing `at` does to the move `m` of the orb `id`. `lost`: it is the source, and the
-/// target was removed.
-fn moving(m: &MoveRow, at: &Location, id: &str, lost: bool) -> Option<String> {
+/// What removing `at` does to the move `m` of the orb `id`, or would do if not `removing`. `lost`:
+/// it is the source, and the target was removed.
+fn moving(m: &MoveRow, at: &Location, id: &str, lost: bool, removing: bool) -> Option<String> {
     let (from, to) = (name(&m.source), name(&m.target));
     let (source, target) = (m.source == *at, m.target == *at);
     // Then this database may be older than what the orb did there.
@@ -130,7 +166,14 @@ fn moving(m: &MoveRow, at: &Location, id: &str, lost: bool) -> Option<String> {
         }
         false => "",
     };
+    let goes_on = match removing {
+        true => String::new(),
+        false => format!("its move from {from} to {to} goes on; if this agent is removed now, "),
+    };
     Some(match m.phase {
+        Phase::Fencing | Phase::Copying if !removing => {
+            format!("{goes_on}that is given up{restarted}")
+        }
         Phase::Fencing | Phase::Copying => {
             format!("its move from {from} to {to} is given up{restarted}")
         }
@@ -139,8 +182,12 @@ fn moving(m: &MoveRow, at: &Location, id: &str, lost: bool) -> Option<String> {
              move {id} --cancel --old-copy` has it used again"
         ),
         Phase::Committed if target => {
-            format!("it goes back to {from}, if that says that it still has it{restarted}")
+            format!("{goes_on}it goes back to {from}, if that says that it still has it{restarted}")
         }
+        Phase::Committed if !removing => format!(
+            "{goes_on}the copy here is given up, the only other one while {to} has not taken it \
+             over"
+        ),
         Phase::Committed => format!(
             "it is moving to {to}, which has not taken it over yet; the copy here, the only \
              other one, is given up"

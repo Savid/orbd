@@ -652,13 +652,16 @@ impl OrbsService {
         let at = &orb.location;
         let backend = self.backends.get(at.backend_id());
         let host = backend.and_then(|b| b.move_host(at, &orb.spec.template.target));
-        let offering = self.offerings.get(&orb.offering_id)?;
-        outside_pool(&self.offerings, offering, at, host.and_then(|h| h.pool))
+        let offering = self.offerings.get(&orb.offering_id);
+        let pool = host.and_then(|h| h.pool);
+        let outside = offering.and_then(|o| outside_pool(&self.offerings, o, at, pool));
+        let closed = || backend?.closed(at).map(|c| format!("its agent is {c}"));
+        outside.or_else(closed)
     }
 
     /// The room agents keep from new orbs to wake their sleeping ones, and which take no
     /// new orb for it, as placement decides it. Of the agents that can run an orb type of
-    /// their pool.
+    /// their pool, and are not closed: those take none anyway.
     async fn wake_rooms(&self, snap: &Snapshot) -> anyhow::Result<Vec<pb::AgentWakeRoom>> {
         let mut offerings: Vec<&Offering> = self.offerings.values().collect();
         offerings.sort_by_key(|o| {
@@ -680,6 +683,7 @@ impl OrbsService {
             let cands = tokio::time::timeout(BACKEND_CALL_TIMEOUT, backend.candidates(req)).await;
             for cand in cands.ok().and_then(Result::ok).unwrap_or_default() {
                 if cand.pool == o.pool
+                    && backend.closed(&cand.location).is_none()
                     && cand.availability == Availability::Available
                     && self.policy.keeps_wake_room(&cand.location, cand.overflow)
                     && cand.capabilities.check(&o.spec).is_empty()

@@ -32,7 +32,7 @@ use super::{
 use crate::config::coordinator::{CoordinatorConfig, FLEET_BACKEND};
 use crate::coordinator::db::Db;
 use crate::coordinator::epoch;
-use crate::coordinator::removal::Abilities;
+use crate::coordinator::removal::{self, Abilities, Ties};
 use crate::model::wire;
 use crate::model::{
     AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
@@ -110,6 +110,7 @@ struct AgentSlot {
     cert_not_after_ms: u64,
     enrolled_ms: u64,
     removed: bool,
+    closed: Option<super::Closed>,
     session: Option<Session>,
     hello: Option<pb::Hello>,
     heartbeat: Option<(pb::Heartbeat, Instant)>,
@@ -139,6 +140,7 @@ impl AgentSlot {
             cert_not_after_ms: row.cert_not_after_ms,
             enrolled_ms: row.enrolled_ms,
             removed: row.removed,
+            closed: row.closed,
             session: None,
             hello: None,
             heartbeat: None,
@@ -264,6 +266,7 @@ impl FleetBackend {
         server::serve(inner.clone(), config).await?;
         let admin = admin::AdminService(inner.clone());
         metrics::gauge!("orbd_fleet_connected_agents").set(0.0);
+        Inner::update_closed_gauge(&inner.lock());
 
         // Control events always win over logs.
         let events = select_with_strategy(
@@ -325,6 +328,11 @@ impl Inner {
     fn update_connected_gauge(st: &State) {
         let n = st.agents.values().filter(|s| s.session.is_some()).count();
         metrics::gauge!("orbd_fleet_connected_agents").set(n as f64);
+    }
+
+    fn update_closed_gauge(st: &State) {
+        let n = st.agents.values().filter(|s| s.closed.is_some()).count();
+        metrics::gauge!("orbd_fleet_closed_agents").set(n as f64);
     }
 
     /// Installs a new session for `agent`, replacing any older one, if `key_sha256` is
@@ -441,17 +449,7 @@ impl Inner {
     /// Revokes `agent` (durably first) and ends its live session.
     async fn remove(&self, agent: &AgentId, force: bool) -> anyhow::Result<registry::Removal> {
         let (id, at) = (agent.as_str().to_owned(), self.location(agent));
-        let mut can = self.abilities(agent);
-        // What agents have said of orbs is known to the core only.
-        let (reply, mut said) = mpsc::unbounded_channel();
-        self.emit(BackendEvent::Removing {
-            location: at.clone(),
-            reply,
-        });
-        match tokio::time::timeout(CORE_TIMEOUT, said.recv()).await {
-            Ok(Some(said)) => can.said = said,
-            _ => can.unknown = Some("the coordinator does not say what is on it".into()),
-        }
+        let can = self.all_abilities(agent).await;
         let done = self
             .db
             .call(move |c| registry::remove(c, &id, &at, &can, force))
@@ -464,10 +462,87 @@ impl Inner {
         Ok(done)
     }
 
+    /// With what agents have said of orbs, which only the core knows. Once it has answered, all
+    /// that it was just placing somewhere is in the database.
+    async fn all_abilities(&self, agent: &AgentId) -> Abilities {
+        let mut can = self.abilities(agent);
+        let (reply, mut said) = mpsc::unbounded_channel();
+        self.emit(BackendEvent::Removing {
+            location: self.location(agent),
+            reply,
+        });
+        match tokio::time::timeout(CORE_TIMEOUT, said.recv()).await {
+            Ok(Some(said)) => {
+                can.said = said.orbs;
+                // An id that only has a token never had any.
+                let enrolled = self.lock().agents.contains_key(agent);
+                if enrolled && !said.listed && can.unknown.is_none() {
+                    let why = "it has not said yet, since the coordinator started, which it has";
+                    can.unknown = Some(why.into());
+                }
+            }
+            _ => can.unknown = Some("the coordinator does not say what is on it".into()),
+        }
+        can
+    }
+
+    /// Closes `agent` to new orbs, and says what ties orbs to it, those included that were just
+    /// placed there or on their way. None: there is no such agent.
+    async fn close(
+        self: &Arc<Self>,
+        agent: &AgentId,
+    ) -> anyhow::Result<Option<(super::Closed, Ties)>> {
+        let (inner, id) = (self.clone(), agent.clone());
+        // Both on the database's thread, so that the two agree whatever else is asked for.
+        let closed = self
+            .db
+            .call(move |c| {
+                let closed = registry::close(c, id.as_str())?;
+                inner.set_closed(&id, closed);
+                Ok(closed)
+            })
+            .await?;
+        let Some(closed) = closed else {
+            return Ok(None);
+        };
+        tracing::info!(%agent, "agent closed: it gets no new orbs");
+        let (can, at) = (self.all_abilities(agent).await, self.location(agent));
+        let ties = self.db.call(move |c| removal::ties(c, &at, &can, false));
+        let ties = ties.await?;
+        Ok(Some((closed, ties)))
+    }
+
+    /// Opens it again. Whether it was closed, and whether it is connected; None: there is no such
+    /// agent.
+    async fn open(self: &Arc<Self>, agent: &AgentId) -> anyhow::Result<Option<(bool, bool)>> {
+        let (inner, id) = (self.clone(), agent.clone());
+        let was = self
+            .db
+            .call(move |c| {
+                let was = registry::open(c, id.as_str())?;
+                inner.set_closed(&id, None);
+                Ok(was)
+            })
+            .await?;
+        if was == Some(true) {
+            tracing::info!(%agent, "agent opened: it gets new orbs again");
+        }
+        Ok(was.map(|was| (was, self.abilities(agent).connected)))
+    }
+
+    fn set_closed(&self, agent: &AgentId, closed: Option<super::Closed>) {
+        let mut st = self.lock();
+        if let Some(slot) = st.agents.get_mut(agent) {
+            slot.closed = closed;
+        }
+        Self::update_closed_gauge(&st);
+    }
+
     fn revoke(&self, agent: &AgentId) {
         let mut st = self.lock();
         if let Some(slot) = st.agents.get_mut(agent) {
             slot.removed = true;
+            slot.closed = None;
             self.emit(BackendEvent::Removed {
                 location: self.location(agent),
             });
@@ -483,6 +558,7 @@ impl Inner {
             }
         }
         Self::update_connected_gauge(&st);
+        Self::update_closed_gauge(&st);
         tracing::info!(%agent, "agent removed");
     }
 
@@ -1003,6 +1079,11 @@ impl ComputeBackend for FleetBackend {
             return None;
         }
         slot.heartbeat.as_ref().map(|(_, at)| at.elapsed())
+    }
+
+    fn closed(&self, location: &Location) -> Option<super::Closed> {
+        let agent = self.inner.agent_of(location).ok()?;
+        self.inner.lock().agents.get(&agent)?.closed
     }
 
     fn move_host(&self, location: &Location, target: &ExecutionTarget) -> Option<super::MoveHost> {

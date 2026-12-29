@@ -9,8 +9,9 @@ use super::store::{self, Applied, CreatePlan, DeleteLeft};
 use super::types::*;
 use super::wake::{Hold, Hook, Waker};
 use crate::backend::{
-    Availability, BackendEvent, CancelRequest, CommandDelivery, CommandSecrets, ComputeBackend,
-    OperationStatus, PlacementCandidate, PlacementRequest, ReconcileQuery,
+    Availability, BackendError, BackendEvent, CancelRequest, Closed, CommandDelivery,
+    CommandSecrets, ComputeBackend, OperationStatus, PlacementCandidate, PlacementRequest,
+    ReconcileQuery,
 };
 use crate::config::coordinator::FLEET_BACKEND;
 use crate::model::*;
@@ -135,6 +136,10 @@ pub struct Core {
     pub(super) strays: HashMap<OrbId, super::strays::Stray>,
     /// Orbs that agents list and this database does not know, as after a backup was put back.
     pub(super) unknown_orbs: HashSet<(Location, OrbId)>,
+    /// The hosts that have listed all their orbs since this process started.
+    listed: HashSet<Location>,
+    /// The hosts that are being asked for that list, now or again after a failure.
+    listing: HashMap<Location, tokio::task::AbortHandle>,
     /// How the moves are, for operators; renewed every second.
     pub move_views: super::moves::Views,
 }
@@ -170,6 +175,46 @@ pub(super) enum Step {
 
 type Refusal = CommandFailure;
 
+/// A host that did not list its orbs is asked again after this long, doubling up to
+/// [`LIST_RETRY_MAX`].
+const LIST_RETRY: Duration = Duration::from_secs(1);
+const LIST_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// All orbs that the host at `location` has, every page of them ([`Msg::OrbsReported`]).
+async fn list_orbs(
+    backend: &dyn ComputeBackend,
+    location: &Location,
+) -> std::result::Result<Msg, BackendError> {
+    let asked_ms = Some(unix_ms_now());
+    let (mut orbs, mut page_token, mut draining) = (Vec::new(), None, false);
+    loop {
+        fail::fail_point!("coordinator::list_orbs", |_| Err(
+            BackendError::Unavailable("injected failure".into())
+        ));
+        let query = ReconcileQuery {
+            location: location.clone(),
+            operations: vec![],
+            orbs: vec![],
+            page_token: page_token.take(),
+        };
+        let page = tokio::time::timeout(Duration::from_secs(10), backend.reconcile(query)).await;
+        let page = page.map_err(|_| BackendError::Unavailable("no answer in time".into()))??;
+        orbs.extend(page.orbs);
+        draining |= page.draining;
+        match page.next_page_token {
+            Some(t) if !t.is_empty() => page_token = Some(t),
+            _ => {
+                return Ok(Msg::OrbsReported {
+                    location: location.clone(),
+                    orbs,
+                    asked_ms,
+                    draining,
+                });
+            }
+        }
+    }
+}
+
 pub(super) fn refuse(code: FailureCode, message: impl Into<String>) -> Refusal {
     CommandFailure {
         code,
@@ -196,6 +241,8 @@ impl Core {
             moves: HashMap::new(),
             strays: HashMap::new(),
             unknown_orbs: HashSet::new(),
+            listed: HashSet::new(),
+            listing: HashMap::new(),
             move_views: Default::default(),
             db,
             key,
@@ -279,9 +326,15 @@ impl Core {
                 asked_ms,
                 draining,
             } => {
-                let done = self.orbs_reported(location, orbs, asked_ms, draining);
-                if let Err(err) = done.await {
-                    tracing::error!(error = %format!("{err:#}"), "applying reported orb states failed");
+                let done = self.orbs_reported(location.clone(), orbs, asked_ms, draining);
+                match done.await {
+                    Ok(()) => {
+                        self.listed.insert(location);
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %format!("{err:#}"), "applying reported orb states failed");
+                        self.reconcile_location(location, LIST_RETRY);
+                    }
                 }
             }
             Msg::OperatorJob {
@@ -803,18 +856,32 @@ impl Core {
             }
             _ => None,
         };
+        let leaves = match (&unstarted, &orb) {
+            (Some(_), Some(o)) => self.must_leave(head, o),
+            _ => None,
+        };
         let mut replaced: Option<(OrbRecord, String)> = None;
         let mut planned = None;
-        // Nothing of it is on its host yet: one outside its type's pool is placed there, or
-        // refused.
-        if let (Some(_), Some(o)) = (&unstarted, &orb)
-            && let Some((why, o2)) = self.outside_pool(head, o)
-        {
-            let p = self.plan(head, Some(&o2), None, &mut report, &[]).await?;
+        // Nothing of it is on its host yet: where it may not start there, it is placed like a new
+        // orb, or refused.
+        if let (Some((why, o2)), Some(o)) = (leaves, &orb) {
+            let p = match &o2 {
+                Some(o2) => self.plan(head, Some(o2), None, &mut report, &[]).await?,
+                None => {
+                    report.wake_in_vain = true;
+                    Err(refuse(
+                        FailureCode::BackendUnavailable,
+                        format!(
+                            "{why}, and its orb type is no longer configured, so it has no other \
+                             place{ASK_OPERATOR}"
+                        ),
+                    ))
+                }
+            };
             planned = Some(p.map(|mut p| {
                 p.retire = Some((o.id, o.last_issued_generation));
                 replaced = Some((o.clone(), why));
-                offering = Some(o2);
+                offering = o2;
                 p
             }));
         } else if let (Some(u), Some(o)) = (&unstarted, &orb)
@@ -875,13 +942,18 @@ impl Core {
             spawn && self.waker.is_some() && self.on_fleet(orb.as_ref(), offering.as_ref(), true);
         let plan = match planned {
             Ok(p) => p,
-            Err(r) if wakes && r.code == FailureCode::BackendUnavailable => {
+            Err(r)
+                if wakes && r.code == FailureCode::BackendUnavailable && !report.wake_in_vain =>
+            {
                 return match self.hold(head, orb.as_ref(), Some(r.clone())).await? {
                     Some(step) => Ok(step),
                     None => self.finish_refused(head, orb.as_ref(), r).await,
                 };
             }
             Err(r) => {
+                if let Some(w) = &mut self.waker {
+                    w.forget(head.invocation_id);
+                }
                 report.report(&head.amp_orb_id, false);
                 return self.finish_refused(head, orb.as_ref(), r).await;
             }
@@ -1059,6 +1131,17 @@ impl Core {
     }
 
     /// Why `old`, which never started, may not start where it is, and the type it gets
+    /// elsewhere, if that still exists: it is outside its type's pool, or its host is closed.
+    fn must_leave(&self, head: &Req, old: &OrbRecord) -> Option<(String, Option<Offering>)> {
+        if let Some((why, offering)) = self.outside_pool(head, old) {
+            return Some((why, Some(offering)));
+        }
+        let closed = self.closed(&old.location)?;
+        let why = format!("its agent is {closed}");
+        Some((why, self.type_anew(head, old).cloned()))
+    }
+
+    /// Why `old`, which never started, may not start where it is, and the type it gets
     /// elsewhere: its host, or its type, is in another pool by now. Not while the pool of its
     /// host is not known.
     fn outside_pool(&self, head: &Req, old: &OrbRecord) -> Option<(String, Offering)> {
@@ -1170,6 +1253,12 @@ impl Core {
         }
     }
 
+    /// Set if an operator closed the host at `at`: no orb goes there. The one place that decides
+    /// so, for new orbs and for moves; orbs that are there do not ask.
+    pub(super) fn closed(&self, at: &Location) -> Option<Closed> {
+        self.backends.get(at.backend_id())?.closed(at)
+    }
+
     /// `refusal`: placement found no host. None: carry on as without `wake:`.
     pub(super) async fn hold(
         &mut self,
@@ -1195,7 +1284,9 @@ impl Core {
         match (hold, refusal) {
             (Hold::Wait, _) => Ok(Some(Step::Waiting)),
             (Hold::GiveUp(why), Some(mut r)) => {
-                r.message = format!("{}; {why}", r.message);
+                // Before whom to ask, which ends it.
+                let end = r.message.rfind(ASK_OPERATOR).unwrap_or(r.message.len());
+                r.message.insert_str(end, &format!("; {why}"));
                 Ok(Some(self.finish_refused(head, orb, r).await?))
             }
             _ => Ok(None),
@@ -1453,6 +1544,7 @@ impl Core {
                 let (chosen, demand, template) = match placed {
                     Ok(p) => p,
                     Err(mut r) => {
+                        report.wake_in_vain = seen.closed && !seen.may_come;
                         if seen.kept_out {
                             report.kept_for_wakes = true;
                             r.message.push_str(ASK_FOR_ROOM);
@@ -1525,6 +1617,7 @@ impl Core {
                 *report = PlacementReport {
                     snapshot: snapshot_placement,
                     kept_for_wakes,
+                    wake_in_vain: false,
                 };
                 Ok(Ok(plan))
             }
@@ -1573,24 +1666,68 @@ impl Core {
         // Nothing is said of pools where nobody named one.
         let pool = offering.pool.as_ref();
         let pool = pool.filter(|p| !p.is_default() || cands.len() < all);
+        // From here on closed ones are no hosts: they are only said to be closed.
+        let able = |c: &PlacementCandidate| c.capabilities.check(&offering.spec).is_empty();
+        let is_closed = |at: &Location| {
+            let closed = self.closed(at)?;
+            Some(closed.refusal(&super::moves::name(at)))
+        };
+        let mut closed = Vec::new();
+        let cands: Vec<_> = cands
+            .into_iter()
+            .filter(|c| match is_closed(&c.location) {
+                Some(why) => {
+                    closed.extend(able(c).then_some(why));
+                    false
+                }
+                None => true,
+            })
+            .collect();
         let available: Vec<PlacementCandidate> = cands
             .iter()
-            .filter(|c| {
-                c.availability == Availability::Available
-                    && c.capabilities.check(&offering.spec).is_empty()
-            })
+            .filter(|c| c.availability == Availability::Available && able(c))
             .cloned()
             .collect();
         if available.is_empty() {
-            // Which pool these are in is not known.
-            let hosts = backend.move_hosts(&offering.spec.target).into_iter();
-            let unheard = hosts.filter(|(_, h)| pool.is_some() && !h.removed && h.pool.is_none());
-            let unheard: Vec<String> = unheard.map(|(at, _)| super::moves::name(&at)).collect();
-            seen.ask_operator |= pool.is_some();
-            return Ok(Err(refuse(
-                FailureCode::BackendUnavailable,
-                no_host_message(&offering.spec, &cands, pool, &unheard),
-            )));
+            // Which pool these are in, and what they can run, is not known.
+            let hosts = backend.move_hosts(&offering.spec.target);
+            seen.closed |= !closed.is_empty();
+            seen.may_come |=
+                cands.iter().any(able) || hosts.iter().any(|(_, h)| !h.removed && !h.connected);
+            let mut unheard = Vec::new();
+            let mut unsure = Vec::new();
+            for (at, _) in hosts
+                .into_iter()
+                .filter(|(_, h)| !h.removed && h.pool.is_none())
+            {
+                let name = super::moves::name(&at);
+                let so = if pool.is_some() {
+                    ", pool not known: it"
+                } else {
+                    ", and"
+                };
+                if self.closed(&at).is_some() {
+                    unsure.push(format!(
+                        "{name} is closed{so} has not connected since the coordinator started"
+                    ));
+                } else if pool.is_some() {
+                    unheard.push(name);
+                }
+            }
+            seen.ask_operator |= pool.is_some() || !(closed.is_empty() && unsure.is_empty());
+            let mut why = Vec::new();
+            if !closed.is_empty() && unheard.is_empty() && !cands.iter().any(able) {
+                why.push(format!(
+                    "every connected agent{} that can run this offering is closed ({})",
+                    in_pool(pool),
+                    closed.join("; ")
+                ));
+            } else {
+                why.push(no_host_message(&offering.spec, &cands, pool, &unheard));
+                why.append(&mut closed);
+            }
+            why.append(&mut unsure);
+            return Ok(Err(refuse(FailureCode::BackendUnavailable, why.join("; "))));
         }
         let demand = self.demand(&offering.spec);
         let mut fitting: Vec<Fit> = Vec::new();
@@ -1656,6 +1793,8 @@ impl Core {
                     }),
                 );
             }
+            seen.ask_operator |= !closed.is_empty();
+            hosts.extend(closed);
             return Ok(Err(refuse(
                 limiting(&refusals),
                 format!(
@@ -1853,56 +1992,39 @@ impl Core {
         });
     }
 
-    /// Asks a host that just became available for every orb it holds. Its VMs may have
-    /// died while it was away (a host reboot or freeze), when it could not report them
+    /// Asks a host that just became available, `after` a while, for every orb it holds. Its VMs
+    /// may have died while it was away (a host reboot or freeze), when it could not report them
     /// (`BackendEvent::OrbsObserved`); without this such an orb stays "running", holding
     /// its compute, until its next command. Or it runs orbs recorded asleep
-    /// ([`store::observe_running`]).
-    fn reconcile_location(&self, location: Location) {
+    /// ([`store::observe_running`]). Until it has said all, it is not called empty
+    /// (`BackendEvent::Removing`), so it is asked again until it has or is gone.
+    fn reconcile_location(&mut self, location: Location, after: Duration) {
         let Some(backend) = self.backends.get(location.backend_id()).cloned() else {
             return;
         };
-        let tx = self.self_tx.clone();
-        tokio::spawn(async move {
-            let mut page_token = None;
-            loop {
-                let query = ReconcileQuery {
-                    location: location.clone(),
-                    operations: vec![],
-                    orbs: vec![],
-                    page_token: page_token.take(),
-                };
-                let asked_ms = Some(unix_ms_now());
-                let page =
-                    match tokio::time::timeout(Duration::from_secs(10), backend.reconcile(query))
-                        .await
-                    {
-                        Ok(Ok(p)) => p,
-                        Ok(Err(e)) => {
-                            tracing::debug!(?location, error = %e, "orb reconcile unavailable");
-                            return;
-                        }
-                        Err(_) => {
-                            tracing::debug!(?location, "orb reconcile timed out");
-                            return;
-                        }
-                    };
-                let next = page.next_page_token;
-                let msg = Msg::OrbsReported {
-                    location: location.clone(),
-                    orbs: page.orbs,
-                    asked_ms,
-                    draining: page.draining,
-                };
-                if tx.send(msg).await.is_err() {
-                    return;
+        let (tx, at) = (self.self_tx.clone(), location.clone());
+        let task = tokio::spawn(async move {
+            let mut wait = after;
+            let listed = loop {
+                tokio::time::sleep(wait).await;
+                match list_orbs(&*backend, &at).await {
+                    Ok(listed) => break listed,
+                    // Only agents are asked before they are removed.
+                    Err(e) if !matches!(at, Location::Fleet { .. }) => {
+                        tracing::debug!(location = ?at, error = %e, "orb reconcile unavailable");
+                        return;
+                    }
+                    Err(e) => {
+                        wait = (wait * 2).clamp(LIST_RETRY, LIST_RETRY_MAX);
+                        tracing::warn!(location = ?at, error = %e, again_in = ?wait, "a host did not list its orbs");
+                    }
                 }
-                match next {
-                    Some(t) if !t.is_empty() => page_token = Some(t),
-                    _ => return,
-                }
-            }
+            };
+            let _ = tx.send(listed).await;
         });
+        if let Some(old) = self.listing.insert(location, task.abort_handle()) {
+            old.abort();
+        }
     }
 
     async fn orbs_reported(
@@ -2008,7 +2130,9 @@ impl Core {
             }
             BackendEvent::ReconcileNeeded { key } => self.start_reconcile(key.operation_id),
             BackendEvent::Removing { location, reply } => {
-                let _ = reply.send(self.said_to_be_on(&location).await?);
+                let orbs = self.said_to_be_on(&location).await?;
+                let listed = self.listed.contains(&location);
+                let _ = reply.send(crate::backend::OrbsSaid { orbs, listed });
             }
             BackendEvent::Removed { location } => {
                 // Its host will never run, or answer for, what it was sent: those commands
@@ -2055,7 +2179,11 @@ impl Core {
                             self.submit_command(cmd.operation_id).await;
                         }
                     }
-                    self.reconcile_location(location.clone());
+                    self.reconcile_location(location.clone(), Duration::ZERO);
+                } else if availability != Availability::Draining
+                    && let Some(asking) = self.listing.remove(&location)
+                {
+                    asking.abort();
                 }
                 self.moves_host_changed(&location).await?;
             }
@@ -3359,6 +3487,10 @@ struct Seen {
     kept_out: bool,
     /// None could, for a reason that only the operator can change.
     ask_operator: bool,
+    /// One that can run it is closed.
+    closed: bool,
+    /// One is away, or can run it and is not closed: it may take the orb once it is back.
+    may_come: bool,
 }
 
 /// What to report of a plan.
@@ -3370,6 +3502,9 @@ struct PlacementReport {
     /// Room kept for wakes had the orb refused, or placed on an overflow host or a spill
     /// target.
     kept_for_wakes: bool,
+    /// Refused for what waking agents does not change: those that can run it are closed, and
+    /// none is away.
+    wake_in_vain: bool,
 }
 
 impl PlacementReport {

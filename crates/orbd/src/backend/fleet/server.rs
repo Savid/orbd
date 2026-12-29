@@ -396,26 +396,32 @@ impl AgentControl for Service {
             return Err(Status::invalid_argument("malformed enrollment request"));
         }
         let inner = self.inner.clone();
-        let enrolled = self
+        // In memory before anything else can change the agent in the database.
+        let (agent_id, cert_der) = self
             .inner
             .db
-            .call(move |c| registry::redeem(c, &inner.ca, &r.token_id, &r.secret, &r.csr_der))
+            .call(move |c| {
+                let done = registry::redeem(c, &inner.ca, &r.token_id, &r.secret, &r.csr_der)?;
+                Ok(done.map(|e| {
+                    let id = e.row.id.clone();
+                    if e.new {
+                        crate::crash_point!("coordinator::enrolled");
+                        tracing::info!(agent = %id, "agent enrolled");
+                        let slot = AgentSlot::new(e.row);
+                        inner.lock().agents.insert(AgentId::new(id.clone()), slot);
+                    }
+                    (id, e.cert_der)
+                }))
+            })
             .await
             .map_err(internal)?
             .inspect_err(|s| {
                 tracing::warn!(reason = s.message(), "enrollment refused");
                 metrics::counter!("orbd_fleet_auth_rejected_total").increment(1);
             })?;
-        let agent_id = enrolled.row.id.clone();
-        if enrolled.new {
-            tracing::info!(agent = %agent_id, "agent enrolled");
-            let mut st = self.inner.lock();
-            st.agents
-                .insert(AgentId::new(agent_id.clone()), AgentSlot::new(enrolled.row));
-        }
         Ok(Response::new(pb::EnrollResponse {
             agent_id,
-            certificate_chain: vec![enrolled.cert_der, self.inner.ca.cert_der.clone()],
+            certificate_chain: vec![cert_der, self.inner.ca.cert_der.clone()],
         }))
     }
 

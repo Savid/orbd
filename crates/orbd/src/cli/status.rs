@@ -2,6 +2,7 @@
 
 use super::orbs::{OrbJson, fetch};
 use super::{CliError, Exit, admin_client, age, gib, gib_short, table, to_json, utc};
+use crate::backend::Closed;
 use crate::coordinator::epoch;
 use crate::model::{PoolId, unix_ms_now};
 use orbd_proto::control::v1 as pb;
@@ -49,6 +50,8 @@ pub struct AgentJson {
     pub heard: bool,
     /// It has seen a start of the coordinator that the database does not know.
     pub missing_start: bool,
+    /// Set while it is closed to new orbs (`orbd agent close`).
+    pub closed_since_unix_ms: Option<u64>,
 }
 
 impl AgentJson {
@@ -96,7 +99,13 @@ impl AgentJson {
             refused_epoch: Some(a.refused_epoch).filter(|e| *e > 0),
             heard: a.heard,
             missing_start: a.missing_start,
+            closed_since_unix_ms: Some(a.closed_since_unix_ms).filter(|ms| *ms > 0),
         }
+    }
+
+    fn closed(&self) -> Option<Closed> {
+        let since_ms = self.closed_since_unix_ms?;
+        Some(Closed { since_ms })
     }
 }
 
@@ -135,18 +144,29 @@ impl Listed {
         types.filter_map(|t| self.lack(t)).collect()
     }
 
+    /// Those of them that `id` might take if it were open.
+    fn lacking_with(&self, id: &str) -> Vec<String> {
+        let lacks = self.lacks().into_iter();
+        let mine = lacks.filter(|l| ids(&l.closed).contains(&id));
+        mine.map(|l| l.orb_type.to_owned()).collect()
+    }
+
     fn lack<'a>(&'a self, t: &'a pb::OrbTypePool) -> Option<Lack<'a>> {
         let mut l = Lack {
             orb_type: &t.orb_type,
             pool: &t.pool,
             nobody: true,
+            closed: vec![],
             away: vec![],
             astray: vec![],
             unheard: vec![],
         };
         for a in self.agents.iter().filter(|a| a.state != "removed") {
             let Some(pool) = &a.pool else {
-                l.unheard.push(a);
+                match a.closed() {
+                    Some(_) => l.closed.push(a),
+                    None => l.unheard.push(a),
+                }
                 continue;
             };
             let here = *pool == t.pool;
@@ -154,7 +174,9 @@ impl Listed {
             if !t.able_agents.contains(&a.agent_id) {
                 continue;
             }
-            if here && a.state == "connected" {
+            if here && a.closed().is_some() {
+                l.closed.push(a);
+            } else if here && a.state == "connected" {
                 return None;
             } else if here {
                 l.away.push(a);
@@ -218,11 +240,15 @@ struct Lack<'a> {
     pool: &'a str,
     /// No agent is known to be in its pool.
     nobody: bool,
+    /// Closed ones that can run it and are in its pool, or that have not connected since the
+    /// coordinator started: whether they could is not known.
+    closed: Vec<&'a AgentJson>,
     /// They can run it, and are in its pool, but not connected.
     away: Vec<&'a AgentJson>,
     /// They can run it, but are in a pool that no orb type uses: one of the two is misspelt.
     astray: Vec<&'a AgentJson>,
-    /// Not connected since the coordinator started: whether they could is not known.
+    /// Open ones that have not connected since the coordinator started: whether they could is
+    /// not known.
     unheard: Vec<&'a AgentJson>,
 }
 
@@ -245,15 +271,41 @@ impl Lack<'_> {
         let nobody = self.nobody && named;
         if nobody {
             why.push("no agent is known to be in it".to_owned());
-        } else if self.away.is_empty() && self.astray.is_empty() && self.unheard.is_empty() {
+        } else if [&self.closed, &self.away, &self.astray, &self.unheard]
+            .iter()
+            .all(|v| v.is_empty())
+        {
             why.push("none can run them".into());
+        }
+        for a in &self.closed {
+            let id = &a.agent_id;
+            let (state, start) = match (&a.pool, a.state.as_str()) {
+                (None, _) if named => (
+                    " (not connected since the coordinator started, pool not known)",
+                    " and start it",
+                ),
+                (None, _) => (
+                    " (not connected since the coordinator started)",
+                    " and start it",
+                ),
+                (_, "connected") => ("", ""),
+                _ => (" (and not connected)", " and start it"),
+            };
+            why.push(format!("{id} is closed{state}"));
+            remedy.push(format!("`orbd agent open {id}`{start}"));
         }
         for a in &self.astray {
             let pool = a.pool.as_deref().unwrap_or_default();
             let id = &a.agent_id;
-            why.push(format!("{id} is in pool {pool}, which no orb type uses"));
+            let (closed, open) = match a.closed() {
+                Some(_) => ("closed, and ", format!(", and `orbd agent open {id}`")),
+                None => ("", String::new()),
+            };
+            why.push(format!(
+                "{id} is {closed}in pool {pool}, which no orb type uses"
+            ));
             remedy.push(format!(
-                "correct ORBD_POOL of {id}, or `pool` of the orb types"
+                "correct ORBD_POOL of {id}, or `pool` of the orb types{open}"
             ));
         }
         if !away.is_empty() {
@@ -283,8 +335,11 @@ impl Lack<'_> {
             remedy.push("start one that can".into());
         }
         // One that is only away may often be. A pool that nobody is in is misspelt, unless one
-        // that has yet to connect is in it.
-        let error = !self.astray.is_empty() || nobody && self.unheard.is_empty();
+        // that has yet to connect is in it. A closed one that has yet to connect may be of
+        // another pool, if others of this one are known.
+        let closed = self.closed.iter().any(|a| a.pool.is_some())
+            || !self.closed.is_empty() && (self.away.is_empty() || !named);
+        let error = closed || !self.astray.is_empty() || nobody && self.unheard.is_empty();
         Cause {
             severity: match error {
                 true => Severity::Error,
@@ -333,7 +388,10 @@ pub async fn agent_list(socket: &Path, json: bool) -> Result<String, CliError> {
     let mut out = String::new();
     for a in &listed.agents {
         let overflow = if a.overflow { " (overflow)" } else { "" };
-        let state = format!("{}{overflow}{}", a.state, listed.pool_of(a));
+        let mut state = format!("{}{overflow}{}", a.state, listed.pool_of(a));
+        if let Some(closed) = a.closed() {
+            state += &format!(", {closed}");
+        }
         let days = a.certificate_expires_unix_ms.saturating_sub(now) / 86_400_000;
         let disk = match (
             a.disk_free_bytes,
@@ -378,6 +436,100 @@ pub async fn agent_list(socket: &Path, json: bool) -> Result<String, CliError> {
     Ok(out)
 }
 
+/// `orbd agent close`: closes it, and says which orb types have no agent now and what is still on
+/// it.
+pub async fn agent_close(socket: &Path, id: &str) -> Result<String, CliError> {
+    let r = admin_client(socket)
+        .await?
+        .close_agent(pb::CloseAgentRequest {
+            agent_id: id.into(),
+        })
+        .await
+        .map_err(|s| agent_error(&s, id, "closed"))?
+        .into_inner();
+    let since_ms = r.since_unix_ms;
+    let closed = Closed { since_ms };
+    let mut out = format!(
+        "{id} is {closed}: it gets no new orbs, and none is moved to it, until `orbd agent open \
+         {id}`\n"
+    );
+    // It is closed whether or not this is known.
+    let types = match list_agents(socket).await {
+        Ok(listed) => listed.lacking_with(id),
+        Err(_) => vec![],
+    };
+    if !types.is_empty() {
+        out += &format!(
+            "new orbs of type {} are refused now: no other agent can take them (`orbd status` says \
+             why)\n",
+            types.join(", ")
+        );
+    }
+    let list = |out: &mut String, what: &str, lines: &[String]| {
+        *out += what;
+        for l in lines {
+            *out += &format!("  {l}\n");
+        }
+    };
+    if !r.held.is_empty() {
+        let what = "not empty: its orbs run, sleep and wake there as before. Removing it now would \
+                    lose:\n";
+        list(&mut out, what, &r.held);
+    }
+    if !r.moves.is_empty() {
+        let what = "moves that are not over, and what becomes of them if it is removed now:\n";
+        list(&mut out, what, &r.moves);
+    }
+    if !r.unknown.is_empty() {
+        out += &format!("there may be more on it than is said here: {}\n", r.unknown);
+    } else if r.held.is_empty() && r.moves.is_empty() {
+        out += "nothing is on it\n";
+    }
+    Ok(out)
+}
+
+/// `orbd agent open`.
+pub async fn agent_open(socket: &Path, id: &str) -> Result<String, CliError> {
+    let r = admin_client(socket)
+        .await?
+        .open_agent(pb::OpenAgentRequest {
+            agent_id: id.into(),
+        })
+        .await
+        .map_err(|s| agent_error(&s, id, "opened"))?
+        .into_inner();
+    let mut out = match r.was_closed {
+        true => format!("{id} is open"),
+        false => format!("{id} was open already"),
+    };
+    out += match r.connected {
+        true => ": it gets new orbs\n",
+        false => {
+            ", but not connected: it gets new orbs once it is. If its state directory is gone it \
+             never will be (README, \"Emptying a host\")\n"
+        }
+    };
+    Ok(out)
+}
+
+/// `id` was not `done`, or that is not known.
+fn agent_error(s: &tonic::Status, id: &str, done: &str) -> CliError {
+    use tonic::Code;
+    match s.code() {
+        Code::NotFound | Code::InvalidArgument => {
+            let mut e = CliError::from_status(s, Some(&format!("{id} was not {done}")));
+            e.hint = None; // of orbs
+            e
+        }
+        // It may have ended after it saved that.
+        _ => CliError::new(
+            Exit::Failed,
+            format!("it is not known whether {id} was {done}: {}", s.message()),
+        )
+        .hint("`orbd agent list` says whether it is closed"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
@@ -410,8 +562,9 @@ Problem kinds (stable; `kind` in --json), worst first:
                       Amp did not say which threads are archived (only with
                       amp_api_token_file)
   no_agent_for_type   no agent can take new orbs of an orb type now, so they are refused: none
-                      that can run it is in its pool, or connected (warning; error where the
-                      name of a pool looks misspelt)
+                      that can run it is in its pool, connected and open (warning; error where
+                      one is closed, or the name of a pool looks misspelt)
+  agent_closed        an operator closed an agent: it gets no new orbs until it is opened
   pool_unused         an agent is in a pool that no orb type uses, so it gets no new orbs
   orbs_archived       asleep orbs of archived threads (cleanup candidates; only with
                       amp_api_token_file)
@@ -606,6 +759,13 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
     for a in agents.iter().filter(|a| a.state != "removed") {
         let id = a.agent_id.as_str();
         let on: Vec<&OrbJson> = orbs.iter().filter(|o| o.host() == id).collect();
+        if let Some(closed) = a.closed() {
+            let what = format!("{id} is {closed}: no orbs are placed on it or moved to it");
+            let p = Problem::new(Severity::Info, "agent_closed", what).agent(id);
+            out.push(p.hint(format!(
+                "`orbd agent open {id}` once it may have orbs again"
+            )));
+        }
         if let Some(seen) = a.refused_epoch.filter(|e| !epoch::plausible(*e, now)) {
             out.push(
                 Problem::new(
@@ -1093,10 +1253,11 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             let mut row = vec![
                 a.agent_id.clone(),
                 format!(
-                    "{}{}{}",
+                    "{}{}{}{}",
                     a.state,
                     if a.overflow { " (overflow)" } else { "" },
-                    of_agents.pool_of(a)
+                    of_agents.pool_of(a),
+                    a.closed().map_or("", |_| ", closed")
                 ),
                 format!("{}/{}", a.running_orbs, a.orbs),
                 format!("{}/{}", a.vcpus_booked, a.vcpus),
@@ -1249,6 +1410,7 @@ mod tests {
             refused_epoch: None,
             heard: state == "connected",
             missing_start: false,
+            closed_since_unix_ms: None,
         }
     }
 
@@ -1414,6 +1576,43 @@ mod tests {
         let why = format!("{nobody}; {astray}; {not_yet}, so their pool is not known: a");
         says(&l, Error, &why, &format!("{correct}; or start a"));
         assert_eq!(l.placement_problems().len(), 1, "s is named once");
+
+        // A closed one that may be the one is an error, with what else could take them.
+        let close = |mut l: Listed, id: &str| {
+            let a = l.agents.iter_mut().find(|a| a.agent_id == id).unwrap();
+            a.closed_since_unix_ms = Some(1);
+            l
+        };
+        let l = close(
+            listed(D, &[("a", D, true, true), ("b", D, true, true)]),
+            "a",
+        );
+        assert_eq!((lacking(&l), l.lacking_with("a")), (vec![], vec![]));
+        let agents = [
+            ("a", D, true, true),
+            ("b", D, false, true),
+            ("c", D, true, false),
+        ];
+        let mut l = close(listed(D, &agents), "a");
+        let open = "`orbd agent open a`";
+        let why = "a is closed; not connected: b";
+        says(&l, Error, why, &format!("{open}; or start b"));
+        assert_eq!(l.lacking_with("a"), ["t", "u"]);
+        assert_eq!(l.lacking_with("b"), [""; 0]);
+        l.wakes_agents = true;
+        assert_eq!(lacking(&l), [], "b may be woken");
+        let mut l = close(l, "b");
+        l.wakes_agents = true;
+        let why = "a is closed; b is closed (and not connected)";
+        let both = format!("{open}; or `orbd agent open b` and start it");
+        says(&l, Error, why, &both);
+        // One that cannot run them is no reason.
+        let l = close(listed(D, &[("a", D, true, false)]), "a");
+        says(&l, Warning, "none can run them", "start one that can");
+        let l = close(listed("sopt", &[("a", "spot", true, true)]), "a");
+        let why = format!("{nobody}; a is closed, and in pool spot, which no orb type uses");
+        let both = format!("correct ORBD_POOL of a, or `pool` of the orb types, and {open}");
+        says(&l, Error, &why, &both);
     }
 
     #[test]

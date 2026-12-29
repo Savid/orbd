@@ -790,6 +790,11 @@ service Admin {
   // has the only copy of one, unless forced: those stay recorded on it (unavailable), and
   // cannot be moved off a host that is gone, nor deleted.
   rpc RemoveAgent(RemoveAgentRequest) returns (RemoveAgentResponse);
+  // The agent gets no new orbs, and none is moved to it, until OpenAgent; its orbs run, sleep,
+  // wake and leave as before. It need not be connected. Closing a closed one keeps since when
+  // it is. NOT_FOUND also if it was removed.
+  rpc CloseAgent(CloseAgentRequest) returns (CloseAgentResponse);
+  rpc OpenAgent(OpenAgentRequest) returns (OpenAgentResponse);
   // The operator says that no other coordinator runs: from its next start on, the agents
   // that refuse this one because they have seen a higher epoch accept it.
   rpc TakeOver(TakeOverRequest) returns (TakeOverResponse);
@@ -840,6 +845,8 @@ message AgentInfo {
   bool heard = 19;
   // It says that it has seen a start of the coordinator that the database does not know.
   bool missing_start = 20;
+  // Since when it is closed (CloseAgent); 0: it is not.
+  uint64 closed_since_unix_ms = 22;
   // The pool it is in, as it last said; empty if it has not since the coordinator started.
   string pool = 24;
 }
@@ -1137,6 +1144,28 @@ message CopyRequest {
 
 message MoveOrbResponse {
   string message = 1;
+}
+
+message CloseAgentRequest {
+  string agent_id = 1;
+}
+
+message CloseAgentResponse {
+  uint64 since_unix_ms = 1;
+  // What RemoveAgent would find now: the orbs that would be lost, and moves.
+  repeated string held = 2;
+  repeated string moves = 3;
+  // Why there may be more on it than that; empty if there is not.
+  string unknown = 4;
+}
+
+message OpenAgentRequest {
+  string agent_id = 1;
+}
+
+message OpenAgentResponse {
+  bool was_closed = 1;
+  bool connected = 2;
 }
 
 message RemoveAgentRequest {
