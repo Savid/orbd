@@ -1,6 +1,6 @@
 # Routine bumps arrive as one grouped PR per ecosystem each week; major updates
 # (including 0.x minor bumps, which are breaking in Cargo) come as individual PRs.
-# Nothing merges automatically: a maintainer reviews every PR (see README).
+# Nothing merges automatically: a maintainer reviews every PR.
 version: 2
 updates:
   - package-ecosystem: cargo

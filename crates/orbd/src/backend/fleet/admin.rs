@@ -157,7 +157,7 @@ impl Admin for AdminService {
                 true => "no agent refuses this coordinator: nothing was changed".into(),
                 false => format!(
                     "nothing was changed: {} for an epoch that no coordinator's clock can have \
-                     given: the agent's own record is wrong, or this host's clock is (README, \"Restored backups\")",
+                     given: the agent's own record is wrong, or this host's clock is. {EPOCH_FIX}",
                     match wrong.len() {
                         1 => format!("only {} refuses this coordinator,", wrong[0]),
                         _ => format!("{} refuse this coordinator, each", wrong.join(", ")),
@@ -272,6 +272,12 @@ fn lines(t: &crate::coordinator::removal::Ties) -> Vec<String> {
     t.held.iter().cloned().chain(unknown).collect()
 }
 
+/// What to do about an agent that has seen an epoch no clock can have given.
+pub const EPOCH_FIX: &str = "Check this host's clock first: if it was far behind, set it right and \
+     restart the coordinator. Only else correct the agent's record: stop the agent and run \
+     `sqlite3 agent.sqlite \"UPDATE meta SET value = '0' WHERE key = 'controller_epoch'\"` in its \
+     state directory";
+
 /// `orbd agent take-over`: returns what to do next.
 pub async fn cli_take_over(socket: &std::path::Path) -> anyhow::Result<String> {
     let r = client(socket)
@@ -289,7 +295,7 @@ pub async fn cli_take_over(socket: &std::path::Path) -> anyhow::Result<String> {
     if !r.implausible_agent_ids.is_empty() {
         out += &format!(
             ". Still not: {}, with an epoch that no coordinator's clock can have given, or this host's \
-             clock is wrong",
+             clock is wrong. {EPOCH_FIX}",
             r.implausible_agent_ids.join(", ")
         );
     }

@@ -1,0 +1,88 @@
+# orbd's coordinator reads this file at its start, from /etc/orbd/orbd.yaml or $ORBD_CONFIG.
+# A line with "#" right before a setting shows its default, or an example if it says so.
+# To change one, remove the "#". Agents are set by environment: see `orbd agent --help`.
+
+config_version: v2
+
+# Where agents find the coordinator. Its certificate has this name.
+public_url: https://orbd:7443
+# More addresses of the same coordinator, for agents that cannot reach public_url. Example:
+#extra_urls: [https://192.0.2.10:7443]
+
+# The orb provider in Amp. Without it, the coordinator takes no jobs.
+provider:
+  token_file: /etc/orbd/tokens/provider
+  # Tokens that you are replacing. Without them, Amp no longer reaches their orbs. Example:
+#  retired_token_files: [/etc/orbd/tokens/provider-old]
+
+# What a thread can ask for, by the same names as in Amp. The first is the default.
+orb_types:
+  - id: 2vcpu-4gb
+    vcpus: 2                   # 1 or an even number
+    memory_mib: 4096
+    disk_gib: 40               # the most it may use; at least 5, the size of Amp's image
+#    kvm: false                # /dev/kvm in the orb, on agents with ORBD_NESTED_KVM=true
+#    arch: amd64               # arm64 for Macs; a list is tried in order: [amd64, arm64]
+#    pool: default             # only hosts with this ORBD_POOL take it
+  # Orbs that reach only these destinations, see docs/security.md. Example:
+#  - id: untrusted-2vcpu-4gb
+#    vcpus: 2
+#    memory_mib: 4096
+#    disk_gib: 40
+#    egress:
+#      domains: [ampcode.com, "*.ampcode.com"]
+#      ports: ["tcp:443"]
+#      allow: ["tcp:140.82.112.0/20:22"]
+
+# Orbs that slept this long are deleted, with all work that was not pushed. 0: never.
+#idle_orb_ttl_days: 30
+# Each host keeps room to wake this many sleeping orbs, the largest. New orbs that would
+# need it go elsewhere or are refused. 0: new orbs may fill a host.
+#wake_room_orbs: 0
+# Disk that a host keeps free for each running orb to grow.
+#running_orb_disk_headroom_gib: 10
+# A personal access token with only the scope `amp.api:threads.meta:read`. With it,
+# `orbd orb list --archived` lists the orbs of archived threads. Example:
+#amp_api_token_file: /etc/orbd/tokens/amp-api
+# Prometheus metrics, without a password. Off by default. Example:
+#metrics_listen: 0.0.0.0:9464
+
+# Backups of sleeping orbs, see docs/store.md. Off by default. Example:
+#backup:
+#  endpoint: http://192.0.2.20:8333   # as the coordinator and every host reach it
+#  bucket: orbs                       # exists already, and nothing else uses it
+#  region: us-east-1                  # the default
+#  access_key_id: orbd
+#  secret_access_key_file: /etc/orbd/tokens/s3
+#  key_file: /var/lib/orbd/backup.key # the default; without this file no backup can be read
+#  ca_file: /etc/orbd/s3-ca.pem       # for https with an authority of your own
+#  upload_mbit: 0                     # the most that one backup sends; 0: no limit
+#  download_mbit: 0                   # the most that one restore fetches; 0: no limit
+#  after_secs: 120                    # how long an orb sleeps before its backup
+
+# Orbs at boat.dev, see docs/boat.md. Off by default. Example:
+#boat:
+#  api_key_file: /etc/orbd/tokens/boat
+#  capacity: { vcpus: 4, memory_mib: 8192 }  # what may run at once: your spending limit
+#  auto_stop_secs: 86400                     # the default; 0: never. The free trial needs 7200
+#  api_url: https://boat.dev/api/v1
+# Where new orbs go, in this order. Only together with `boat:`.
+#prefer: [local, boat]
+
+# Starts your hosts when an orb needs one, and stops them when none runs. One command for
+# all hosts, so not with pools. Program and arguments, no shell. Off by default. Example:
+#wake:
+#  command: [/etc/orbd/start-hosts]
+#  timeout_secs: 180                  # how long an orb waits for a host, at most 200
+#  sleep_command: [/etc/orbd/stop-hosts]
+#  sleep_after_idle_secs: 7200        # how long no orb ran; no default
+#  hook_timeout_secs: 120             # either command is killed after this
+
+# Hardly ever needed:
+#listen: 0.0.0.0:7443
+#state_dir: /var/lib/orbd             # keys and records
+#heartbeat_interval_ms: 5000
+#amp_url: https://ampcode.com
+#amp_cli: amp
+#amp_cli_update_interval_secs: 21600  # 0: never
+#dispatch_exe: /usr/local/bin/orbd    # example; default: the running program

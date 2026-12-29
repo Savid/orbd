@@ -574,11 +574,12 @@ fn an_epoch_that_cannot_be_is_left_out() {
     let j = c.admin(&["agent", "take-over"]);
     assert_ok(&j, "take-over");
     assert!(j.stdout.contains("Still not: agent-b"), "{}", j.stdout);
+    assert!(j.stdout.contains("sqlite3 agent.sqlite"), "{}", j.stdout);
     c.kill_coordinator();
     c.start_coordinator("");
     c.wait_connected(1);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
-    // As the README says.
+    // As `take-over` says.
     c.kill_agent(B);
     sql(
         &c,

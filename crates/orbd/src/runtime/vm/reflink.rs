@@ -105,7 +105,7 @@ pub fn probe(state_dir: &Path) {
         }
         Err(e) => {
             PROBED.store(UNSUPPORTED, Ordering::Relaxed);
-            tracing::info!(filesystem = %fs, state_dir = %state_dir.display(), reason = %e, "no reflinks in the state directory: every orb disk and project snapshot is a full copy (XFS or btrfs would share blocks; see the README's host setup)");
+            tracing::info!(filesystem = %fs, state_dir = %state_dir.display(), reason = %e, "no reflinks in the state directory: every orb disk and project snapshot is a full copy (XFS or btrfs would share blocks; see docs/setup.md in orbd's repository)");
         }
     }
     if fs == "btrfs" {

@@ -2,8 +2,8 @@
 
 - `kernel/`: `build.sh` builds the pinned Linux 7.3 guest kernel (`bzImage`, final
   `config`, `bzImage.sha256`, `manifest.txt`) from `orbd.config`. Everything is built in:
-  no modules, no initrd. Its security modules are Landlock and Yama (README, "Inside an
-  orb"). `ARCH=arm64` builds an `Image` for macOS agents.
+  no modules, no initrd. Its security modules are Landlock and Yama ("Inside an orb",
+  below). `ARCH=arm64` builds an `Image` for macOS agents.
 - `builder/`: the container macOS agents build orb images in.
 - `rootfs/`: files the image pipeline (`crates/orbd/src/image/`) adds to Amp's image as
   one extra layer (units, and the hardening sysctls in `etc/sysctl.d`), next to the
@@ -39,3 +39,25 @@ generates one on first boot) with `/var/lib/dbus/machine-id` linked to it.
 `/etc/hosts`), which renames project-snapshot clones on their first boot.
 `amp-headless.service` and `amp-headless-bootstrap.service` have a drop-in that keeps
 them down until `Wake` has delivered credentials (`/run/orbd-guest/credentials-ready`).
+
+## Inside an orb
+
+Amp's agent and its tools all run as `user`, who has passwordless sudo. The kernel and
+`etc/sysctl.d/60-orbd-hardening.conf` (which says what each setting does) bind only processes
+that cannot use sudo, e.g. in a sandbox that sets `no_new_privs`.
+
+They do not keep processes of `user` apart. Yama limits attaching only: reading another
+process's `/proc/<pid>/environ`, `fd`, `cwd` or `root` is read access, which any process of
+`user` has. `hidepid` never hides a process from its own uid either. A Landlock sandbox or a
+PID namespace does; else keep a secret under another uid.
+
+## A new guest kernel
+
+A QEMU checkpoint names the kernel file by path and digest, and restores only while that file
+is unchanged. So a new kernel costs every QEMU orb its checkpoint, also those the agent saved
+when it stopped for the update: they boot once from their disks, without their programs. A
+Firecracker restore does not read the kernel: its orbs wake on the one they slept with, and
+get the new one at their next boot from disk.
+
+`orbd-guest` and the sysctl file reach only new disks made from the image. An orb keeps its
+disk as it was, and a disk made from a project snapshot has the snapshot's.

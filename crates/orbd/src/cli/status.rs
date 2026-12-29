@@ -3,6 +3,7 @@
 use super::orbs::{OrbJson, fetch};
 use super::{CliError, Exit, admin_client, age, gib, gib_short, table, to_json, utc};
 use crate::backend::Closed;
+use crate::backend::fleet::admin::EPOCH_FIX;
 use crate::coordinator::epoch;
 use crate::model::{PoolId, unix_ms_now};
 use orbd_proto::control::v1 as pb;
@@ -506,7 +507,7 @@ pub async fn agent_open(socket: &Path, id: &str) -> Result<String, CliError> {
         true => ": it gets new orbs\n",
         false => {
             ", but not connected: it gets new orbs once it is. If its state directory is gone it \
-             never will be (README, \"Emptying a host\")\n"
+             never will be: remove it, and join the host under a new name\n"
         }
     };
     Ok(out)
@@ -554,6 +555,9 @@ Problem kinds (stable; `kind` in --json), worst first:
   orb_failing         an orb's spawn, pause or delete failed lately (info when a refused
                       spawn fits now)
   orb_command_stuck   a command has been in flight for over 10 minutes
+  orb_move_stuck      a move of an orb waits for something, or keeps failing
+  orb_move_slow       a move of an orb takes over 10 minutes
+  orb_copy            another agent has a copy of an orb too, which is not used
   database_restored   the coordinator's database was put back from a backup, and agents have
                       not connected since. A backup from the coordinator's last run is not
                       noticed: after putting any back, connect all agents first
@@ -771,7 +775,7 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 .orbs([id])
                 .hint(format!(
                     "`orbd orb locate {id} --on {host}` prints what each agent has, and when it \
-                     was last used; README, \"Restored backups\", says how a copy goes"
+                     was last used. Look at that before you remove the copy: `orbd orb --help` says how"
                 )),
             );
         }
@@ -799,7 +803,7 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 )
                 .agent(id)
                 .orbs(on.iter().map(|o| o.amp_orb_id.as_str()))
-                .hint("`orbd agent take-over` leaves it out; README, \"Restored backups\", says what to do".into()),
+                .hint(format!("`orbd agent take-over` leaves it out. {EPOCH_FIX}")),
             );
             continue;
         }

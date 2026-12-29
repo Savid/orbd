@@ -87,7 +87,7 @@ jobs:
         env:
           ORBD_TEST_NFT: "1"
 
-  # Backups in the two object stores that the README names, in containers.
+  # Backups in the two object stores that docs/store.md names, in containers.
   stores:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

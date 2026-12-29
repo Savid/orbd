@@ -968,8 +968,7 @@ pub const FORWARD_FIX: &str = "allow traffic from orbd* out and its replies back
      RELATED,ESTABLISHED -j ACCEPT`, saved to survive a reboot; firewalld: `firewall-cmd \
      --permanent --zone=trusted --add-interface=orbd+` and `--reload`; nftables: \
      `iifname \"orbd*\" accept` and `oifname \"orbd*\" ct state established,related accept` \
-     in your forward chain), or run the agent in a container of its own; see \"Host \
-     firewalls\" in orbd's README";
+     in your forward chain), or run the agent in a container of its own";
 
 /// A probe of the path orb traffic takes out of this network namespace: a veth whose
 /// name matches orbd's `orbd*` rules and a namespace behind it, on a /30 of
@@ -2235,7 +2234,7 @@ mod tests {
     /// The forwarding probe, through orbd's real table in real namespaces: it works
     /// alone; another firewall's forward chain with policy drop (as iptables-nft sets one
     /// up for ufw or Docker), or with a final iptables REJECT under policy accept (RHEL's
-    /// firewalld-less iptables), drops it; the README's nftables rules make it work again;
+    /// firewalld-less iptables), drops it; the nftables rules of [`FORWARD_FIX`] make it work again;
     /// a DNS server that answers nobody leaves it unknown; and it leaves nothing behind.
     /// In a throwaway user, network and mount namespace (this test runs itself again
     /// inside `unshare -rnm`). Skipped where that or nft is unavailable, unless
@@ -2295,10 +2294,10 @@ mod tests {
         // Out alone is not enough: the replies are dropped.
         nft("add rule ip filter FORWARD iifname \"orbd*\" accept\n").unwrap();
         assert_eq!(probe(), dropped, "replies dropped");
-        // The README's nftables rules.
+        // The nftables rules of [`FORWARD_FIX`].
         nft("add rule ip filter FORWARD oifname \"orbd*\" ct state established,related accept\n")
             .unwrap();
-        assert_eq!(probe(), works, "the README's rules");
+        assert_eq!(probe(), works, "the rules of FORWARD_FIX");
         // Policy accept with a final REJECT: iptables-nft's own where it is installed
         // (an xt target to nft), else nftables' reject.
         nft("delete table ip filter\n").unwrap();

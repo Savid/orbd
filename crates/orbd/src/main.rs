@@ -51,9 +51,9 @@ struct OperatorArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the coordinator (wraps one `amp orb provider` per offering).
+    /// Run the coordinator: it takes jobs from Amp and places orbs on agents.
     Coordinator(CoordinatorArgs),
-    /// Run an agent on a compute host (or manage agents: `orbd agent list|remove`).
+    /// Run an agent on a compute host, or manage agents (`orbd agent list|close|open|remove`).
     #[command(args_conflicts_with_subcommands = true)]
     Agent {
         #[command(subcommand)]
@@ -91,7 +91,7 @@ enum Command {
         #[command(flatten)]
         op: OperatorArgs,
     },
-    /// Inspect, pause or delete orbs (run on the coordinator).
+    /// Inspect, pause, move, restore or delete orbs (run on the coordinator).
     #[command(subcommand)]
     Orb(OrbCommand),
     /// Handle one Amp dispatch job from the environment (run by `amp orb provider`).
@@ -398,6 +398,7 @@ struct AgentArgs {
     /// `extra_urls`. Its host must be named on the coordinator's certificate.
     #[arg(long, env = "ORBD_COORDINATOR_URL")]
     coordinator_url: Option<String>,
+    /// Where the agent keeps its orbs, images and key.
     #[arg(long, env = "ORBD_STATE_DIR", default_value = "/var/lib/orbd")]
     state_dir: PathBuf,
     /// DNS servers for orbs, comma-separated.
@@ -407,10 +408,11 @@ struct AgentArgs {
     /// orbs' own workloads (e.g. Docker networks) do not use. Applies to new orbs.
     #[arg(long, env = "ORBD_GUEST_NETWORK", default_value_t = Default::default())]
     guest_network: orbd::config::agent::GuestNetwork,
-    /// Overrides the detected vCPU ceiling.
+    /// vCPUs for running orbs, together [default: all but one].
     #[arg(long, env = "ORBD_CAPACITY_VCPUS")]
     capacity_vcpus: Option<u32>,
-    /// Overrides the detected memory ceiling.
+    /// Memory for running orbs, together [default: all but 2 GiB or
+    /// 10%, whichever is more].
     #[arg(long, env = "ORBD_CAPACITY_MEMORY_MIB")]
     capacity_memory_mib: Option<u64>,
     /// Limits what orbs may allocate on disk [default: the filesystem's size].
@@ -455,7 +457,8 @@ struct AgentArgs {
     #[arg(long, env = "ORBD_ORB_NETWORK_MIB_S")]
     orb_network_mib_s: Option<u32>,
     /// MiB/s one VM orb may read from and write to its disk, together, from its next
-    /// start or wake (Firecracker 1.19 or later, QEMU) [default: 0, no limit].
+    /// start or wake (Firecracker 1.19 or later, QEMU) [default: 0, no limit]. Under a low
+    /// limit an orb may not finish writing before it sleeps, and loses that if it must boot.
     #[arg(long, env = "ORBD_ORB_DISK_MIB_S")]
     orb_disk_mib_s: Option<u32>,
     /// Prometheus listener, e.g. `127.0.0.1:9465`.
@@ -490,7 +493,8 @@ struct AgentArgs {
     /// development only).
     #[arg(long, env = "ORBD_VMM_JAIL", default_value_t = Default::default())]
     vmm_jail: orbd::config::agent::JailMode,
-    /// First uid and gid of jailed VMMs; each orb's VMM gets its own above it.
+    /// First uid and gid of jailed VMMs; each orb's VMM gets its own above it, up to 2^24 of
+    /// them. Nothing else on the host may use these.
     #[arg(long, env = "ORBD_VMM_JAIL_UID_BASE", default_value_t = orbd::config::agent::DEFAULT_JAIL_UID_BASE)]
     vmm_jail_uid_base: u32,
     /// Log every new connection an orb in orbd's network namespaces (Linux VMs) starts:

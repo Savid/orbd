@@ -1239,7 +1239,7 @@ fn a_backup_bigger_than_it_says() {
     assert_eq!(wrote.map_or(0, |m| m.blocks()), 0);
 }
 
-/// The README's steps for a lost coordinator, on hosts that kept their state: every orb is
+/// The steps of docs/operations.md for a lost coordinator, on hosts that kept their state: every orb is
 /// where it was, and no thread gets another one.
 #[test]
 fn a_lost_coordinator_and_its_hosts() {

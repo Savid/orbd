@@ -142,7 +142,9 @@ docker run -d --name "$coord" --network "$id" -v "$coord:/var/lib/orbd" \
 wait_for 30 "the dispatch socket" docker exec "$coord" test -S /var/lib/orbd/dispatch.sock
 coord_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$coord")
 token=$(docker exec "$coord" orbd join-token agent-1)
-# Exactly the documented agent flags (README): no --privileged. The amd64 QEMU offering
+# Exactly the documented agent flags (README): no --privileged. SYS_ADMIN is for the jails'
+# and sandboxes' namespaces and mounts, which Docker's AppArmor profile would deny; NET_ADMIN
+# for taps and nftables; a writable /proc/sys (systempaths) for forwarding. The amd64 QEMU offering
 # gives its orb /dev/kvm, which agents allow only with ORBD_NESTED_KVM=true. Sleeps are
 # written at once (no hold in RAM) so a paused orb has no VMM; the KVM gates cover holds.
 docker run -d --name "$agent" --network "$id" --stop-timeout 300 \

@@ -14,7 +14,7 @@
 //!
 //! That holds only while pf is enabled and the group's rules are loaded and evaluated
 //! (not skipped on `lo0`), and while `orbd-netgroup` really gives the group. Whether the
-//! rules also cover the LAN's and tailnet's ranges is the operator's ruleset (README).
+//! rules also cover the LAN's and tailnet's ranges is the operator's ruleset (docs/macos.md).
 //!
 //! QEMU orbs start only after a passing probe at most [`FRESH`] old; the agent also
 //! probes every [`FRESH`] in the background, so a fence that goes away is logged while
@@ -222,8 +222,8 @@ impl EgressFence {
     pub fn check(&self) -> Result<(), String> {
         let explain = |why: &str| {
             format!(
-                "QEMU orbs do not start without their egress fence: {why}; see the README's \
-                 macOS section, or set ORBD_ALLOW_UNFENCED_EGRESS=true to run them unfenced"
+                "QEMU orbs do not start without their egress fence: {why}; see \
+                 docs/macos.md in orbd's repository, or set ORBD_ALLOW_UNFENCED_EGRESS=true to run them unfenced"
             )
         };
         let probe = match &self.0.mode {
