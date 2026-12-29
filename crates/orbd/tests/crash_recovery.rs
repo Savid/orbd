@@ -651,6 +651,40 @@ fn a_passing_refusal_for_room_retries_the_orb_where_it_is() {
     assert!(c.fake_orb("agent-a", "amp-1").running);
 }
 
+/// An orb that its agent refused before it started takes the room kept for wakes there no
+/// more than a new one: its next spawn is refused with the reason, or places it anew.
+#[test]
+fn a_retried_orb_that_never_started_leaves_the_room_kept_for_wakes() {
+    let mut c = Cluster::new(&["agent-a"], 3);
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("wake_room_orbs: 1\n{yaml}")).unwrap();
+    c.start_coordinator("");
+    c.start_agent("agent-a", "agent::admit=1*off->3*return");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-s", &[]), "amp-s");
+    assert_ok(&c.dispatch("pause", "amp-s", &[]), "amp-s sleeps");
+    for orb in ["amp-1", "amp-2", "amp-3"] {
+        assert_ne!(c.dispatch("spawn", orb, &[]).code, 0, "{orb} refused once");
+    }
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2");
+    let refused = c.dispatch("spawn", "amp-3", &[]);
+    assert!(
+        refused
+            .stderr
+            .contains("InsufficientMemory: no host has capacity")
+            && refused.stderr.contains("agent-a: keeps room to wake"),
+        "{}",
+        refused.stderr
+    );
+    c.start_agent_with("spare", "", &[("ORBD_OVERFLOW", "true")]);
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "amp-3 placed anew");
+    assert!(c.fake_orb("spare", "amp-3").running);
+    assert_ok(&c.dispatch("spawn", "amp-s", &[]), "amp-s wakes");
+}
+
 /// A spawn sent to an agent that is then removed for good ends (failed: the agent will
 /// never answer), and the orb, never started, is placed anew on its next spawn.
 #[test]

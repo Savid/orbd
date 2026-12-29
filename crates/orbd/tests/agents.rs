@@ -183,6 +183,19 @@ fn new_orbs_spill_across_architectures_and_stay_on_theirs() {
     let full = c.dispatch("spawn", "amp-4", &[]);
     assert_ne!(full.code, 0, "amp-4 must not be placed:\n{}", full.stdout);
     assert_eq!(orbs(&c, "amd"), 0, "an arm64 orb went to amd");
+
+    // With `wake_room_orbs`, amd's room for a wake makes a new orb spill as well.
+    assert_ok(&c.dispatch("delete", "amp-3", &[]), "delete amp-3");
+    c.offering = OFFERING.into();
+    assert_ok(&c.dispatch("spawn", "amp-5", &[]), "amp-5");
+    assert_ok(&c.dispatch("pause", "amp-5", &[]), "pause amp-5 on amd");
+    c.kill_coordinator();
+    keep_wake_room(&c, 1);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-6", &[]), "amp-6");
+    assert!(c.fake_orb("mac", "amp-6").running, "amp-6 spilled to mac");
+    assert_eq!(kept_out(&c, "diverted"), 1);
 }
 
 /// `orbd agent remove` cuts the agent off for good: its session ends, it cannot
@@ -451,6 +464,19 @@ fn snapshot_misses_count_overflow_and_other_architectures() {
     assert!(c.fake_orb("amd", "amp-3").running, "amp-3 goes to amd");
     assert_eq!(placements(&c, "elsewhere"), 1);
     assert_eq!(placements(&c, "absent"), 0);
+
+    // amd holds project-2, but keeps its room to wake amp-3: a new orb spills for that.
+    let snap = [("ORB_SNAPSHOT_ID", "project-2")];
+    assert_ok(&c.dispatch("pause", "amp-3", &snap), "publish project-2");
+    c.kill_coordinator();
+    keep_wake_room(&c, 1);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-4", &snap), "amp-4");
+    assert!(c.fake_orb("mac", "amp-4").running, "amp-4 spilled to mac");
+    assert_eq!(placements(&c, "wake_room"), 1);
+    assert_eq!(placements(&c, "elsewhere"), 0);
+    assert_eq!(kept_out(&c, "diverted"), 1);
 }
 
 /// `log` without its colours.
@@ -584,6 +610,249 @@ fn new_orbs_leave_room_to_wake_the_orbs_asleep_on_their_host() {
     assert_eq!(placements(&c, "wake_room"), 1);
     assert_eq!(placements(&c, "elsewhere"), 0);
     assert_eq!(c.logs().matches(SNAPSHOT_MISS).count(), 1);
+}
+
+/// `wake_room_orbs: {n}` in the coordinator's config (before it starts).
+fn keep_wake_room(c: &Cluster, n: u32) {
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("wake_room_orbs: {n}\n{yaml}")).unwrap();
+}
+
+fn start_spare(c: &mut Cluster, orbs: u64) {
+    c.start_agent_with_env(
+        "spare",
+        &[
+            ("ORBD_OVERFLOW", "true"),
+            ("ORBD_CAPACITY_VCPUS", &(2 * orbs).to_string()),
+            ("ORBD_CAPACITY_MEMORY_MIB", &(2048 * orbs).to_string()),
+        ],
+    );
+}
+
+fn agent_json(c: &Cluster, id: &str) -> serde_json::Value {
+    let list = c.admin(&["agent", "list", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
+    let agents = v["agents"].as_array().unwrap();
+    agents.iter().find(|a| a["agent_id"] == id).unwrap().clone()
+}
+
+/// A batch of new orbs comes while a large and a small orb sleep on an always-on agent
+/// that is half full. By default the batch fills the agent and neither can wake. With
+/// `wake_room_orbs` it takes only the room that the so many largest wakes leave: one lets
+/// either of the two wake, two let both. The rest of the batch goes to the overflow
+/// agent, and is refused once that is full too.
+#[test]
+fn new_orbs_do_not_take_the_room_kept_for_wakes() {
+    const GIB: u64 = 1 << 30;
+    let big = [("ORB_TYPE", "fake-4vcpu-4gb")];
+    // How many of the batch the agent takes, and which sleeping orbs then wake.
+    for (n, taken, wakes) in [
+        (0, 3, [false, false]),
+        (1, 1, [true, false]),
+        (2, 0, [true, true]),
+    ] {
+        // Room for six default orbs: a running large and a small one, a sleeping large
+        // and a small one.
+        let mut c = Cluster::new(&["agent-a"], 6);
+        c.serve_orb_types("");
+        if n > 0 {
+            keep_wake_room(&c, n);
+        }
+        c.start_all();
+        c.wait_connected(1);
+        assert_ok(&c.dispatch("spawn", "amp-run-big", &big), "amp-run-big");
+        assert_ok(&c.dispatch("spawn", "amp-run", &[]), "amp-run");
+        assert_ok(&c.dispatch("spawn", "amp-big", &big), "amp-big");
+        assert_ok(&c.dispatch("spawn", "amp-small", &[]), "amp-small");
+        assert_ok(&c.dispatch("pause", "amp-small", &[]), "amp-small sleeps");
+        assert_ok(&c.dispatch("pause", "amp-big", &[]), "amp-big sleeps");
+        let status = || -> serde_json::Value {
+            serde_json::from_str(&c.admin(&["status", "--json"]).stdout).unwrap()
+        };
+        let kept = status()["kept_for_wakes"]["agent-a"].clone();
+        let memory = [None, Some(4 * GIB), Some(6 * GIB)][n as usize];
+        assert_eq!(kept["memory_bytes"].as_u64(), memory, "n={n}: {kept}");
+
+        start_spare(&mut c, (3 - taken).max(1));
+        c.wait_connected(2);
+        wait_until(Duration::from_secs(20), "spare reported its disk", || {
+            agent_json(&c, "spare")["disk_free_bytes"].is_u64()
+        });
+        for orb in ["amp-1", "amp-2", "amp-3"] {
+            assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        }
+        assert_eq!(c.fake_orbs("agent-a").len() as u64, 4 + taken, "n={n}");
+        assert_eq!(c.fake_orbs("spare").len() as u64, 3 - taken, "n={n}");
+        let refused = c.dispatch("spawn", "amp-4", &[]);
+        assert_eq!(refused.code != 0, n > 0, "spare has room only with n=0");
+        let kept = 2 + 2 * n;
+        let says = format!(
+            "InsufficientMemory: no host has capacity for this orb (2 vCPUs, 2.0 GiB memory, \
+             3.0 GiB disk headroom); agent-a: keeps room to wake orbs asleep there (memory: \
+             needs 2.0 GiB besides the {kept}.0 GiB kept, {kept}.0 GiB free, vCPUs: needs 2 \
+             besides the {kept} kept, {kept} free)"
+        );
+        assert_eq!(refused.stderr.contains(&says), n > 0, "{}", refused.stderr);
+        assert_eq!(refused.stderr.contains("Ask the operator"), n > 0);
+        let status = c.admin(&["status"]).stdout;
+        assert_eq!(status.contains("KEPT FOR WAKES"), n > 0, "{status}");
+        assert_eq!(status.contains("agent-a: takes no new orbs"), n > 0);
+        let refusals = u64::from(n > 0);
+        assert_eq!(kept_out(&c, "diverted"), if n > 0 { 3 - taken } else { 0 });
+        assert_eq!(kept_out(&c, "refused"), refusals);
+
+        // Nothing is kept from a wake.
+        for (orb, wakes) in ["amp-big", "amp-small"].into_iter().zip(wakes) {
+            let woke = c.dispatch("spawn", orb, &[]);
+            assert_eq!(woke.code == 0, wakes, "n={n} {orb}: {}", woke.stderr);
+        }
+    }
+}
+
+/// New orbs that room kept for wakes kept from an agent, by what became of them.
+fn kept_out(c: &Cluster, result: &str) -> u64 {
+    let want = format!("orbd_new_orbs_kept_out_total{{result=\"{result}\"}} ");
+    let metrics = c.metrics().unwrap_or_default();
+    let found = metrics
+        .lines()
+        .find_map(|l| l.strip_prefix(&want)?.parse().ok());
+    found.unwrap_or(0)
+}
+
+/// An overflow agent takes what the others keep out, down to the room its own sleeping
+/// orbs would need; one that is away is named in the refusal.
+#[test]
+fn an_overflow_agent_keeps_no_room_from_new_orbs() {
+    let mut c = Cluster::new(&["agent-a"], 1);
+    keep_wake_room(&c, 1);
+    c.start_coordinator("");
+    start_spare(&mut c, 2);
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-s", &[]), "amp-s on spare");
+    assert_ok(&c.dispatch("pause", "amp-s", &[]), "amp-s sleeps");
+    c.start_agent("agent-a", "");
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
+    assert!(c.fake_orb("agent-a", "amp-1").running);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "amp-1 sleeps");
+    for orb in ["amp-2", "amp-3"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        assert!(c.fake_orb("spare", orb).running, "{orb}");
+    }
+    assert_eq!(kept_out(&c, "diverted"), 2);
+    c.kill_agent("spare");
+    c.wait_connected(1);
+    let refused = c.dispatch("spawn", "amp-4", &[]);
+    assert!(
+        refused
+            .stderr
+            .contains("; spare: an overflow agent, not available now. Ask the operator"),
+        "{}",
+        refused.stderr
+    );
+}
+
+/// An agent keeps room for wakes only as far as they can run there at once: with disk
+/// for one of its two sleeping orbs, it keeps that and gives a new orb the rest, though
+/// memory and vCPUs would do for both. Disk alone can also be why it takes no new orbs.
+#[test]
+fn an_agent_keeps_no_room_for_wakes_it_cannot_run() {
+    let mut c = Cluster::with_runtime(
+        &["agent-a"],
+        8,
+        "fake",
+        "runtime:\n  fake:\n    memory_preserving_sleep: true\n    \
+         restore_keeps_checkpoint: true\n    disk: { free_gib: 9, total_gib: 100 }\n",
+    );
+    c.agent_env
+        .push(("ORBD_DISK_RESERVE_GIB".into(), "1".into()));
+    c.serve_orb_types("");
+    let big = [("ORB_TYPE", "fake-4vcpu-4gb")];
+    c.start_all();
+    // 8 GiB usable; a big orb needs 5, a small one 3.
+    for orb in ["big-1", "big-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &big), orb);
+        assert_ok(&c.dispatch("pause", orb, &[]), orb);
+    }
+    c.kill_coordinator();
+    keep_wake_room(&c, 2);
+    c.start_coordinator("");
+    c.wait_connected(1);
+    let refused = c.dispatch("spawn", "big-3", &big);
+    assert!(
+        refused.stderr.contains(
+            "InsufficientDisk: no host has capacity for this orb (4 vCPUs, 4.0 GiB memory, \
+             5.0 GiB disk headroom); agent-a: keeps room to wake orbs asleep there (disk: \
+             needs 5.0 GiB headroom besides the 5.0 GiB kept, 8.0 GiB usable)"
+        ),
+        "{}",
+        refused.stderr
+    );
+    let status = c.admin(&["status"]).stdout;
+    assert!(!status.contains("takes no new orbs"), "{status}");
+    assert_ok(&c.dispatch("spawn", "small-1", &[]), "small-1");
+    assert_ok(&c.dispatch("spawn", "big-1", &[]), "big-1 wakes");
+    assert_ok(&c.dispatch("pause", "big-1", &[]), "big-1 sleeps");
+    assert_ok(&c.dispatch("pause", "small-1", &[]), "small-1 sleeps");
+    // Now 5 and 3 are kept, all there is.
+    let status = c.admin(&["status"]).stdout;
+    assert!(status.contains("8.0G disk"), "{status}");
+    assert!(
+        status.contains("(fake-2vcpu-2gb: disk: needs 3.0 GiB headroom besides the 8.0 GiB kept"),
+        "{status}"
+    );
+}
+
+/// An orb its agent refuses for good stays there while the other agent keeps its room
+/// for a wake, and is told so.
+#[test]
+fn an_orb_refused_by_its_agent_is_told_that_the_others_keep_room() {
+    let mut c = Cluster::new(&["agent-b"], 1);
+    keep_wake_room(&c, 1);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-s", &[]), "amp-s");
+    assert_ok(&c.dispatch("pause", "amp-s", &[]), "amp-s sleeps");
+    picky(&mut c, "agent-a", 1);
+    c.wait_connected(2);
+    let first = c.dispatch("spawn", "amp-1", &[]);
+    assert_ne!(first.code, 0, "agent-a refuses its image");
+    let again = c.dispatch("spawn", "amp-1", &[]);
+    assert_ne!(again.code, 0);
+    assert!(
+        again.stderr.contains("agent-b: keeps room to wake"),
+        "{}",
+        again.stderr
+    );
+}
+
+/// Room kept for wakes counts as a `wake_room` miss when it keeps an orb from the host
+/// holding its snapshot, also if only an overflow agent or a spill target takes it. An orb that never
+/// started is kept out like a new one when it is placed anew.
+#[test]
+fn room_kept_for_wakes_is_kept_from_snapshots_and_new_placements_too() {
+    let mut c = Cluster::new(&["agent-b"], 2);
+    keep_wake_room(&c, 1);
+    c.start_coordinator("");
+    c.start_agent("agent-b", "");
+    c.wait_connected(1);
+    let snap = [("ORB_SNAPSHOT_ID", "project-1")];
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
+    assert_ok(&c.dispatch("pause", "amp-1", &snap), "publishes project-1");
+    assert_ok(&c.dispatch("spawn", "amp-2", &snap), "amp-2");
+    assert_eq!(placements(&c, "hit"), 1);
+
+    // agent-a has the most room and refuses amp-3's image; agent-b has room only for amp-1.
+    picky(&mut c, "agent-a", 4);
+    start_spare(&mut c, 2);
+    c.wait_connected(3);
+    assert_ne!(c.dispatch("spawn", "amp-3", &snap).code, 0);
+    assert!(c.fake_orbs("spare").is_empty(), "amp-3 went to agent-a");
+    assert_ok(&c.dispatch("spawn", "amp-3", &snap), "amp-3 placed anew");
+    assert!(c.fake_orb("spare", "amp-3").running);
+    assert_eq!(c.fake_orbs("agent-b").len(), 2);
+    assert_eq!(placements(&c, "wake_room"), 2, "at agent-a, then at spare");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 wakes");
 }
 
 /// An orb whose first spawn its agent refused for reasons of its own (here its image

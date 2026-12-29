@@ -1031,6 +1031,17 @@ message ListOrbsResponse {
   bool checks_threads = 2;
   // Why its last check failed; empty if it did not.
   string threads_error = 3;
+  reserved 4;
+  // Connected agents that keep room to wake orbs asleep on them from new orbs
+  // (`wake_room_orbs`).
+  repeated AgentWakeRoom wake_rooms = 5;
+}
+message AgentWakeRoom {
+  string agent_id = 1;
+  Resources kept = 2;
+  // Set while the agent takes no new orb of any type for it, though one would fit:
+  // what the smallest such type lacks.
+  string takes_no_new_orbs = 3;
 }
 
 message GetOrbRequest {

@@ -90,6 +90,12 @@ pub struct CoordinatorConfig {
     /// orb's disk size), on top of its next memory checkpoint. Sleeping orbs hold none.
     #[serde(default = "default_running_orb_disk_headroom_gib")]
     pub running_orb_disk_headroom_gib: u64,
+    /// Each always-on agent keeps room to wake this many of the orbs that lately went to
+    /// sleep or stopped on it, the largest that can run there at once: a new orb that
+    /// would take it goes to an overflow agent or a spill target, else is refused. 0 (the
+    /// default): new orbs only prefer agents that keep room for the largest one.
+    #[serde(default)]
+    pub wake_room_orbs: u32,
     /// Orbs asleep longer than this many days are deleted (0 never deletes). Amp sends
     /// no delete when a thread is archived, only a pause, so this is what frees the
     /// disks of abandoned orbs. An orb woken after it was deleted starts fresh from the

@@ -341,14 +341,13 @@ pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {
         .collect())
 }
 
-/// The room one pool keeps for waking the orbs asleep or stopped in it: the largest of
-/// their wakes' needs, resource by resource, as `core::wake_demand` sizes each (growth
-/// headroom up to `headroom`, plus the memory checkpoint of a memory-preserving orb,
-/// less what `releases` reports its wake frees, for the checkpoint generation it sleeps
-/// on). Aggregated here, not loaded orb by orb. Counts only orbs that may wake: known
+/// What waking each orb asleep or stopped in one pool needs, as `core::wake_demand` sizes
+/// it (growth headroom up to `headroom`, plus the memory checkpoint of a memory-preserving
+/// orb, less what `releases` reports its wake frees, for the checkpoint generation it
+/// sleeps on). Computed here, not from each orb's record. Only orbs that may wake: known
 /// asleep or stopped (not faulted) since `since_ms` or later, not retired, no delete
 /// begun, and not `excluded` (archived).
-pub fn wake_room(
+pub fn recent_wakes(
     c: &Connection,
     backend: &str,
     pool: &str,
@@ -356,7 +355,7 @@ pub fn wake_room(
     since_ms: u64,
     releases: &[(OrbId, crate::backend::WakeRelease)],
     excluded: &[OrbId],
-) -> Result<Resources> {
+) -> Result<Vec<Resources>> {
     let releases = serde_json::to_string(
         &releases
             .iter()
@@ -365,7 +364,7 @@ pub fn wake_room(
     )?;
     let excluded =
         serde_json::to_string(&excluded.iter().map(|id| id.to_string()).collect::<Vec<_>>())?;
-    Ok(c.query_row(
+    let mut st = c.prepare(
         "WITH rel(id, gen, bytes) AS (
              SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
                     json_extract(value, '$[2]')
@@ -394,9 +393,9 @@ pub fn wake_room(
                AND json_extract(o.observation_json, '$.observed_at_unix_ms') >= ?4
                AND NOT EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id)
                AND o.id NOT IN (SELECT value FROM json_each(?6)))
-         SELECT COALESCE(MAX(vcpus), 0), COALESCE(MAX(mem), 0),
-                COALESCE(MAX(growth + ckpt - MIN(freed, ckpt)), 0)
-         FROM w",
+         SELECT vcpus, mem, growth + ckpt - MIN(freed, ckpt) FROM w",
+    )?;
+    let rows = st.query_map(
         params![
             backend,
             pool,
@@ -412,7 +411,8 @@ pub fn wake_room(
                 disk_bytes: u(r, 2)?,
             })
         },
-    )?)
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// How an orb that never started was refused ([`unstarted`]).
@@ -1849,6 +1849,7 @@ pub(crate) mod tests {
         let policy = crate::coordinator::core::Policy {
             running_orb_disk_headroom: 10 * GIB,
             idle_orb_ttl: None,
+            wake_room_orbs: 0,
         };
         let res = |vcpus, mem_gib: u64, disk_gib: u64| Resources {
             vcpus,
@@ -1902,8 +1903,17 @@ pub(crate) mod tests {
             checkpoint_generation: g,
             bytes: gib * GIB,
         };
+        let largest = |wakes: Vec<Resources>| {
+            wakes.iter().fold(Resources::default(), |a, w| Resources {
+                vcpus: a.vcpus.max(w.vcpus),
+                memory_bytes: a.memory_bytes.max(w.memory_bytes),
+                disk_bytes: a.disk_bytes.max(w.disk_bytes),
+            })
+        };
         let room = |releases: &[(OrbId, crate::backend::WakeRelease)]| {
-            wake_room(&c, "fleet", "a", 10 * GIB, since, releases, &[archived.id]).unwrap()
+            largest(
+                recent_wakes(&c, "fleet", "a", 10 * GIB, since, releases, &[archived.id]).unwrap(),
+            )
         };
         // The big one held in RAM: its wake frees its checkpoint room; the small one
         // stopped without a checkpoint needs its growth and its next checkpoint.
@@ -1932,8 +1942,8 @@ pub(crate) mod tests {
         assert_eq!(room(&[]), res(8, 32, 42));
         assert_eq!(room(&[(big.id, freed(8, 32))]), res(8, 32, 42));
         assert_eq!(
-            wake_room(&c, "fleet", "empty", 10 * GIB, since, &[], &[]).unwrap(),
-            Resources::default()
+            recent_wakes(&c, "fleet", "empty", 10 * GIB, since, &[], &[]).unwrap(),
+            []
         );
     }
 

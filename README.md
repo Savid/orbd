@@ -312,6 +312,40 @@ placed without that room. This comes before the project snapshot (a new orb that
 its snapshot boots slower; one that fills an agent leaves that agent's sleeping orbs
 unable to wake).
 
+**Room kept for wakes.** That is only a preference: once no always-on agent has such room,
+new orbs fill it, e.g. a batch of them that never goes idle, and the orbs asleep there
+cannot wake. `wake_room_orbs: 2` in the coordinator's configuration makes it a rule: each
+always-on agent keeps room to wake the two largest of those orbs, for each resource apart,
+and takes no new orb that would need it. Such an orb goes to an overflow agent, or where
+its orb type spills (`arch`, `prefer`), as when the agents are full, and is refused if none
+of those takes it (`orbd_new_orbs_kept_out_total`, `diverted` or `refused`). With 1, one
+wake at a time is safe, and a second may find no room; with 0 (the default), it stays a
+preference, as it always does on overflow agents and on Boat.
+
+- Only orbs that never ran are kept out: new ones, and ones refused at their first spawn
+  when they are spawned again. Wakes and moves are not.
+- Room is kept for no more than the agent can run at once: the largest wakes first,
+  passing over each that no longer fits beside those before it. So of sleepers of 5, 4 and
+  4 GiB on an agent of 8 GiB, only the first has its room.
+- What counts is the agent's configured capacity. Where that is more memory than the host
+  has, several new orbs placed at the same moment can still use up what a wake needs.
+- **Change Orb…** ([Swapping an orb](#swapping-an-orb)) deletes the old orb and starts a
+  new one, so a swap can be refused where the old orb could have woken.
+- `orbd status` shows what each agent keeps, and says when one takes no new orbs for it.
+  What helps then is to delete orbs there or move sleeping ones away. Pausing a running one
+  may not: room is then kept for that one too.
+- An orbd older than this setting does not start with it: remove it before going back.
+
+What it costs: the room is kept on every always-on agent, all day for any orb that slept
+there in the last 24 hours, whether or not it wakes, and one very large sleeper can keep a
+whole agent even with 1. More orbs go to overflow agents, where they stay unless moved, are
+out of reach while that host is off, and have no room kept for their own wakes; with
+`arch: [amd64, arm64]` they may become arm64 orbs. For example, a week on two always-on
+agents of 55 GiB and two overflow ones, with 70 new orbs and about 160 wakes, replayed in a
+simplified model: with 0, 16 wakes were refused and 11 new orbs went to an overflow agent;
+with 2, no wake was refused, 23 new orbs went to one, and one was refused. Each always-on
+agent kept 24 GiB and 12 vCPUs while a 16 GiB and an 8 GiB orb slept there.
+
 An orb whose first spawn was refused before anything was created (its agent said
 nothing of it exists there) is not tied to that agent. Its next spawn places it anew like
 a new orb (`orbd_unstarted_orbs_replaced_total`), and the old agent is told to delete what
@@ -719,7 +753,8 @@ a new one. orbd needs no setup for it beyond orb types named in Amp exactly as i
 `orbd.yaml`. When a spawn follows a delete of the same orb, orbd starts a new orb of the
 type the spawn names, with that type's size, architecture and egress and a fresh disk, on
 whichever agent has room, which need not be the old one's. The old orb's room is free by
-then.
+then, but with `wake_room_orbs` the new one counts as a new orb: it can be refused for the
+room kept for others, where the old one could have woken.
 
 **Only Git work moves.** By Amp's docs (the page above and
 [Idle Orb Cleanup](https://ampcode.com/docs/orbs/self-hosted#idle-orb-cleanup)), Amp
