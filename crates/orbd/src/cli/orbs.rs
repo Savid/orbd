@@ -306,6 +306,14 @@ impl OrbJson {
         why.filter(|_| self.refused_for_room() && self.wake_blockers.is_empty())
     }
 
+    /// Whose log tells about it: its agent's, or the coordinator's if it has none (Boat).
+    fn log(&self) -> String {
+        match &self.agent_id {
+            Some(a) => format!("the agent's log on {a}"),
+            None => "the coordinator's log".into(),
+        }
+    }
+
     /// The resources its blockers name: `memory`, `vCPUs`, `disk`, `agent down`.
     fn blocker_short(&self) -> String {
         let mut v: Vec<&str> = self
@@ -315,6 +323,7 @@ impl OrbJson {
                 "insufficient_memory" => "memory",
                 "quota_exceeded" => "vCPUs",
                 "insufficient_disk" => "disk",
+                "backend_unavailable" if self.agent_id.is_none() => "not configured",
                 "backend_unavailable" => "agent down",
                 other => other,
             })
@@ -774,7 +783,11 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
         ));
         return h;
     }
-    if o.blocked_by("backend_unavailable") {
+    if o.agent_id.is_none() && o.blocked_by("backend_unavailable") {
+        h.push(format!(
+            "it lives on {host}, which is not in the coordinator's configuration: put `{host}:` back"
+        ));
+    } else if o.blocked_by("backend_unavailable") {
         h.push(format!(
             "its agent {host} is down, and its disk is there: it wakes once the agent is back (`orbd agent list`)"
         ));
@@ -790,7 +803,9 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
             "{host} is short of disk: delete orbs of archived threads there (`orbd orb list --agent {host} --asleep-days 3`, then `orbd orb delete <id>`)"
         ));
     }
-    if o.fault.is_some() {
+    if o.fault.is_some() && o.agent_id.is_none() {
+        h.push(format!("faulted: read {} for orb {}", o.log(), o.orb_id));
+    } else if o.fault.is_some() {
         h.push(format!(
             "faulted: read the agent's log on {host} for orb {} (and `<state_dir>/orbs/{}/logs/`)",
             o.orb_id, o.orb_id
@@ -804,8 +819,9 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
     }
     if let Some(t) = o.stuck_for(now) {
         h.push(format!(
-            "a command has been in flight for {}; the agent's log on {host} says what it is doing",
-            age(t)
+            "a command has been in flight for {}; {} says what it is doing",
+            age(t),
+            o.log()
         ));
     }
     if let Some(why) = o
@@ -828,8 +844,10 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
             ));
         } else {
             h.push(format!(
-                "the last {} failed ({}); the agent's log on {host} has the details",
-                f.action, f.code
+                "the last {} failed ({}); {} has the details",
+                f.action,
+                f.code,
+                o.log()
             ));
         }
     }

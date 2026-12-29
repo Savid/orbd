@@ -773,6 +773,7 @@ impl Inner {
             // Unsolicited: an orb the agent saw stop outside any command.
             E::Reconcile(r) if r.correlation_id.is_empty() => {
                 self.emit(BackendEvent::OrbsObserved {
+                    asked_ms: None,
                     location: self.location(agent),
                     orbs: page_from_wire(r)?.orbs,
                 });

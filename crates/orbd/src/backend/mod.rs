@@ -218,8 +218,10 @@ pub enum BackendEvent {
         location: Location,
         report: crate::model::MoveReport,
     },
-    /// Orb states observed outside any command (a VM that exited on its own).
+    /// Orb states observed outside any command (a VM that exited on its own). One that runs
+    /// counts only with `asked_ms`: when its host was asked.
     OrbsObserved {
+        asked_ms: Option<u64>,
         location: Location,
         orbs: Vec<(crate::model::OrbId, u64, crate::model::OrbState)>,
     },
@@ -295,6 +297,11 @@ pub struct MoveHost {
 #[async_trait]
 pub trait ComputeBackend: Send + Sync {
     fn id(&self) -> &BackendId;
+
+    /// Why it could not be started; it then runs nothing until the coordinator's next start.
+    fn broken(&self) -> Option<&str> {
+        None
+    }
 
     /// Static/configured feature ceiling for one execution profile.
     fn capabilities(

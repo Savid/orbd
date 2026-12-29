@@ -26,11 +26,11 @@ mod wake;
 
 use crate::backend::{BackendHandle, ComputeBackend};
 use crate::config::coordinator::CoordinatorConfig;
-use crate::model::{BackendId, GIB, Offering, OfferingId};
+use crate::model::{BackendId, GIB, Offering, OfferingId, OrbRecord};
 use crate::secrets::SecretKey;
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -51,6 +51,29 @@ fn lock_state_dir(dir: &std::path::Path) -> Result<nix::fcntl::Flock<std::fs::Fi
             path.display()
         )
     })
+}
+
+fn not_configured(backend: &BackendId) -> String {
+    format!(
+        "the orb lives on {backend}, which is not in the coordinator's configuration \
+         (`{backend}:`); put it back"
+    )
+}
+
+/// The Amp orb ids of the live orbs on backends that are not `configured`, by backend.
+fn on_missing_backends(
+    live: &[(OrbRecord, u64, bool)],
+    configured: impl Fn(&BackendId) -> bool,
+) -> BTreeMap<String, Vec<String>> {
+    let mut missing: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (orb, ..) in live {
+        let backend = orb.location.backend_id();
+        if !configured(backend) {
+            let ids = missing.entry(backend.to_string()).or_default();
+            ids.push(orb.identity.amp_orb_id.to_string());
+        }
+    }
+    missing
 }
 
 /// Serves gRPC services on a fresh unix socket (mode 0600) until `shutdown`.
@@ -125,10 +148,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     .context("starting agent fleet")?;
     let mut handles = vec![handle];
     if let Some(boat) = &config.boat {
-        let handle = crate::backend::boat::BoatBackend::start(boat, &state_dir, key.clone())
-            .await
-            .context("starting the boat backend")?;
-        handles.push(handle);
+        handles.push(crate::backend::boat::BoatBackend::start(boat, &state_dir, key.clone()).await);
     }
     for BackendHandle {
         backend,
@@ -184,8 +204,19 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     if config.boat.is_some() && !(1..14).contains(&config.idle_orb_ttl_days) {
         tracing::warn!(
             idle_orb_ttl_days = config.idle_orb_ttl_days,
-            "Boat deletes the disk of a sandbox stopped for 14 days; set idle_orb_ttl_days \
-             below 14 so orbd deletes idle Boat orbs first"
+            "Boat may delete the disk of a sandbox stopped for 14 days, and its orb cannot \
+             start again then; set idle_orb_ttl_days below 14 so orbd deletes idle Boat \
+             orbs first"
+        );
+    }
+    let live = db.call(|c| store::live_orbs_created(c)).await?;
+    for (backend, orbs) in on_missing_backends(&live, |b| backends.contains_key(b)) {
+        tracing::error!(
+            orbs = %orbs.join(", "),
+            "{} orbs live on {backend}, which is not configured: they can neither wake, pause \
+             nor be deleted, and what runs there goes on. Put its section (`{backend}:`) \
+             back, at least until they are deleted",
+            orbs.len()
         );
     }
     let db_for_admin = db.clone();

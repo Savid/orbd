@@ -402,16 +402,15 @@ fn a_spawn_queued_behind_a_delete_that_fails_sends_its_own() {
 /// why, and the disk stays until a forced delete.
 #[test]
 fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
-    for (case, why, cause) in [
-        (
-            "paused since",
-            "it was paused after that",
-            "work deadline exceeded",
-        ),
-        ("operator", "did not come from Amp", "injected"),
-        ("unknown", "no record of who asked", "injected"),
+    // The agent that returns late gets the delete, or before it the coordinator's cancel.
+    let late = ["work deadline exceeded", "cancelled"];
+    let injected = ["injected"; 2];
+    for (case, why, causes) in [
+        ("paused since", "it was paused after that", late),
+        ("operator", "did not come from Amp", injected),
+        ("unknown", "no record of who asked", injected),
     ] {
-        let failpoints = ["", "fake::delete=1*return"][usize::from(cause == "injected")];
+        let failpoints = ["", "fake::delete=1*return"][usize::from(causes == injected)];
         let mut c = one_orb(failpoints);
         let old = c.orb_id("amp-1");
         let failed = match case {
@@ -423,7 +422,9 @@ fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
                 let delete = c.dispatch_bg("delete", "amp-1", &budget);
                 c.wait_open_command("amp-1");
                 c.kill_agent("agent-a");
-                std::thread::sleep(Duration::from_secs(4));
+                wait_until(Duration::from_secs(20), "the deadline to pass", || {
+                    c.logs().contains("cancel failed; will retry")
+                });
                 c.start_agent("agent-a", "");
                 c.wait_connected(1);
                 delete.join().unwrap()
@@ -448,12 +449,10 @@ fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
         for _ in 0..2 {
             let refused = c.dispatch("spawn", "amp-1", &BIG);
             assert_eq!(refused.code, 1, "{case}: {}", refused.stderr);
-            for part in [why, cause, "orbd orb delete --force amp-1"] {
-                assert!(
-                    refused.stderr.contains(part),
-                    "{case}: {part}: {}",
-                    refused.stderr
-                );
+            let said = |part: &str| refused.stderr.contains(part);
+            assert!(causes.iter().any(|c| said(c)), "{case}: {}", refused.stderr);
+            for part in [why, "orbd orb delete --force amp-1"] {
+                assert!(said(part), "{case}: {part}: {}", refused.stderr);
             }
         }
         assert_eq!(deletes(&c), 1, "{case}: no further delete");

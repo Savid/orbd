@@ -227,8 +227,8 @@ pub struct BoatConfig {
     /// What running Boat orbs may hold together (sleeping ones hold nothing): the
     /// spending cap. Keep it within the plan's "sandboxes at once".
     pub capacity: BoatCapacity,
-    /// Boat stops a sandbox this long after it was created or resumed, in case Amp
-    /// never pauses it (0 never stops it). The free trial allows at most 7200.
+    /// Boat stops a sandbox this long after it was created or resumed, busy or not, in case
+    /// Amp never pauses it (0 never stops it). The free trial needs 1 to 7200.
     #[serde(default = "default_boat_auto_stop")]
     pub auto_stop_secs: u64,
     #[serde(default = "default_boat_api_url")]

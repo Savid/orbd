@@ -276,7 +276,8 @@ pub fn observe_stopped(
 /// (`demand` of its spec): the coordinator was told that it sleeps while its agent had
 /// only saved it for a restart. Only where the report is about this very sleep: by the
 /// orb's own host, for the same `generation`, asked for (`asked_ms`) after the sleep was
-/// recorded, so not from before a pause that has ended since. Never an orb that is
+/// recorded, so not from before a pause that has ended since. The same for one recorded as
+/// stopped on Boat, which may say so in passing. Never an orb that is
 /// retired, deleted or being moved, or has a command open: those say what it is. Returns
 /// whether it did.
 ///
@@ -300,7 +301,13 @@ pub fn observe_running(
         OrbState::Known {
             state: StableOrbState::Sleeping { .. }
         }
-    );
+    ) || (matches!(location, Location::External { .. })
+        && matches!(
+            rec.observation.state,
+            OrbState::Known {
+                state: StableOrbState::DiskOnlyStopped { .. }
+            }
+        ));
     if !asleep
         || &rec.location != location
         || generation != rec.observation.generation
@@ -506,6 +513,11 @@ pub fn unstarted(c: &Connection, orb: OrbId, generation: u64) -> Result<Option<U
     }
     let failures: Vec<Option<FailureCode>> = orb_commands(c, orb, 16)?
         .into_iter()
+        // A pause that found nothing to pause says nothing of its host.
+        .filter(|h| {
+            let done = h.outcome.as_ref().is_some_and(|o| o.result.is_ok());
+            !(done && matches!(h.action, Action::Pause { .. }))
+        })
         .map(|h| h.outcome.and_then(|o| o.result.err()).map(|f| f.code))
         .collect();
     let capacity_refusals = failures
@@ -1392,13 +1404,15 @@ pub fn live_orbs_created(c: &Connection) -> Result<Vec<(OrbRecord, u64, bool)>> 
         .collect())
 }
 
-/// When the orb last spawned or paused successfully (indexed by orb).
+/// When the orb last spawned or paused successfully (indexed by orb). A pause that found that
+/// it never started (Boat's are always sent) is none.
 pub fn last_active(c: &Connection, orb: OrbId) -> Result<Option<u64>> {
     Ok(c.query_row(
         "SELECT terminal_ms FROM commands
          WHERE orb_id = ?1 AND status = 'terminal'
            AND json_extract(action_json, '$.kind') IN ('spawn', 'pause')
            AND json_type(outcome_json, '$.result.Ok') IS NOT NULL
+           AND ifnull(json_extract(outcome_json, '$.observed.state.kind'), '') <> 'uncreated'
          ORDER BY generation DESC LIMIT 1",
         params![orb.to_string()],
         |r| u_opt(r, 0),
@@ -1779,6 +1793,16 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(unstarted(&c, u, 6).unwrap().unwrap().capacity_refusals, 2);
+
+        // Nor did a pause that found nothing start it.
+        let pause = Action::Pause {
+            publish_snapshot: None,
+        };
+        let paused = Ok(ActionResult::Paused { checkpoint: None });
+        let p = orb(&c, &uncreated, 0);
+        command(&c, p, 4, &Action::Spawn, refused(), &uncreated);
+        command(&c, p, 5, &pause, paused, &uncreated);
+        assert_eq!(unstarted(&c, p, 5).unwrap().unwrap().capacity_refusals, 1);
         assert_eq!(
             unstarted(&c, u, 5).unwrap(),
             None,

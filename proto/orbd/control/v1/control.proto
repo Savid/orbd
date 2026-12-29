@@ -1070,6 +1070,11 @@ message ListOrbsResponse {
   repeated AgentWakeRoom wake_rooms = 5;
   // Providers whose `amp orb provider` does not keep running, so that Amp's jobs do not arrive.
   repeated ProviderDown providers_down = 6;
+  // Backends that orbs live on and the coordinator's configuration lacks (`boat`): those
+  // orbs can neither wake, pause nor be deleted.
+  repeated string missing_backends = 7;
+  // Backends (`boat`) that could not be started, and why.
+  map<string, string> broken_backends = 8;
 }
 message ProviderDown {
   string provider_id = 1;

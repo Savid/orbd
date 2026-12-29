@@ -544,6 +544,9 @@ Problem kinds (stable; `kind` in --json), worst first:
   agent_refuses       an agent has seen a coordinator with a higher epoch and refuses this one
   provider_down       `amp orb provider` does not keep running, so jobs from Amp do not arrive,
                       e.g. because Amp rejects the provider's token
+  backend_not_configured
+                      orbs live on Boat, and the coordinator's configuration has no `boat:`
+  backend_not_started Boat could not be started, e.g. for want of its key; all else runs
   agent_disk_full     an agent's free disk is within its reserve: nothing starts there
   orb_faulted         an orb is faulted
   orb_cannot_wake     an orb's wake was refused lately and still would be
@@ -1089,6 +1092,34 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
     out
 }
 
+/// `backend` is configured, but could not be started.
+fn broken(backend: &str, why: &str) -> Problem {
+    let what = format!(
+        "{backend} was not started: {why}. No new orbs go there, and those on it can neither wake, \
+         pause nor be deleted"
+    );
+    Problem::new(Severity::Error, "backend_not_started", what)
+        .hint("correct that and restart the coordinator".into())
+}
+
+/// Orbs live on `backend`, which the coordinator's configuration lacks.
+fn not_configured(backend: &str, orbs: &[OrbJson]) -> Problem {
+    let on: Vec<&OrbJson> = orbs.iter().filter(|o| o.host() == backend).collect();
+    Problem::new(
+        Severity::Error,
+        "backend_not_configured",
+        format!(
+            "{} orbs live on {backend}, which is not in the coordinator's configuration: they \
+             can neither wake, pause nor be deleted, and what runs there goes on",
+            on.len()
+        ),
+    )
+    .orbs(on.iter().map(|o| o.amp_orb_id.as_str()))
+    .hint(format!(
+        "put `{backend}:` back and restart the coordinator, at least until they are deleted"
+    ))
+}
+
 /// What is wrong with the coordinator's database, if it is from a backup (noticed at `at`).
 fn restored(agents: &[AgentJson], at: u64, now: u64) -> Problem {
     let ids = |f: fn(&AgentJson) -> bool| -> Vec<&str> {
@@ -1203,6 +1234,13 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             .hint("checked again every 15 minutes; see `amp_api_token_file`".into()),
         );
     }
+    problems.extend(
+        listed
+            .missing_backends
+            .iter()
+            .map(|b| not_configured(b, &orbs)),
+    );
+    problems.extend(listed.broken_backends.iter().map(|(b, why)| broken(b, why)));
     for w in listed
         .wake_rooms
         .iter()

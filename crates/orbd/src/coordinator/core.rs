@@ -782,8 +782,12 @@ impl Core {
                         .await;
                 }
                 // A requested project snapshot still has to be published, so only a
-                // plain pause of a stopped orb is a no-op.
-                if snapshot_id.is_none() && state.is_some_and(stopped) {
+                // plain pause of a stopped orb is a no-op. Not on Boat: that it stopped may be
+                // what Boat said in passing, and one that runs there after all costs money.
+                let on_boat =
+                    (orb.as_ref()).is_some_and(|o| matches!(o.location, Location::External { .. }));
+                let deleted = state.is_some_and(|s| is_known(s, &StableOrbState::Deleted));
+                if snapshot_id.is_none() && state.is_some_and(stopped) && (!on_boat || deleted) {
                     return self
                         .finish_plain(head, Status::Succeeded, "pause: orb is already stopped")
                         .await;
@@ -1382,7 +1386,7 @@ impl Core {
                 let Some(backend) = self.backends.get(orb.location.backend_id()).cloned() else {
                     return Ok(Err(refuse(
                         FailureCode::BackendUnavailable,
-                        "backend not configured",
+                        super::not_configured(orb.location.backend_id()),
                     )));
                 };
                 // Existing orb: never re-placed (one that never started is retired and
@@ -2050,7 +2054,7 @@ impl Core {
                         store::observe_running(c, orb, &loc, generation, asked, demand, now)
                     });
                     if corrected.await? {
-                        tracing::warn!(%orb, ?location, "orb recorded as asleep runs on its host");
+                        tracing::warn!(%orb, ?location, "orb recorded as asleep or stopped runs on its host");
                     }
                     continue;
                 }
@@ -2190,8 +2194,12 @@ impl Core {
             BackendEvent::Move { location, report } => {
                 self.move_reported(location, report).await?;
             }
-            BackendEvent::OrbsObserved { location, orbs } => {
-                self.orbs_reported(location, orbs, None, false).await?;
+            BackendEvent::OrbsObserved {
+                asked_ms,
+                location,
+                orbs,
+            } => {
+                self.orbs_reported(location, orbs, asked_ms, false).await?;
             }
         }
         Ok(())

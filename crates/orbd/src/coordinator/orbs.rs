@@ -80,11 +80,18 @@ impl Orbs for OrbsService {
         &self,
         _: Request<pb::ListOrbsRequest>,
     ) -> Result<Response<pb::ListOrbsResponse>, Status> {
-        let orbs = self.live().await?;
-        let snap = self.snapshot(&orbs, RECENT_COMMANDS).await?;
-        let orbs = self.infos(&snap, &orbs).await;
+        let live = self.live().await?;
+        let snap = self.snapshot(&live, RECENT_COMMANDS).await?;
+        let orbs = self.infos(&snap, &live).await;
+        let missing = super::on_missing_backends(&live, |b| self.backends.contains_key(b));
         Ok(Response::new(pb::ListOrbsResponse {
             orbs,
+            missing_backends: missing.into_keys().collect(),
+            broken_backends: self
+                .backends
+                .values()
+                .filter_map(|b| Some((b.id().to_string(), b.broken()?.to_owned())))
+                .collect(),
             wake_rooms: self.wake_rooms(&snap).await.map_err(internal)?,
             providers_down: {
                 let down = self.providers_down.lock();
@@ -524,7 +531,7 @@ impl OrbsService {
                     _ if placed_anew.is_some() => {}
                     (None, _) => wake_blockers.push(blocker(
                         FailureCode::BackendUnavailable,
-                        format!("backend {} is not configured", orb.location.backend_id()),
+                        super::not_configured(orb.location.backend_id()),
                     )),
                     (_, None) => {}
                     (_, Some(Err(e))) => wake_blockers.push(e.clone()),
