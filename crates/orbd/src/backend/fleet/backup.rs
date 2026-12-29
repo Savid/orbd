@@ -401,8 +401,9 @@ struct Now {
     /// An operator says that this coordinator is to use the bucket as it is, and waits for the
     /// answer.
     use_bucket: Option<oneshot::Sender<Result<(), String>>>,
-    /// What the store held when it was last listed.
-    bytes: u64,
+    /// What the store held of each orb when that was last listed, whether it is needed or not: by
+    /// the first two parts of the names.
+    sizes: HashMap<String, u64>,
     /// Orbs that the store had nothing but records of then.
     empty: HashSet<OrbId>,
     /// Why the credentials may not delete, if so.
@@ -1695,7 +1696,7 @@ impl Backups {
         pb::BackupStatus {
             problem: now.problem.clone().unwrap_or_default(),
             unreadable: now.unreadable.clone(),
-            stored_bytes: now.bytes,
+            stored_bytes: now.sizes.values().sum(),
             warn_bytes: self.warn,
             copies_stay: now.copies_stay.0 as u32,
             copies_stay_why: now.copies_stay.1.clone(),
@@ -1801,13 +1802,8 @@ impl Backups {
         });
         // Without all of it, the orb boots from its disk.
         let memory = if bad.await? { None } else { memory };
-        let key = match memory {
-            Some((task, sealed)) => {
-                let plain = crypto::open_record(self.master()?, &task, &sealed)?;
-                Some(serde_json::from_slice::<Memory>(&plain)?.key)
-            }
-            None => None,
-        };
+        let key = memory.map(|(task, sealed)| self.open_memory(&task, &sealed));
+        let key = key.transpose()?;
         Ok(Stored {
             memory: record.memory.clone().filter(|_| key.is_some()),
             key,
@@ -1817,13 +1813,40 @@ impl Backups {
     }
 
     /// Which of these objects are not in the store, or have another size.
+    /// All data that the store has of `scope`, and how much each is.
+    async fn data_of(&self, scope: &str) -> Result<HashMap<String, u64>> {
+        let of = format!("data/{scope}");
+        let there = self.remote.list(&format!("{of}/")).await?;
+        let there: HashMap<String, u64> = there.into_iter().collect();
+        self.now().sizes.insert(of, there.values().sum());
+        Ok(there)
+    }
+
+    fn open_memory(&self, task: &str, sealed: &[u8]) -> Result<crypto::Key> {
+        let plain = crypto::open_record(self.master()?, task, sealed)?;
+        Ok(serde_json::from_slice::<Memory>(&plain)?.key)
+    }
+
+    /// The key of the memory that belongs to the record `name`, while it is of use.
+    async fn memory_key(&self, db: &Db, name: &str) -> Result<Option<crypto::Key>> {
+        let name = name.to_owned();
+        let found: Option<(String, Vec<u8>)> = db
+            .call(move |c| {
+                let sql = "SELECT task, sealed FROM memories WHERE backup = ?1";
+                let get = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?));
+                Ok(c.query_row(sql, [name], get).optional()?)
+            })
+            .await?;
+        let key = found.map(|(task, sealed)| self.open_memory(&task, &sealed));
+        key.transpose()
+    }
+
     async fn missing(&self, scope: &str, d: &StoredDisk) -> Result<Vec<String>> {
         self.absent(scope, &d.manifest, &d.packs).await
     }
 
     async fn absent(&self, scope: &str, manifest: &Ref, packs: &[Pack]) -> Result<Vec<String>> {
-        let there = self.remote.list(&format!("data/{scope}/")).await?;
-        let there: HashMap<String, u64> = there.into_iter().collect();
+        let there = self.data_of(scope).await?;
         let mut missing = Vec::new();
         for (name, len) in objects(scope, manifest, packs) {
             match there.get(&name) {
@@ -2966,10 +2989,16 @@ impl Handle {
         };
         Ok(why.or_else(unreadable))
     }
-    /// Reads the last whole backup of `orb` back, on `agent`.
-    pub async fn check(&self, orb: OrbId, agent: AgentId) -> Result<Checked, Status> {
+    /// Reads the last whole backup of `orb` back, on the agent `on`, or if none is named on `own`
+    /// or another.
+    pub async fn check(
+        &self,
+        orb: OrbId,
+        on: Option<AgentId>,
+        own: AgentId,
+    ) -> Result<Checked, Status> {
         self.open()?;
-        self.0.check_backup(orb, agent).await
+        self.0.check_backup(orb, on, own).await
     }
     /// Has this coordinator use the bucket as it is. Returns where the key is.
     pub async fn use_bucket(&self) -> Result<String, Status> {

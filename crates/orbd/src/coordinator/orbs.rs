@@ -14,6 +14,7 @@ use crate::backend::fleet::backup::last_backups;
 use crate::backend::{
     Availability, ComputeBackend, OrbDiskUse, PlacementCandidate, PlacementRequest,
 };
+use crate::cli::orbs::OF_MEMORY;
 use crate::model::{
     ActionResult, AgentId, AmpOrbId, BackendId, CommandFailure, ExecutionTarget, FailureCode,
     Location, Offering, OfferingId, OrbId, OrbRecord, OrbState, Resources, StableOrbState,
@@ -287,19 +288,17 @@ impl Orbs for OrbsService {
         request: Request<pb::CheckBackupRequest>,
     ) -> Result<Response<pb::CheckBackupResponse>, Status> {
         let r = request.into_inner();
-        let (orb, on) = self.stored_orb(&r.orb).await?;
-        let on = match r.on_agent.is_empty() {
-            true => on,
-            false => r.on_agent,
-        };
+        let (orb, own) = self.stored_orb(&r.orb).await?;
+        let on = Some(r.on_agent).filter(|a| !a.is_empty());
         let c = self
             .backups
-            .check(orb, crate::model::AgentId::new(on))
+            .check(orb, on.map(AgentId::new), AgentId::new(own))
             .await?;
+        let of_memory = c.damaged_memory.iter().map(|n| format!("{OF_MEMORY}{n}"));
         Ok(Response::new(pb::CheckBackupResponse {
             amp_orb_id: c.amp_orb_id,
             agent_id: c.agent.to_string(),
-            damaged: c.damaged,
+            damaged: c.damaged.iter().cloned().chain(of_memory).collect(),
             bytes: c.bytes,
         }))
     }

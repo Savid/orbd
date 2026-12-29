@@ -1248,6 +1248,9 @@ pub async fn use_bucket(socket: &Path, json: bool) -> Result<String, CliError> {
     })
 }
 
+/// Before the names of damaged objects that are of an orb's memory, not of its disk.
+pub const OF_MEMORY: &str = "memory: ";
+
 /// `orbd orb check-backup`: what is left to print, as the text comes line by line, and what is
 /// wrong: damage, or else why a backup was not checked. `orb`: None for all.
 pub async fn check_backups(
@@ -1275,26 +1278,43 @@ pub async fn check_backups(
         let (line, value) = match client.check_backup(ask).await {
             Ok(r) => {
                 let r = r.into_inner();
-                let n = r.damaged.len();
-                damaged |= n > 0;
-                let line = match n {
-                    0 => format!(
+                let of_memory = |n: &String| n.strip_prefix(OF_MEMORY).map(str::to_owned);
+                let memory: Vec<String> = r.damaged.iter().filter_map(of_memory).collect();
+                let disk: Vec<_> = r
+                    .damaged
+                    .iter()
+                    .filter(|n| of_memory(n).is_none())
+                    .collect();
+                damaged |= !r.damaged.is_empty();
+                let line = match (disk.len(), memory.len()) {
+                    (0, 0) => format!(
                         "{}  as it was stored: {} read on {}",
                         r.amp_orb_id,
                         super::gib(r.bytes),
                         r.agent_id
                     ),
-                    n => format!(
-                        "{}  damaged: {n} objects are missing or not as they were stored. The \
-                         next backup stores them again, once the orb is at rest on its agent",
+                    (0, n) => format!(
+                        "{}  its memory is damaged: {n} objects are missing or not as they were \
+                         stored. Its disk is as it was stored. If no agent has a copy of the orb, \
+                         it starts from its disk, without its programs",
                         r.amp_orb_id
+                    ),
+                    (n, m) => format!(
+                        "{}  damaged: {n} objects are missing or not as they were stored{}. The \
+                         next backup stores them again, once the orb is at rest on its agent",
+                        r.amp_orb_id,
+                        match m {
+                            0 => String::new(),
+                            m => format!(", and {m} of its memory"),
+                        }
                     ),
                 };
                 let value = serde_json::json!({
                     "amp_orb_id": r.amp_orb_id,
                     "agent_id": r.agent_id,
                     "read_bytes": r.bytes,
-                    "damaged": r.damaged,
+                    "damaged": disk,
+                    "damaged_memory": memory,
                 });
                 (line, value)
             }

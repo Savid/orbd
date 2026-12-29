@@ -63,6 +63,47 @@ fn a_host_with_the_last_whole_copy() {
     assert_eq!(info(&c)["agent_id"], B);
 }
 
+/// A check reads the memory too, and says which of the two is damaged.
+#[test]
+fn damaged_memory_is_told_from_a_damaged_disk() {
+    let store = Store::new("");
+    let mut c = asleep_with(&store, &[A, B], 6, "  keep_copy_secs: 0\n");
+    let id = c.orb_id("amp-1");
+    wait_until(LONG, "no copy to be left", || {
+        info(&c)["stored"] == true && !has_orb(&c, A, id)
+    });
+    restart(&mut c, "", 2);
+    let check = |json: &[&str]| c.admin(&[&["orb", "check-backup", "--all"], json].concat());
+    let whole = check(&[]);
+    assert_ok(&whole, "check");
+    let rot = |name: &str| {
+        store.fake.as_ref().unwrap().with(|s| {
+            let mut d = s.objects[name].to_vec();
+            let at = d.len() / 2;
+            d[at] ^= 1;
+            s.objects.insert(name.into(), d.into());
+        })
+    };
+    let (disk, memory) = (a_pack(&store, &c, "disk"), a_pack(&store, &c, "memory"));
+    rot(&memory);
+    for _ in 0..2 {
+        let j = check(&[]);
+        assert_eq!(j.code, 6, "{}", j.stdout);
+        assert!(
+            j.stdout.contains("its memory is damaged: 1 objects"),
+            "{}",
+            j.stdout
+        );
+    }
+    rot(&disk);
+    let j = check(&["--json"]);
+    assert_eq!(j.code, 6, "{}", j.stdout);
+    let r: serde_json::Value = serde_json::from_str(&j.stdout).unwrap();
+    let r = &r["checked"][0];
+    assert_eq!(r["damaged"], serde_json::json!([disk]));
+    assert_eq!(r["damaged_memory"], serde_json::json!([memory]));
+}
+
 /// By force it goes, and what may be lost is said.
 #[test]
 fn a_host_with_the_last_whole_copy_by_force() {
@@ -314,4 +355,71 @@ fn another_bucket_for_a_while() {
 #[test]
 fn another_bucket_for_a_while_beside_a_copy() {
     another_bucket(true);
+}
+
+/// Some of an orb's memory was read wrong once. A later check reads all of it: the memory is good.
+#[test]
+fn damage_that_a_later_check_does_not_find() {
+    let store = Store::new("");
+    let mut c = asleep_with(&store, &[A, B], 6, "  keep_copy_secs: 0\n");
+    let id = c.orb_id("amp-1");
+    wait_until(LONG, "no copy to be left", || {
+        info(&c)["stored"] == true && !has_orb(&c, A, id)
+    });
+    restart(&mut c, "", 2);
+    let s = store.fake.as_ref().unwrap();
+    let check = |code| {
+        let j = c.admin(&["orb", "check-backup", "--all"]);
+        assert_eq!(j.code, code, "{}", said(&j));
+    };
+    let damaged = || {
+        let j = c.admin(&["orb", "backups"]);
+        j.stdout.contains("found damaged")
+    };
+    for of in ["disk", "memory"] {
+        let pack = a_pack(&store, &c, of);
+        let whole = s.with(|s| s.objects[&pack].clone());
+        let mut rotten = whole.to_vec();
+        let middle = rotten.len() / 2;
+        rotten[middle] ^= 1;
+        s.with(|s| s.objects.insert(pack.clone(), rotten.into()));
+        check(6);
+        assert!(damaged(), "{of}");
+        s.with(|s| s.objects.insert(pack, whole));
+        check(0);
+        assert!(!damaged(), "{of}");
+    }
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "spawn");
+    assert!(!said(&j).contains("boots from its disk"), "{}", said(&j));
+}
+
+/// The orb's copy is on a host that is off, and the store is away too: its thread hears of both.
+#[test]
+fn neither_the_store_nor_the_copy() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    stored_on(&c, A);
+    let path = c.root().join("coordinator.yaml");
+    let mut yaml = std::fs::read_to_string(&path).unwrap();
+    yaml += "wake:\n  command: [/bin/true]\n  timeout_secs: 60\n";
+    std::fs::write(&path, yaml).unwrap();
+    restart(&mut c, "", 1);
+    store_open(&c);
+    c.kill_agent(A);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail = Some(503));
+    let why = "it cannot be used now: ";
+    wait_until(2 * LONG, "the coordinator to find out", || {
+        c.admin(&["orb", "show", "amp-1"]).stdout.contains(why)
+    });
+    let j = c.dispatch("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "60000")]);
+    let told = said(&j);
+    assert_ne!(j.code, 0, "{told}");
+    for part in [
+        "deadline exceeded: the orb is in the store, which cannot be used now: ",
+        "agent-a, which has a copy, is not connected",
+    ] {
+        assert!(told.contains(part), "{told}");
+    }
 }

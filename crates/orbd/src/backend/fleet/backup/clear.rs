@@ -240,11 +240,11 @@ impl Inner {
         let (every, keep) = times();
         if state.left.is_empty() && state.listed.is_none_or(|t| t.elapsed() >= every) {
             state.listed = Some(Instant::now());
-            let mut bytes = 0;
+            let mut sizes: HashMap<String, u64> = HashMap::new();
             for what in ["records/", "data/"] {
                 for (name, size) in b.remote.list(what).await? {
-                    bytes += size;
                     let scope = name[what.len()..].split('/').next().unwrap_or_default();
+                    *sizes.entry(format!("{what}{scope}")).or_default() += size;
                     // Nothing else is orbd's.
                     let id = scope.strip_prefix("orb-").map(OrbId::parse);
                     if let Some(Ok(orb)) = id {
@@ -252,7 +252,7 @@ impl Inner {
                     }
                 }
             }
-            b.now().bytes = bytes;
+            b.now().sizes = sizes;
             let there: HashSet<&String> = state.left.values().flatten().collect();
             state.since.retain(|n, _| there.contains(n));
         }
@@ -327,8 +327,9 @@ impl Inner {
             if !left.iter().any(is_data) {
                 b.now().empty.insert(orb);
             }
-            if !all {
-                state.left.insert(orb, left);
+            match all {
+                true => drop(b.data_of(&format!("orb-{orb}")).await?),
+                false => drop(state.left.insert(orb, left)),
             }
         }
         Ok(())

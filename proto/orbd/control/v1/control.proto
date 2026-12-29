@@ -1123,7 +1123,7 @@ message RestoreOrbRequest {
 message CheckBackupRequest {
   // As RestoreOrb takes it.
   string orb = 1;
-  // Which agent reads it; empty: the orb's own.
+  // Which agent reads it; empty: the orb's own, or another if that one cannot.
   string on_agent = 2;
 }
 
@@ -1131,6 +1131,7 @@ message CheckBackupResponse {
   string amp_orb_id = 1;
   string agent_id = 2;
   // The names of objects that are missing or damaged; none: all of it is as it was stored.
+  // Those of the orb's memory have "memory: " before them.
   repeated string damaged = 3;
   uint64 bytes = 4;
 }
@@ -1189,8 +1190,9 @@ message BackupStatus {
   uint32 not_covered = 8;
   // Since when the first of those that wait or fail has been at rest; 0: there is none.
   uint64 waiting_since_unix_ms = 9;
-  // What the store held when it was last listed, once an hour, and from how much on that is
-  // worth a warning; 0: never.
+  // What the store holds, with what nothing needs any more and is yet to be deleted, and from how
+  // much on that is worth a warning; 0: never. All of it is listed once an hour, and an orb's data
+  // after each of its backups.
   uint64 stored_bytes = 10;
   uint64 warn_bytes = 11;
   // Why nothing is deleted from the store that is not needed any more; empty if it is.

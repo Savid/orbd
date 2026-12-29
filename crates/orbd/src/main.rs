@@ -296,7 +296,7 @@ enum OrbCommand {
         op: OperatorArgs,
     },
     /// Read an orb's last backup back from the store and check all of it, on the orb's own
-    /// agent. Takes about as long as a restore, and changes nothing but what is known: if
+    /// agent, or on another if that one is gone. Takes about as long as a restore, and changes nothing but what is known: if
     /// something is missing or damaged, the orb's next backup stores that again. Exit 6 if a
     /// backup is damaged; if none is, but one could not be checked, the code says why (5: the
     /// store or the agent cannot be reached).
@@ -308,8 +308,7 @@ enum OrbCommand {
         /// The last backups of all orbs, one after the other.
         #[arg(long, conflicts_with = "orb")]
         all: bool,
-        /// Read it on this agent, as when the orb's own is lost. It gets the key to that
-        /// orb's backups.
+        /// Read it on this agent only. It gets the key to that orb's backups.
         #[arg(
             long,
             value_name = "AGENT",

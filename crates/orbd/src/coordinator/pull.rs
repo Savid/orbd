@@ -255,6 +255,10 @@ impl Core {
         let (Err(r), Some(store)) = (at_a_copy, self.backups.clone()) else {
             return Ok(Ok(()));
         };
+        // No host has it, or none with a copy has room.
+        if let Some(why) = store.problem() {
+            return Ok(Err(also(r, &format!("it cannot be used now: {why}"))));
+        }
         if self.fetches(orb.id) {
             return Ok(Ok(()));
         }
@@ -459,6 +463,36 @@ impl Core {
         self.send_progress(inv, m);
     }
 
+    /// If `head` is a start of an orb that only the store has: what it waited for.
+    pub(super) async fn kept_by_the_store(&self, head: &Req) -> Result<Option<String>> {
+        let (ep, amp) = (head.amp_endpoint.clone(), head.amp_orb_id.clone());
+        let get = move |c: &mut _| store::get_orb_by_identity(c, ep.as_str(), amp.as_str());
+        let starts = matches!(head.action, ReqAction::Spawn { .. });
+        let orb = match starts {
+            true => self.db.call(get).await?,
+            false => None,
+        };
+        let v = orb.as_ref().and_then(|o| o.location.stored().cloned());
+        let Some((orb, v)) = orb.zip(v) else {
+            return Ok(None);
+        };
+        let trip = self.pulls.trips.get(&orb.id).map(|t| name(&t.at));
+        let problem = self.backups.as_ref().and_then(|b| b.problem());
+        Ok(match (problem, trip) {
+            (Some(why), _) => {
+                let mut m = format!("the orb is in the store, which cannot be used now: {why}");
+                for at in self.copies_of(&orb, &v).await? {
+                    if !self.orb_host(&at, &orb).connected {
+                        m += &format!("; {}, which has a copy, is not connected", name(&at));
+                    }
+                }
+                Some(m)
+            }
+            (None, Some(at)) => Some(format!("{at} still fetches the orb from the store")),
+            (None, None) => None,
+        })
+    }
+
     fn say_how_far(&mut self, head: &Req, orb: OrbId, store: &Handle) {
         let queued = self.pulls.queued(orb);
         let Some(t) = self.pulls.trips.get_mut(&orb) else {
@@ -472,7 +506,10 @@ impl Core {
             (Some(n), _) => format!("waits for {n} others"),
             (None, Some(since)) => {
                 let secs = since.elapsed().as_secs();
-                format!("it has got nothing for {secs} s")
+                let why = store
+                    .problem()
+                    .map(|w| format!(", and the store cannot be used: {w}"));
+                format!("it has got nothing for {secs} s{}", why.unwrap_or_default())
             }
             (None, None) => format!("{} objects so far", store.progress(t.id).0),
         };

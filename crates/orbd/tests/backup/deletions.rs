@@ -122,10 +122,15 @@ fn damage_that_is_found_as_a_copy_goes() {
     keep_no_copies(&c);
     restart(&mut c, AGAIN, 1);
     std::thread::sleep(Duration::from_secs(4));
-    let j = c.admin(&["orb", "check-backup", "--all"]);
-    assert_eq!(j.code, 6, "{}", said(&j));
+    let check = c.admin_bg(&["orb", "check-backup", "--all"]);
+    wait_until(LONG, "the damage to its disk to be known", || {
+        let status = c.admin(&["status"]).stdout;
+        status.contains("missing something in the store")
+    });
     assert!(has_orb(&c, A, id), "not yet");
     s.with(|s| s.hold = None);
+    let j = check.join().unwrap();
+    assert_eq!(j.code, 6, "{}", said(&j));
     std::thread::sleep(NAP);
     assert!(has_orb(&c, A, id), "the whole copy");
     s.with(|s| s.fail_data = false);
@@ -133,6 +138,36 @@ fn damage_that_is_found_as_a_copy_goes() {
         !has_orb(&c, A, id)
     });
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+}
+
+/// `orbd status` counts all that the store holds: what was stored a moment ago, and what nothing
+/// needs any more until it is deleted.
+#[test]
+fn the_size_counts_what_is_still_to_go() {
+    let store = Store::new("");
+    let c = asleep(&store, &[A], 24);
+    stored_on(&c, A);
+    let held = || {
+        store.fake.as_ref().unwrap().with(|s| {
+            let data = s.objects.iter().filter(|(n, _)| n.starts_with("data/"));
+            data.map(|(_, d)| d.len() as u64).sum::<u64>()
+        })
+    };
+    let said = || {
+        let j: serde_json::Value =
+            serde_json::from_str(&c.admin(&["status", "--json"]).stdout).unwrap();
+        j["backups"]["stored_bytes"].as_u64().unwrap()
+    };
+    // Records are small, and counted with the next listing of all.
+    let right = || said().abs_diff(held()) < 64 << 10;
+    wait_until(LONG, "the first count", right);
+    let before = held();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    make_disk(&disk(&c, A), 40);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, A);
+    assert!(held() > before + 10 * MIB, "{} {before}", held());
+    assert!(right(), "{} is said, {} are there", said(), held());
 }
 
 /// The memory stays while a host may still take a wake, or not.

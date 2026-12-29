@@ -2,21 +2,22 @@
 //!
 //! An agent does it, as no content passes through the coordinator: it reads every object the
 //! backup needs and checks each chunk as a restore would. It gets the orb's key for that, so
-//! it is the orb's own agent unless an operator names another.
+//! it is the orb's own agent if that is there, unless an operator names another. The memory is
+//! read like a disk, with its own key, as long as that is kept: without it, the orb boots.
 //!
 //! What a check, a restore or a new backup finds missing or damaged is remembered: the
 //! backups that need it are not current any more, so the orb is backed up again, and nothing
-//! is built on it.
+//! is built on it. A later check that finds nothing takes that back.
 
 use super::super::Inner;
-use super::{Backups, object};
+use super::{Backups, object, objects};
 use crate::coordinator::db::Db;
 use crate::model::*;
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
-use orbd_store::crypto;
+use orbd_store::{crypto, manifest::Ref};
 use rusqlite::params;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tonic::Status;
@@ -42,7 +43,9 @@ impl Check {
 pub struct Checked {
     pub amp_orb_id: String,
     pub agent: AgentId,
+    /// Of its disk, and of its memory.
     pub damaged: Vec<String>,
+    pub damaged_memory: Vec<String>,
     pub bytes: u64,
 }
 
@@ -88,7 +91,7 @@ impl Backups {
         db.call(move |c| {
             let (tx, now) = (c.transaction()?, unix_ms_now() as i64);
             for n in bad {
-                let sql = "INSERT OR IGNORE INTO bad_objects(name, found_ms) VALUES (?1, ?2)";
+                let sql = "INSERT OR REPLACE INTO bad_objects(name, found_ms) VALUES (?1, ?2)";
                 tx.execute(sql, params![n, now])?;
             }
             for r in hit {
@@ -98,6 +101,57 @@ impl Backups {
             Ok(tx.commit()?)
         })
         .await?;
+        Ok(())
+    }
+
+    /// All of `r`, a backup of `orb`, was read and is whole: it had no damage, or has none any
+    /// more. `marks` are those from before that, with when they were made: later ones stay.
+    async fn unmark(
+        &self,
+        db: &Db,
+        orb: OrbId,
+        r: &super::Record,
+        marks: HashMap<String, i64>,
+    ) -> Result<()> {
+        let whole = r.objects().filter_map(|(n, _)| marks.get_key_value(&n));
+        let whole: Vec<_> = whole.map(|(n, at)| (n.clone(), *at)).collect();
+        let marked = db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                for (n, at) in whole {
+                    let sql = "DELETE FROM bad_objects WHERE name = ?1 AND found_ms = ?2";
+                    tx.execute(sql, params![n, at])?;
+                }
+                let sql = "SELECT name, sealed FROM backups
+                           WHERE orb_id = ?1 AND damaged_ms IS NOT NULL";
+                let rows = tx
+                    .prepare(sql)?
+                    .query_map([orb.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<(String, Vec<u8>)>>>()?;
+                tx.commit()?;
+                Ok(rows)
+            })
+            .await?;
+        for (record, sealed) in marked {
+            let needs: Vec<String> = self
+                .open_record(&record, &sealed)?
+                .objects()
+                .map(|(n, _)| n)
+                .collect();
+            db.call(move |c| {
+                let mut bad = c.prepare("SELECT 1 FROM bad_objects WHERE name = ?1")?;
+                for n in needs {
+                    if bad.exists([n])? {
+                        return Ok(());
+                    }
+                }
+                let sql = "UPDATE backups SET damaged_ms = NULL WHERE name = ?1";
+                c.execute(sql, [&record])?;
+                tracing::info!(%orb, record, "what was damaged in the store is whole");
+                Ok(())
+            })
+            .await?;
+        }
         Ok(())
     }
 
@@ -157,8 +211,28 @@ impl Inner {
         slot.session.as_ref().map(|s| s.id)
     }
 
-    /// Has `agent` read the last whole backup of `orb`, and waits for it.
-    pub(super) async fn check_backup(&self, orb: OrbId, agent: AgentId) -> Result<Checked, Status> {
+    /// The agents that are there and can use the store, `first` before the others.
+    fn readers(&self, first: &AgentId) -> Vec<AgentId> {
+        let st = self.lock();
+        let able = st.agents.iter().filter(|(_, s)| {
+            let runtimes = s.hello.iter().flat_map(|h| &h.runtimes);
+            !s.removed
+                && s.session.is_some()
+                && runtimes.filter_map(super::super::store_host).count() > 0
+        });
+        let mut able: Vec<_> = able.map(|(id, _)| id.clone()).collect();
+        able.sort_by_key(|id| (id != first, id.to_string()));
+        able
+    }
+
+    /// Has an agent read the last whole backup of `orb`, and waits for it: `on`, or else `own`,
+    /// where the orb is or was, or another if that one cannot.
+    pub(super) async fn check_backup(
+        &self,
+        orb: OrbId,
+        on: Option<AgentId>,
+        own: AgentId,
+    ) -> Result<Checked, Status> {
         let b = self.store_open()?;
         let failed = |e: anyhow::Error| Status::unavailable(format!("{e:#}"));
         let last = super::last_record(orb, true, None);
@@ -166,64 +240,64 @@ impl Inner {
             return Err(Status::not_found("the orb has no backup"));
         };
         let r = b.open_record(&row.name, &sealed).map_err(failed)?;
-        let mut out = Checked {
-            amp_orb_id: row.amp_orb_id,
-            agent: agent.clone(),
-            damaged: b.lacks(&self.db, &row.name, &r).await.map_err(failed)?,
-            bytes: 0,
+        let marks = self.db.call(|c| {
+            let mut st = c.prepare("SELECT name, found_ms FROM bad_objects")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        });
+        let marks = marks.await.map_err(failed)?;
+        let mut damaged = b.lacks(&self.db, &row.name, &r).await.map_err(failed)?;
+        let key = b.memory_key(&self.db, &row.name).await.map_err(failed)?;
+        let memory = r.memory.as_ref().zip(key);
+        let (mut agent, disk) = (own.clone(), &r.disk().manifest);
+        let agents = match on {
+            Some(on) => vec![on],
+            None => self.readers(&own),
         };
-        let away = || Status::unavailable(format!("{agent} is not connected"));
-        let session = self.session_of(&agent).ok_or_else(away)?;
-        let id = format!(
-            "{ID}{}",
-            hex::encode(crypto::random::<16>().map_err(failed)?)
-        );
-        let (tx, mut rx) = oneshot::channel();
-        let check = Check {
-            agent: agent.clone(),
-            scope: r.scope.clone(),
-            heard: Instant::now(),
-            done: Some(tx),
-        };
-        b.now().checks.insert(id.clone(), check);
-        let under = Under(b, id.clone());
-        let order = pb::CheckOrder {
-            id: id.clone(),
-            store: Some((&b.access(&r.scope, &r.key, b.download)).into()),
-            manifest: serde_json::to_string(&r.disk().manifest).expect("serializes"),
-        };
-        let event = Some(pb::coordinator_event::Event::Check(order));
-        self.send_to(&agent, pb::CoordinatorEvent { event })
-            .map_err(|_| away())?;
-        let report = loop {
-            tokio::select! {
-                r = &mut rx => break r.map_err(|_| Status::unavailable("the check was given up"))?,
-                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+        let mut report = Err(Status::unavailable(
+            "no agent is connected that can use the store",
+        ));
+        for a in agents {
+            report = self.read_back(b, &a, &r.scope, &r.key, disk).await;
+            if let (Ok(d), Some((m, key))) = (&mut report, &memory)
+                && d.error.is_empty()
+            {
+                // At once, for whoever is about to delete a copy.
+                b.mark_bad(&self.db, orb, d.damaged.clone())
+                    .await
+                    .map_err(failed)?;
+                match self.read_back(b, &a, &r.scope, key, &m.manifest).await {
+                    Ok(m) => {
+                        d.bytes += m.bytes;
+                        d.damaged.extend(m.damaged);
+                        d.error = m.error;
+                    }
+                    Err(e) => d.error = e.message().to_owned(),
+                }
             }
-            if self.session_of(&agent) != Some(session) {
-                return Err(Status::unavailable(format!(
-                    "{agent} disconnected during the check"
-                )));
+            agent = a;
+            // What it found counts, also if it could not read the rest.
+            if report
+                .as_ref()
+                .is_ok_and(|r| r.error.is_empty() || !r.damaged.is_empty())
+            {
+                break;
             }
-            let heard = b.now().checks.get(&id).map(|c| c.heard);
-            if heard.is_none_or(|h| h.elapsed() > super::SILENT) {
-                return Err(Status::unavailable(format!("{agent} does not go on")));
-            }
-        };
-        drop(under);
-        out.bytes = report.bytes;
-        out.damaged.extend(report.damaged);
-        out.damaged.retain(|n| object(n, &r.scope).is_some());
-        out.damaged.sort();
-        out.damaged.dedup();
-        b.mark_bad(&self.db, orb, out.damaged.clone())
+        }
+        let report = report?;
+        damaged.extend(report.damaged);
+        damaged.retain(|n| object(n, &r.scope).is_some());
+        damaged.sort();
+        damaged.dedup();
+        b.mark_bad(&self.db, orb, damaged.clone())
             .await
             .map_err(failed)?;
         // Damage that was found counts, also if the rest was not read.
-        if !report.error.is_empty() && out.damaged.is_empty() {
+        if !report.error.is_empty() && damaged.is_empty() {
             return Err(Status::unavailable(format!("{agent}: {}", report.error)));
         }
-        if out.damaged.is_empty() {
+        if damaged.is_empty() {
+            b.unmark(&self.db, orb, &r, marks).await.map_err(failed)?;
             let (name, now) = (row.name, unix_ms_now() as i64);
             self.db
                 .call(move |c| {
@@ -233,7 +307,70 @@ impl Inner {
                 .await
                 .map_err(failed)?;
         }
-        Ok(out)
+        let of_memory: HashSet<String> = match &r.memory {
+            Some(m) => objects(&r.scope, &m.manifest, &m.packs)
+                .map(|(n, _)| n)
+                .collect(),
+            None => HashSet::new(),
+        };
+        let (damaged_memory, damaged) = damaged.into_iter().partition(|n| of_memory.contains(n));
+        Ok(Checked {
+            amp_orb_id: row.amp_orb_id,
+            agent,
+            damaged,
+            damaged_memory,
+            bytes: report.bytes,
+        })
+    }
+
+    /// Has `agent` read all of `manifest`, and waits for what it says.
+    async fn read_back(
+        &self,
+        b: &Backups,
+        agent: &AgentId,
+        scope: &str,
+        key: &crypto::Key,
+        manifest: &Ref,
+    ) -> Result<pb::CheckReport, Status> {
+        let failed = |e: anyhow::Error| Status::unavailable(format!("{e:#}"));
+        let away = || Status::unavailable(format!("{agent} is not connected"));
+        let session = self.session_of(agent).ok_or_else(away)?;
+        let id = format!(
+            "{ID}{}",
+            hex::encode(crypto::random::<16>().map_err(failed)?)
+        );
+        let (tx, mut rx) = oneshot::channel();
+        let check = Check {
+            agent: agent.clone(),
+            scope: scope.to_owned(),
+            heard: Instant::now(),
+            done: Some(tx),
+        };
+        b.now().checks.insert(id.clone(), check);
+        let _under = Under(b, id.clone());
+        let order = pb::CheckOrder {
+            id: id.clone(),
+            store: Some((&b.access(scope, key, b.download)).into()),
+            manifest: serde_json::to_string(manifest).expect("serializes"),
+        };
+        let event = Some(pb::coordinator_event::Event::Check(order));
+        self.send_to(agent, pb::CoordinatorEvent { event })
+            .map_err(|_| away())?;
+        loop {
+            tokio::select! {
+                r = &mut rx => return r.map_err(|_| Status::unavailable("the check was given up")),
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            if self.session_of(agent) != Some(session) {
+                return Err(Status::unavailable(format!(
+                    "{agent} disconnected during the check"
+                )));
+            }
+            let heard = b.now().checks.get(&id).map(|c| c.heard);
+            if heard.is_none_or(|h| h.elapsed() > super::SILENT) {
+                return Err(Status::unavailable(format!("{agent} does not go on")));
+            }
+        }
     }
 
     /// An agent is done with a check, or found objects damaged in a restore.

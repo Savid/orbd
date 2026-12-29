@@ -826,21 +826,25 @@ impl Core {
     async fn finish_expired(&mut self, req: &Req) -> Result<()> {
         let r = req.clone();
         let message = match self.db.call(move |c| store::deleted_first(c, &r)).await? {
-            None => "deadline exceeded while queued; nothing was started",
+            None => match self.kept_by_the_store(req).await? {
+                Some(why) => format!("deadline exceeded: {why}; nothing was started"),
+                None => "deadline exceeded while queued; nothing was started".into(),
+            },
             Some(false) => {
-                "deadline exceeded while the thread's old orb was being deleted; no new one was \
-                 started"
+                "deadline exceeded while the thread's old orb was being deleted; no new \
+                            one was started"
+                    .into()
             }
-            Some(true) => {
-                "deadline exceeded after the thread's old orb was deleted; no new one was started"
-            }
+            Some(true) => "deadline exceeded after the thread's old orb was deleted; no new one \
+                           was started"
+                .into(),
         };
         let result = StoredResult {
             status: Status::DeadlineExceeded,
             operation_id: None,
             outcome: None,
             outcome_known: true,
-            message: message.into(),
+            message,
         };
         self.finish_req(req, result).await
     }
