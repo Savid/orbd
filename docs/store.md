@@ -1,23 +1,15 @@
 # Object store
 
-With an S3-compatible store of your own, orbd backs up sleeping orbs. If a host is lost, you can bring its
-orbs back on another. Tested with SeaweedFS and Garage.
+With an S3-compatible store of your own, sleeping orbs leave their hosts. The next message wakes an orb
+on any host with room, its programs still running. Tested with SeaweedFS and Garage.
 
-## What is stored
-
-The disk of each orb, soon after it fell asleep. Not stored:
-
-- what an orb did since it last slept
-- running programs: a restored orb starts from its disk
-- orbs with `/dev/kvm`, orbs on Macs, and orbs on Boat
-- the [coordinator's own state](operations.md#back-up-the-coordinator)
-
-A sleeping orb still wakes on its own host only.
+**The store then has the only copy of an orb.** orbd cannot bring back what the store loses. Give it
+redundancy: RAID, or replicas on several machines.
 
 ## Set it up
 
-1. Create an empty bucket that nothing else uses. Make a key that may read, write and list in it. All
-   hosts must reach the store at the same address.
+1. Create an empty bucket that nothing else uses, without versioning. Make a key that may read, write,
+   list and delete in it. All hosts must reach the store at the same address.
 
 2. Save the key's secret as `tokens/s3`, and add to `orbd.yaml`:
 
@@ -48,19 +40,43 @@ store:
 docker cp orbd:/var/lib/orbd/backup.key .
 ```
 
+## Keep programs across hosts
+
+Programs go on only on a host like the one where the orb slept. These must be the same: CPU model,
+microcode, host kernel, Firecracker, and the agent's state directory. If there is no such host, the
+orb starts from its disk. If there is one and it is full, the refusal says what you can do.
+
+Hosts trust the memory that other hosts stored. An agent with `-e ORBD_FOREIGN_MEMORY=refuse` does not:
+there, orbs of other hosts start from their disks.
+
+## What stays on its host
+
+- Orbs that run, and those that fell asleep in the last minutes
+- Orbs with `/dev/kvm`, orbs on Macs, and orbs on Boat
+- Orbs that started on an agent with `-e ORBD_STORE=off`
+
+These are lost with their host. An orb that is stored and runs again loses what it did since.
+
 ## Choose http or https
 
 orbd encrypts everything before it sends it. Still, use `http` only on a network that you trust. Someone
-who can change the traffic could pretend that a backup was stored.
+who can change the traffic could pretend that an orb was stored.
+
+## If the store is away
+
+Orbs on a host go on, sleep and wake there. Those that only the store has wait until it is back.
 
 ## Watch the size
 
-**orbd deletes nothing from the store**, not even deleted orbs. A busy fleet can add terabytes a month.
-Never delete anything there by hand: it may be the only copy of an orb whose host is gone.
+orbd deletes what no orb needs any more, about a day later. That day starts anew when the coordinator
+restarts. While anything about an orb is in doubt, all of it stays. For a warning at a size, set
+`warn_gib`.
 
-## Check the backups
+**Never delete anything there by hand.**
 
-`docker exec orbd orbd status` says which backups fail and why. Once a day, orbd compares what is
+## Check what is stored
+
+`docker exec orbd orbd status` says which orbs are not stored and why. Once a day, orbd compares what is
 there with what it needs. To read everything back, run `docker exec orbd orbd orb check-backup --all`.
 
 Use one coordinator per bucket. If a second one opens it, the first stops storing.

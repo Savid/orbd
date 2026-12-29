@@ -8,7 +8,7 @@
 //! * If it is one that this database never gave out ([`heard`]), then a later start of the
 //!   coordinator is missing here: the database was put back from a backup, and orbs may have
 //!   moved since. `orbd status` says so until every agent has connected; nothing is blocked
-//!   by that, as each agent's own word about its orbs is what counts (`super::strays`). A
+//!   by that, as each agent's own word about its orbs is what counts (`super::found`). A
 //!   backup from the coordinator's last run has every start: that is not noticed.
 //! * If it is above this coordinator's own, the agent refuses. That is so when the clock was
 //!   ahead before the backup was put back, but also when another coordinator is alive, and

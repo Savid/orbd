@@ -365,7 +365,6 @@ impl ComputeBackend for BoatBackend {
             operations,
             orbs: Vec::new(),
             definitions: Vec::new(),
-            draining: false,
             next_page_token: None,
         })
     }

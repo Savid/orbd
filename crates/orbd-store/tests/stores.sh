@@ -7,7 +7,8 @@ set -euo pipefail
 SEAWEED=chrislusf/seaweedfs:4.59
 GARAGE=dxflrs/garage:v2.6.0
 # The bucket, and those of the tests under `real_stores` in crates/orbd/tests/backup.rs.
-buckets=(orbd orbd-lost-host orbd-lost-coordinator orbd-backup-kills orbd-bad-line)
+buckets=(orbd orbd-lost-host orbd-lost-coordinator orbd-backup-kills orbd-bad-line
+    orbd-cleared)
 port_s=${SEAWEED_PORT:-18333} port_g=${GARAGE_PORT:-13900}
 key=GK0123456789abcdef01234567
 secret=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef

@@ -285,7 +285,7 @@ pub fn read_applied(orb_dir: &Path) -> Result<Option<Applied>, String> {
     }
 }
 
-/// Checks the policy file of an orb moved here from another host and writes it to
+/// Checks the policy file of an orb that came from the store and writes it to
 /// `orb_dir` with a mark of this host. The file is the source's word: it allows no more
 /// than `spec`, what the orb was created with, if that is restricted.
 pub fn import_applied(

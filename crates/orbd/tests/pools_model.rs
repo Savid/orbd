@@ -1,7 +1,6 @@
-//! Random jobs, moves, pools, closed agents and restarts, against what must always hold: a new
-//! orb starts only on an open agent of its type's pool, no orb is moved to a closed agent or,
-//! unasked, to another pool, `orbd agent close` names every orb on its agent, and none runs
-//! twice. In the end, with all agents open and as they were at first, every orb starts.
+//! Random jobs, pools, closed agents and restarts, against what must always hold: a new orb starts
+//! only on an open agent of its type's pool, `orbd agent close` names every orb on its agent, and
+//! none runs twice. In the end, with all agents open and as they were at first, every orb starts.
 //!
 //! `ORBD_POOL_MODEL_SEEDS=100..200` runs others than the usual ones; a failure names its seed and
 //! what was done. Timing is not fixed, so a seed may need a few runs to fail again.
@@ -199,31 +198,6 @@ impl World {
         self.log.push(format!("open {}", AGENTS[i]));
     }
 
-    fn change_pool_of_orb(&mut self, orb: usize, to: usize) {
-        self.job("pause", orb);
-        let before = self.disks();
-        let asked = self.r.below(2) == 0;
-        let mut args = vec!["orb", "move", ORBS[orb], "--to", AGENTS[to]];
-        args.extend(asked.then_some("--change-pool"));
-        let j = self.c.admin(&args);
-        self.log.push(format!(
-            "{}: {} {}",
-            args.join(" "),
-            j.code,
-            j.stderr.trim()
-        ));
-        let from = before.iter().find(|d| d.orb == orb).map(|d| d.agent);
-        if j.code != 0 || from.is_none_or(|from| from == to) {
-            return;
-        }
-        if self.closed[to] {
-            self.fail("moved to a closed agent");
-        }
-        if !asked && from.is_some_and(|from| self.pool[from] != self.pool[to]) {
-            self.fail("moved to another pool, unasked");
-        }
-    }
-
     fn restart(&mut self, i: usize) {
         self.stop(i);
         self.log.push(format!("stop {}", AGENTS[i]));
@@ -242,7 +216,6 @@ impl World {
             // First starts that end in a fault, before anything ran or perhaps after.
             "fake::start=50%return(x);fake::inspect=30%return(busy)",
             "fake::bootstrap=50%return(x);fake::inspect=30%return(busy)",
-            "fake::publish_import=50%return(broken)",
         ];
         let points = points[self.r.below(points.len())];
         self.start(i, points);
@@ -274,9 +247,8 @@ impl World {
             8 => drop(self.job("delete", orb)),
             9 | 10 if self.closed[i] => self.open(i),
             9 | 10 => self.close(i),
-            11..=13 => self.change_pool_of_orb(orb, i),
-            14 | 15 => self.restart(i),
-            16 => {
+            11..=13 => self.restart(i),
+            14 => {
                 self.c.kill_coordinator();
                 self.c.start_coordinator("");
                 self.log.push("coordinator restarted".into());
@@ -303,7 +275,16 @@ impl World {
             self.job("pause", orb);
         }
         for (orb, name) in ORBS.iter().enumerate() {
-            if self.spawn(orb).code != 0 {
+            let mut j = self.spawn(orb);
+            // Paused after a delete that failed: only an operator's word loses what it did since.
+            if j.stderr
+                .contains("orbd keeps the orb and starts no new one")
+            {
+                let delete = ["orb", "delete", "--force", name];
+                assert_ok(&self.c.admin(&delete), "as it says");
+                j = self.spawn(orb);
+            }
+            if j.code != 0 {
                 self.fail(&format!("{name} does not start any more"));
             }
             self.job("pause", orb);
@@ -312,7 +293,7 @@ impl World {
 }
 
 #[test]
-fn orbs_start_and_move_only_where_they_may() {
+fn orbs_start_only_where_they_may() {
     let seeds = std::env::var("ORBD_POOL_MODEL_SEEDS").unwrap_or_else(|_| "1..9".into());
     let (from, to) = seeds.split_once("..").expect("a range, as 1..9");
     let (from, to): (u64, u64) = (from.parse().unwrap(), to.parse().unwrap());

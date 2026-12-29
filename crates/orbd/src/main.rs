@@ -147,7 +147,9 @@ enum AgentCommand {
     },
     /// Say that every host that has orbs is connected again, after the coordinator's state was
     /// lost and a new one set up with the same backup store. Until then it makes no new orbs
-    /// (`orbd status` says so): a thread's orb may be on a host that is not back yet.
+    /// (`orbd status` says so): a thread's orb may be on a host that is not back yet. Also after
+    /// the coordinator was off for more than a day, its database was put back from a copy, or its
+    /// clock was set: until then no orb is deleted for sleeping long.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     ConfirmHosts {
         #[command(flatten)]
@@ -225,13 +227,12 @@ enum OrbCommand {
         #[command(flatten)]
         op: OperatorArgs,
     },
-    /// Move an orb that is asleep or stopped to another agent, disk and all, and wait
-    /// until it is there. Its memory checkpoint moves too if the other agent can restore
-    /// it (same Firecracker, CPU and directories); else the orb's processes would be lost
-    /// and the move is refused without `--lose-processes`. Only firecracker orbs, between
-    /// agents of one architecture; pause a running one first. A job from Amp for the orb
-    /// cancels a move that is still copying: the orb then wakes where it was. The move
-    /// goes on if this command is interrupted.
+    /// Move an orb to another agent, and wait until it is there. It goes through the store
+    /// (`backup:` in the coordinator's configuration), without which orbs do not move: one that
+    /// runs is put to sleep, stored, fetched, and woken there; one that sleeps stays asleep. Its
+    /// processes come along if the other agent can restore them (same Firecracker, CPU and
+    /// directories); else the move is refused without `--lose-processes`. The move goes on if
+    /// this command is interrupted.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Move {
         /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
@@ -246,31 +247,25 @@ enum OrbCommand {
         /// Also move it to an agent of another pool, which the orb then belongs to.
         #[arg(long)]
         change_pool: bool,
-        /// Give the orb's unfinished move up. Before the orb is the new agent's, it stays
-        /// where it is; after, it goes back once the new agent has confirmed that it threw
-        /// its copy away. Refused once the orb is there.
+        /// Give the orb's unfinished move up: it stays where it is, and is woken if it ran.
         #[arg(long, conflicts_with_all = ["to", "lose_processes", "change_pool"])]
         cancel: bool,
-        /// With `--cancel`, when the agent the orb moved to is away, keeps failing or was
-        /// removed: go back to the old agent's copy without asking it. What the orb did there,
-        /// if it ran, is lost.
-        #[arg(long, requires = "cancel")]
-        old_copy: bool,
         #[command(flatten)]
         op: OperatorArgs,
     },
-    /// Bring an orb back from its last backup, on another agent than the one it was on, and
-    /// wait until it is there. For an orb whose agent is lost: its disk is as it was when the
-    /// orb last went to rest before the backup, and its processes are gone. Refused while an
-    /// agent has the orb, or the orb's own one may: one that is away must be off, and be
-    /// removed with `orbd agent remove --force` first.
+    /// Bring an orb back as the store last got it. For an orb that ran on an agent that is lost,
+    /// or that this coordinator does not know: it is as it was when it last went to rest before
+    /// that. Its next spawn wakes it. Refused while an agent has the orb, or the orb's own one
+    /// may: one that is away must be off, and be removed with `orbd agent remove --force`
+    /// first. Not needed for an orb that slept in the store: that wakes elsewhere by itself.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Restore {
         /// Amp orb id (`amp-<thread id>`), thread id (`T-<uuid>`) or internal id, exactly.
         orb: String,
-        /// The agent to restore it on (`orbd agent list`).
+        /// The agent that is to fetch it at once. Without it, its next spawn wakes it where there
+        /// is room.
         #[arg(long, value_name = "AGENT")]
-        to: String,
+        to: Option<String>,
         /// Though the orb was used after its last backup, or that is not known: what it did
         /// since is lost. The refusal without it says from when both are.
         #[arg(long)]
@@ -283,7 +278,7 @@ enum OrbCommand {
         #[arg(long)]
         deleted: bool,
         /// Also to an agent of another pool, which the orb then belongs to.
-        #[arg(long)]
+        #[arg(long, requires = "to")]
         change_pool: bool,
         #[command(flatten)]
         op: OperatorArgs,
@@ -325,35 +320,22 @@ enum OrbCommand {
         #[command(flatten)]
         op: OperatorArgs,
     },
-    /// Delete a copy of an orb on another agent than the orb's (`orbd status` names them:
-    /// an agent whose state was restored from a backup can still have an orb that moved
-    /// away). Refused unless the orb's own agent confirms that it has the orb, and, without
-    /// `--force`, unless the moves of the orb show that it left the other agent.
-    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
-    DeleteCopy {
-        /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
-        orb: String,
-        /// The agent with the copy to delete.
-        #[arg(long, value_name = "AGENT")]
-        on: String,
-        /// Delete it though nothing shows that the orb left that agent. It may be the only
-        /// copy of the orb's data: first see that the orb is the one you want.
-        #[arg(long)]
-        force: bool,
-        #[command(flatten)]
-        op: OperatorArgs,
-    },
-    /// Say which agent has an orb, when that is not certain (`orbd status` says so), as after
-    /// a database was put back from a backup. Asks every agent, prints what each says, and
-    /// changes where the orb is; other copies are kept, not used.
+    /// Take over an orb that an agent has while the coordinator does not know it, or has it
+    /// elsewhere (`orbd status` lists them), as after the coordinator was lost, or its database put
+    /// back from a backup.
     #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
     Locate {
         /// Amp orb id (`amp-<thread id>`) or thread id (`T-<uuid>`), exactly.
-        orb: String,
+        #[arg(required_unless_present = "all")]
+        orb: Option<String>,
         /// The agent that has the orb.
         #[arg(long, value_name = "AGENT")]
         on: String,
-        /// Even if another agent has a newer copy or runs the orb, or cannot be asked.
+        /// All that the agent has and the coordinator does not know. Those that may be old copies
+        /// are refused, saying why.
+        #[arg(long, conflicts_with_all = ["orb", "force"])]
+        all: bool,
+        /// Even if that may be an old copy: the answer without it says why.
         #[arg(long)]
         force: bool,
         #[command(flatten)]
@@ -379,12 +361,9 @@ enum OrbCommand {
         /// is interrupted.
         #[arg(long, conflicts_with = "min_asleep_mins")]
         force: bool,
-        /// With --force, for an orb that its agent moved on to another, by its own
-        /// word: also while agents that may have it are away, or not known here. If one of
-        /// them has it, that copy is given up, and may still run. An orb on Boat leaves its
-        /// thread at once, whose next message starts an empty orb. Its sandbox may still run and
-        /// cost money: orbd goes on trying to delete it, and `orbd status` lists it until Boat
-        /// confirms that it is gone.
+        /// With --force, for an orb on Boat: it leaves its thread at once, whose next message
+        /// starts an empty orb. Its sandbox may still run and cost money: orbd goes on trying to
+        /// delete it, and `orbd status` lists it until Boat confirms that it is gone.
         #[arg(long, requires = "force")]
         give_up: bool,
         /// Delete nothing, but take an orb that was given up off that list, once you have deleted
@@ -440,22 +419,17 @@ struct AgentArgs {
     /// Keep a sleeping Firecracker orb's memory in RAM this long before writing its
     /// checkpoint: a wake within it resumes in place and writes nothing. Held memory is
     /// written as soon as another orb needs it, and when the agent stops; 0 writes every
-    /// checkpoint at once [default: 20].
+    /// checkpoint at once [default: 5].
     #[arg(long, env = "ORBD_SLEEP_HOLD_MINUTES")]
     sleep_hold_minutes: Option<u64>,
-    /// Compress the disk of a Firecracker orb stopped without a memory checkpoint and
-    /// unused this long (zstd, about 3x); its next wake restores it first. 0 never
-    /// archives [default: 24].
-    #[arg(long, env = "ORBD_ARCHIVE_AFTER_HOURS")]
-    archive_after_hours: Option<u64>,
-    /// MiB/s that moves of orbs to and from this agent take of its network, together. 0: no
-    /// limit [default: 80, two thirds of a 1 Gb/s link].
-    #[arg(long, env = "ORBD_MOVE_MIB_S")]
-    move_mib_s: Option<u32>,
-    /// Memory of orbs moved here asleep: `accept` or `refuse` it. An orb whose memory is
-    /// refused moves only with --lose-processes.
-    #[arg(long, env = "ORBD_MOVE_MEMORY", value_enum, default_value_t)]
-    move_memory: orbd::config::agent::MoveMemory,
+    /// Whether this agent's orbs use the coordinator's store, if it has one: `on` or `off`.
+    /// Off, they sleep and wake here only, and none is sent to the store or fetched.
+    #[arg(long, env = "ORBD_STORE", value_enum, default_value_t)]
+    store: orbd::config::agent::StoreUse,
+    /// The memory of orbs that went to sleep on other agents: `accept` or `refuse` it. Refused,
+    /// such an orb can only boot here from its disk, without its programs.
+    #[arg(long, env = "ORBD_FOREIGN_MEMORY", value_enum, default_value_t)]
+    foreign_memory: orbd::config::agent::ForeignMemory,
     /// Open connections one VM orb may have (Linux); more are dropped, so an orb cannot
     /// fill the host's connection table for the others. 0: no limit [default: 8192].
     #[arg(long, env = "ORBD_ORB_MAX_CONNECTIONS")]
@@ -773,7 +747,6 @@ fn main() -> anyhow::Result<()> {
             lose_processes,
             change_pool,
             cancel: _,
-            old_copy,
             op,
         }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
@@ -782,7 +755,7 @@ fn main() -> anyhow::Result<()> {
                     let (lose, pool) = (lose_processes, change_pool);
                     orbd::cli::orbs::move_to(&socket, &orb, &to, lose, pool, op.json).await
                 }
-                None => orbd::cli::orbs::cancel_move(&socket, &orb, old_copy, op.json).await,
+                None => orbd::cli::orbs::cancel_move(&socket, &orb, op.json).await,
             }
         }),
         Command::Orb(OrbCommand::Restore {
@@ -796,7 +769,7 @@ fn main() -> anyhow::Result<()> {
         }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
             let though = [lose_changes, old_host_off, deleted, change_pool];
-            orbd::cli::orbs::restore(&socket, &orb, &to, though, op.json).await
+            orbd::cli::orbs::restore(&socket, &orb, to, though, op.json).await
         }),
         Command::Orb(OrbCommand::Backups { use_bucket, op }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
@@ -820,15 +793,23 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(out)
         }),
-        Command::Orb(OrbCommand::DeleteCopy { orb, on, force, op }) => {
-            run_cli(&rt, op.json, async {
-                let socket = socket(&op.coordinator)?;
-                orbd::cli::orbs::copy(&socket, &orb, &on, true, force, op.json).await
-            })
-        }
-        Command::Orb(OrbCommand::Locate { orb, on, force, op }) => run_cli(&rt, op.json, async {
+        Command::Orb(OrbCommand::Locate {
+            orb,
+            on,
+            all: _,
+            force,
+            op,
+        }) => run_cli(&rt, op.json, async {
             let socket = socket(&op.coordinator)?;
-            orbd::cli::orbs::copy(&socket, &orb, &on, false, force, op.json).await
+            if let Some(orb) = orb {
+                return orbd::cli::orbs::locate(&socket, &orb, &on, force, op.json).await;
+            }
+            let (out, all) = orbd::cli::orbs::locate_all(&socket, &on, op.json).await?;
+            if !all {
+                print!("{out}");
+                return Err(orbd::cli::orbs::not_all_located());
+            }
+            Ok(out)
         }),
         Command::Orb(OrbCommand::Delete {
             orb,
@@ -896,10 +877,8 @@ fn main() -> anyhow::Result<()> {
             );
             s.sleep_hold =
                 orbd::config::agent::AgentSection::sleep_hold_minutes(a.sleep_hold_minutes);
-            s.archive_after =
-                orbd::config::agent::AgentSection::archive_after_hours(a.archive_after_hours);
-            s.move_rate = orbd::config::agent::AgentSection::move_rate_mib(a.move_mib_s);
-            s.move_memory = a.move_memory;
+            s.store = a.store;
+            s.foreign_memory = a.foreign_memory;
             s.orb_limits = orbd::config::agent::OrbLimits::new(
                 a.orb_max_connections,
                 a.orb_network_mib_s,

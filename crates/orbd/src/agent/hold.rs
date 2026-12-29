@@ -153,9 +153,7 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
     if !sh.runtimes.values().any(|r| r.holds_sleeps()) {
         return;
     }
-    let window = sh.config.agent.sleep_hold.unwrap_or(Duration::ZERO);
-    let window = failpoint_secs("agent::hold::window_secs").unwrap_or(window);
-    let every = failpoint_secs("agent::hold::every_secs").unwrap_or(EVERY);
+    let (window, every) = times(&sh);
     if !window.is_zero() {
         tracing::info!(
             minutes = window.as_secs() / 60,
@@ -208,6 +206,26 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
             tokio::spawn(async move { flush(&sh, orb, reason).await });
         }
     }
+}
+
+/// How long sleeps are held, and how often that is checked.
+fn times(sh: &Shared) -> (Duration, Duration) {
+    let window = sh.config.agent.sleep_hold.unwrap_or(Duration::ZERO);
+    (
+        failpoint_secs("agent::hold::window_secs").unwrap_or(window),
+        failpoint_secs("agent::hold::every_secs").unwrap_or(EVERY),
+    )
+}
+
+/// How long until the sleep of `orb` is written, if it is held in RAM.
+pub(super) fn left(sh: &Shared, orb: OrbId) -> Option<Duration> {
+    if let Some(left) = failpoint_secs("agent::hold::left") {
+        return Some(left);
+    }
+    let h = held(sh).into_iter().find(|h| h.orb == orb)?;
+    let (window, every) = times(sh);
+    let since = Duration::from_millis(unix_ms_now().saturating_sub(h.since_unix_ms));
+    Some(window.saturating_sub(since) + every)
 }
 
 /// A `return(<secs>)` failpoint's seconds, for tests.

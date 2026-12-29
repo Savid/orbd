@@ -303,7 +303,6 @@ impl Service {
     }
 }
 
-type OrbStream = Pin<Box<dyn Stream<Item = Result<pb::OrbPart, Status>> + Send>>;
 type SessionStream = Pin<Box<dyn Stream<Item = Result<pb::CoordinatorEvent, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -386,32 +385,6 @@ impl AgentControl for Service {
         )))
     }
 
-    async fn send_orb(
-        &self,
-        request: Request<Streaming<pb::OrbPart>>,
-    ) -> Result<Response<pb::SendOrbResponse>, Status> {
-        let agent = self.agent_of(&request)?;
-        self.inner
-            .transfers
-            .send(&agent, request.into_inner())
-            .await?;
-        Ok(Response::new(pb::SendOrbResponse {}))
-    }
-
-    type FetchOrbStream = OrbStream;
-
-    async fn fetch_orb(
-        &self,
-        request: Request<pb::FetchOrbRequest>,
-    ) -> Result<Response<Self::FetchOrbStream>, Status> {
-        let agent = self.agent_of(&request)?;
-        let parts = self
-            .inner
-            .transfers
-            .fetch(&agent, &request.into_inner().move_id)?;
-        Ok(Response::new(Box::pin(parts)))
-    }
-
     async fn sign_object(
         &self,
         request: Request<pb::SignObjectRequest>,
@@ -426,8 +399,8 @@ impl AgentControl for Service {
         request: Request<pb::SaveBackupRequest>,
     ) -> Result<Response<pb::SaveBackupResponse>, Status> {
         let agent = self.agent_of(&request)?;
-        self.inner.save_backup(&agent, request.into_inner()).await?;
-        Ok(Response::new(pb::SaveBackupResponse {}))
+        let said = self.inner.save_backup(&agent, request.into_inner());
+        said.await.map(Response::new)
     }
 
     async fn end_backup(

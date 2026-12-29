@@ -1,0 +1,294 @@
+//! What must never be deleted, in the store or on a host: anything of an orb about which there is
+//! any doubt.
+use super::*;
+
+/// Clears every second what nothing needed for two.
+const TIMES: &str = "coordinator::clear::times=return(1/2)";
+/// Longer than any of these takes to delete what it may.
+const NAP: Duration = Duration::from_secs(8);
+
+fn last_full(store: &Store) -> String {
+    let names = store.names("records/").into_iter();
+    names.filter(|n| n.ends_with("-full")).max().unwrap()
+}
+
+fn record(store: &Store, c: &Cluster) -> serde_json::Value {
+    let key = std::fs::read_to_string(c.root().join("coordinator/backup.key")).unwrap();
+    let key: [u8; 32] = hex::decode(key.trim()).unwrap().try_into().unwrap();
+    let name = last_full(store);
+    let remote = store.remote();
+    let sealed = store.rt.block_on(remote.read(&name, 16 << 20)).unwrap();
+    let plain = orbd_store::crypto::open_record(&key, &name, &sealed).unwrap();
+    serde_json::from_slice(&plain).unwrap()
+}
+
+/// The copies' time is over from the next start on.
+fn keep_no_copies(c: &Cluster) {
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{yaml}  keep_copy_secs: 0\n")).unwrap();
+}
+
+/// The coordinator lost all but the key.
+fn wipe(c: &mut Cluster, failpoints: &str) {
+    c.kill_coordinator();
+    let state = c.root().join("coordinator");
+    let key = std::fs::read(state.join("backup.key")).unwrap();
+    std::fs::remove_dir_all(&state).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("backup.key"), key).unwrap();
+    c.start_coordinator(failpoints);
+}
+
+/// A record that rots, or that is lost, is written again before the last copy of the orb goes.
+#[test]
+fn a_record_that_rots_is_written_again() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    stored_on(&c, A);
+    let id = c.orb_id("amp-1");
+    let s = store.fake.as_ref().unwrap();
+    let name = last_full(&store);
+    let was = s.with(|s| {
+        s.objects
+            .insert(name.clone(), b"nonsense".as_slice().into())
+    });
+    keep_no_copies(&c);
+    restart(&mut c, AGAIN, 2);
+    wait_until(LONG, "its copy to go", || !has_orb(&c, A, id));
+    assert!(s.with(|s| s.objects.get(&name).cloned()) == was);
+    wipe(&mut c, "");
+    rejoin(&mut c, A);
+    rejoin(&mut c, B);
+    c.wait_connected(2);
+    store_open(&c);
+    let r = restore(&c, &["--old-host-off", "--lose-changes"]);
+    assert_ok(&r, "restore from what the store has");
+}
+
+/// The store lost the record, of an orb that no host has any more: this database has it, too.
+#[test]
+fn a_lost_record_is_written_again() {
+    let store = Store::new("");
+    let mut c = asleep_with(&store, &[A], 3, "  keep_copy_secs: 0\n");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "spawn");
+    let (id, other) = (c.orb_id("amp-1"), c.orb_id("amp-2"));
+    make_disk(&payload_file(&state_dir(&c, A), other), 1);
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
+    for o in [id, other] {
+        wait_until(LONG, "no copy", || !has_orb(&c, A, o));
+    }
+    let s = store.fake.as_ref().unwrap();
+    let of = |what: &str| store.names(&format!("{what}/orb-{id}/"));
+    let lose = || {
+        let name = of("records").into_iter().rfind(|n| n.ends_with("-full"));
+        s.with(|s| s.objects.remove(&name.unwrap()).unwrap())
+    };
+    let data = of("data");
+    lose();
+    restart(&mut c, TIMES, 1);
+    assert!(of("records").iter().any(|n| n.ends_with("-full")));
+    // And as it runs.
+    lose();
+    wait_until(LONG, "the record", || {
+        of("records").iter().any(|n| n.ends_with("-full"))
+    });
+    std::thread::sleep(NAP);
+    assert_eq!(of("data"), data);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+}
+
+/// A check finds damage while the store is asked whether a copy may go.
+#[test]
+fn damage_that_is_found_as_a_copy_goes() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 6);
+    stored_on(&c, A);
+    let id = c.orb_id("amp-1");
+    let r = record(&store, &c);
+    let scope = r["scope"].as_str().unwrap();
+    let packs: Vec<Pack> = serde_json::from_value(r["disks"][0]["packs"].clone()).unwrap();
+    let memory: Ref = serde_json::from_value(r["memory"]["manifest"].clone()).unwrap();
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| {
+        s.fail_data = true;
+        let name = packs[0].name(scope);
+        let mut data = s.objects[&name].to_vec();
+        let at = data.len() / 2;
+        data[at] ^= 1;
+        s.objects.insert(name, data.into());
+        s.hold = Some(memory.name(scope));
+    });
+    keep_no_copies(&c);
+    restart(&mut c, AGAIN, 1);
+    std::thread::sleep(Duration::from_secs(4));
+    let j = c.admin(&["orb", "check-backup", "--all"]);
+    assert_eq!(j.code, 6, "{}", said(&j));
+    assert!(has_orb(&c, A, id), "not yet");
+    s.with(|s| s.hold = None);
+    std::thread::sleep(NAP);
+    assert!(has_orb(&c, A, id), "the whole copy");
+    s.with(|s| s.fail_data = false);
+    wait_until(LONG, "its copy to go once the store has it all", || {
+        !has_orb(&c, A, id)
+    });
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+}
+
+/// The memory stays while a host may still take a wake, or not.
+#[test]
+fn memory_stays_while_a_wake_is_open() {
+    let store = Store::new("");
+    let c = Cluster::new(&[A, B], 4);
+    c.patient(); // the wake is sent before A is found to be silent
+    let mut c = asleep_in(c, &store, &[A, B], 6, "");
+    stored_on(&c, A);
+    restart(&mut c, TIMES, 2);
+    assert_eq!(tasks(&store).len(), 2);
+    c.signal_agent(A, "STOP");
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    wait_until(LONG, "the wake", || info(&c)["agent_id"] == A);
+    wait_until(LONG, "A found silent", || c.connected_agents() == Some(1));
+    std::thread::sleep(NAP);
+    assert_eq!(tasks(&store).len(), 2);
+    c.signal_agent(A, "CONT");
+    assert_ok(&job.join().unwrap(), "spawn");
+    assert_eq!(c.fake_orb(A, "amp-1").counters.restores, 1);
+}
+
+/// The first listing of a new coordinator lacks the last whole record, but not the part that came
+/// after it.
+#[test]
+fn a_whole_record_that_a_listing_lacked() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 6);
+    stored_on(&c, A);
+    let s = store.fake.as_ref().unwrap();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    change_disk(&disk(&c, A), 1);
+    let before = store.names("data/").len();
+    s.with(|s| s.slow_put = Duration::from_millis(700));
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    wait_until(LONG, "a first pack", || store.names("data/").len() > before);
+    s.with(|s| s.slow_put = 2 * LONG);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    s.with(|s| s.slow_put = Duration::ZERO);
+    wait_until(LONG, "a part", || {
+        store.names("records/").iter().any(|n| n.ends_with("-part"))
+    });
+    let whole = last_full(&store);
+    c.kill_agent(A);
+    s.with(|s| s.hide = Some(whole.clone()));
+    wipe(&mut c, TIMES);
+    store_open(&c);
+    s.with(|s| s.hide = None);
+    assert_ok(&c.admin(&["agent", "confirm-hosts"]), "confirm-hosts");
+    std::thread::sleep(NAP);
+    assert!(store.names("records/").contains(&whole));
+    let l = c.admin(&["orb", "backups"]).stdout;
+    assert!(l.contains("amp-1"), "it was read in: {l}");
+}
+
+/// An orb was deleted, and brought back; then the database from in between is put back. The
+/// store's later word counts.
+#[test]
+fn a_database_from_before_a_deleted_orb_was_restored() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    stored_on(&c, A);
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    wait_until(LONG, "deleted, in the store", || store.deleted(&c));
+    let kept = keep_db(&mut c, 2);
+    store_open(&c);
+    assert_ok(&restore(&c, &["--deleted"]), "restore");
+    assert!(!store.deleted(&c));
+    c.kill_coordinator();
+    put_db_back(&c, &kept);
+    c.start_coordinator(TIMES);
+    c.wait_connected(2);
+    store_open(&c);
+    std::thread::sleep(NAP);
+    assert!(!store.deleted(&c));
+    let data = store.names("data/").len();
+    assert!(data >= 2, "its disk: {data}");
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ne!(j.code, 0, "no new orb hides it: {}", said(&j));
+    assert_ok(&restore(&c, &["--deleted", "--lose-changes"]), "restore");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+}
+
+/// An old database is back for a while, then the newer one: no memory went meanwhile.
+#[test]
+fn an_old_database_clears_nothing() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    stored_on(&c, A);
+    let kept = keep_db(&mut c, 2);
+    store_open(&c);
+    use_it(&c, 1);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, A);
+    c.kill_coordinator();
+    let newer: Vec<_> = db_files(&c).iter().map(|f| std::fs::read(f).ok()).collect();
+    put_db_back(&c, &kept);
+    c.start_coordinator(TIMES);
+    c.wait_connected(2);
+    store_open(&c);
+    std::thread::sleep(NAP);
+    c.kill_coordinator();
+    put_db_back(&c, &newer);
+    c.kill_agent(A);
+    c.start_coordinator("");
+    c.wait_connected(1);
+    let j = c.admin(&["orb", "backups", "--use-bucket"]);
+    store_open(&c);
+    let j = (said(&j), c.dispatch("spawn", "amp-1", &[]));
+    assert_ok(&j.1, &j.0);
+    assert!(said(&j.1).contains("restoring from memory checkpoint"));
+}
+
+/// Nobody has the orb after the coordinator was lost, and an operator said that all hosts are
+/// back: the store keeps it.
+#[test]
+fn an_orb_that_nobody_claims_stays() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    stored_on(&c, A);
+    c.kill_agent(A);
+    let data = store.names("data/");
+    wipe(&mut c, TIMES);
+    store_open(&c);
+    assert_ok(&c.admin(&["agent", "confirm-hosts"]), "confirm-hosts");
+    std::thread::sleep(NAP);
+    assert_eq!(store.names("data/"), data);
+}
+
+/// A host is back with an older copy of an orb, which may go, and the orb is to go there.
+#[test]
+fn a_fetch_replaces_an_older_copy() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 6);
+    stored_on(&c, A);
+    let to = |c: &Cluster, on: &str| c.admin(&["orb", "move", "amp-1", "--to", on]);
+    assert_ok(&to(&c, B), "move");
+    c.kill_agent(A);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    change_disk(&disk(&c, B), 1);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, B);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.slow_get = Duration::from_secs(2));
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    assert_ok(&to(&c, A), "move");
+    // When that was last logged.
+    let last = |log: &str, what: &str| {
+        let log = std::fs::read_to_string(c.root().join(log)).unwrap();
+        let line = log.lines().rfind(|l| l.contains(what))?;
+        Some(line.split(' ').next().unwrap().to_owned())
+    };
+    assert_eq!(last("coordinator.log", "could not fetch"), None);
+    let began = last("coordinator.log", "an agent fetches an orb").unwrap();
+    let gone = last("agent-agent-a.log", "deleted this host's copy");
+    assert!(gone.is_none_or(|at| at < began));
+}

@@ -351,6 +351,7 @@ mod tests {
             highest_generation: 2,
             created: true,
             last_state: state.map(OrbState::known),
+            to_restore: false,
         }
     }
 

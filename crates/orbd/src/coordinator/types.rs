@@ -1,8 +1,8 @@
 //! Coordinator-internal records: requests, stored results, command rows.
 
 use crate::model::{
-    Action, CommandOutcome, FailureCode, InvocationId, JobBudget, OperationId, OrbId, OrbState,
-    ProcessDisposition, SnapshotDisposition, StableOrbState,
+    Action, CommandOutcome, FailureCode, InvocationId, JobBudget, Location, OperationId, OrbId,
+    OrbState, OrbVersion, ProcessDisposition, SnapshotDisposition, StableOrbState,
 };
 use orbd_proto::control::v1 as pb;
 use serde::{Deserialize, Serialize};
@@ -44,27 +44,42 @@ pub enum ReqAction {
         image_ref: String,
         snapshot_id: Option<String>,
     },
+    /// Never Amp's: the orb was put to sleep only to go on, e.g. on another host.
+    Resume,
     Pause {
         snapshot_id: Option<String>,
+        /// See [`Action::Pause`]: never for a pause of Amp's.
+        #[serde(default)]
+        keep_running: bool,
     },
     Delete,
 }
 
 impl ReqAction {
+    /// Whether the orb runs once it is done.
+    pub fn starts(&self) -> bool {
+        matches!(self, Self::Spawn { .. } | Self::Resume)
+    }
+
     pub fn budget(&self) -> JobBudget {
         match self {
             Self::Pause {
                 snapshot_id: Some(_),
+                ..
             } => JobBudget::SNAPSHOT_PAUSE,
-            Self::Pause { snapshot_id: None } | Self::Spawn { .. } | Self::Delete => {
-                JobBudget::STANDARD
+            Self::Pause {
+                snapshot_id: None, ..
             }
+            | Self::Spawn { .. }
+            | Self::Resume
+            | Self::Delete => JobBudget::STANDARD,
         }
     }
 
     pub fn name(&self) -> &'static str {
         match self {
             Self::Spawn { .. } => "spawn",
+            Self::Resume => "resume",
             Self::Pause { .. } => "pause",
             Self::Delete => "delete",
         }
@@ -244,10 +259,16 @@ pub struct CmdRow {
     pub operation_id: OperationId,
     pub orb_id: OrbId,
     pub generation: u64,
+    /// Where it was sent: the orb may be elsewhere by now.
+    pub location: Location,
+    /// The version of the orb it starts from, if that was in the store.
+    pub version: Option<OrbVersion>,
     pub action: Action,
     pub command_digest: String,
     pub fingerprint: Option<String>,
     pub status: CmdStatus,
+    /// Its host has said that it took it, whatever is known of it since.
+    pub accepted: bool,
     pub outcome: Option<CommandOutcome>,
     pub submitted_ms: Option<u64>,
     pub work_deadline_ms: u64,
@@ -268,6 +289,7 @@ impl CmdRow {
             (
                 Action::Pause {
                     publish_snapshot: Some(_),
+                    ..
                 },
                 Some(waiting_ms),
             ) => self
@@ -304,7 +326,30 @@ mod tests {
     fn pause(snapshot_id: Option<&str>) -> ReqAction {
         ReqAction::Pause {
             snapshot_id: snapshot_id.map(str::to_owned),
+            keep_running: false,
         }
+    }
+
+    /// The queries of `store` look for these names. A pause from before `keep_running` is one
+    /// of Amp's.
+    #[test]
+    fn actions_are_stored_by_name() {
+        for a in [ReqAction::Resume, pause(None), ReqAction::Delete] {
+            let json = serde_json::to_value(&a).unwrap();
+            assert_eq!(json["kind"], a.name());
+            assert_eq!(serde_json::from_value::<ReqAction>(json).unwrap(), a);
+        }
+        let json = serde_json::to_string(&Action::Resume).unwrap();
+        assert_eq!(json, r#"{"kind":"resume"}"#);
+        let old = r#"{"kind":"pause","publish_snapshot":null}"#;
+        let old: Action = serde_json::from_str(old).unwrap();
+        let expected = Action::Pause {
+            publish_snapshot: None,
+            keep_running: false,
+        };
+        assert_eq!(old, expected);
+        let old = r#"{"kind":"pause","snapshot_id":null}"#;
+        assert_eq!(serde_json::from_str::<ReqAction>(old).unwrap(), pause(None));
     }
 
     /// Only a pause that saves a project snapshot gets Amp's ten minutes. Every budget
@@ -354,12 +399,19 @@ mod tests {
             operation_id: OperationId::generate(),
             orb_id: OrbId::generate(),
             generation: 1,
+            location: Location::Fleet {
+                backend_id: crate::model::BackendId("fleet".into()),
+                agent_id: crate::model::AgentId("agent-a".into()),
+            },
+            version: None,
             action: Action::Pause {
                 publish_snapshot: publish.then(|| crate::model::ProjectSnapshotKey("k".into())),
+                keep_running: false,
             },
             command_digest: String::new(),
             fingerprint: None,
             status: CmdStatus::Accepted,
+            accepted: true,
             outcome: None,
             submitted_ms: None,
             work_deadline_ms,

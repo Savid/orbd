@@ -323,6 +323,22 @@ async fn what_is_bad_is_sent_again() {
     e.comes_back(&next.manifest).await;
 }
 
+/// A store that checks what it gets and then loses some of it: that is seen before anything
+/// says that the disk is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pack_that_does_not_come_back_is_not_recorded() {
+    let e = Env::new().await;
+    make_disk(&e);
+    let r = Records::default();
+    e.s3.with(|s| s.rots = 1..usize::MAX);
+    let err = e.put(None, small(), &r).await.unwrap_err();
+    assert!(err.to_string().contains("as it was sent"), "{err:#}");
+    assert_eq!(r.count(), 0);
+    e.s3.with(|s| s.rots = 0..0);
+    e.put(None, small(), &r).await.unwrap();
+    e.comes_back(&r.last().manifest).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_must_check_what_it_is_sent() {
     let s3 = S3::start().await;
@@ -381,6 +397,15 @@ async fn a_real_store() {
         ..r.last().manifest
     };
     assert!(is_damage(&e.get(&gone).await.unwrap_err()));
+
+    e.remote.check_delete().await.unwrap().unwrap();
+    for _ in 0..2 {
+        e.remote
+            .delete(&r.last().manifest.name(SCOPE))
+            .await
+            .unwrap();
+    }
+    assert!(is_damage(&e.get(&r.last().manifest).await.unwrap_err()));
 }
 
 /// Not a test: prints how fast the file `ORBD_TEST_DISK` goes to the store in `ORBD_TEST_S3`

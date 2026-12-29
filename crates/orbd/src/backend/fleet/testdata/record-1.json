@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "orb": {
+    "id": "0b9d2f3e-6a51-4c7e-9d0a-3f6c1b2a4d58",
+    "identity": {
+      "amp_endpoint": "amp",
+      "amp_orb_id": "amp-T-1"
+    },
+    "offering_id": "small",
+    "spec": {
+      "template": {
+        "target": {
+          "kind": "fleet",
+          "runtime": "firecracker"
+        },
+        "resources": {
+          "vcpus": 2,
+          "memory_bytes": 4294967296,
+          "disk_bytes": 21474836480
+        },
+        "requirements": {
+          "release_compute_when_paused": true,
+          "nested_kvm": "not_required",
+          "project_snapshots": {
+            "kind": "not_required"
+          }
+        },
+        "pause_policy": {
+          "mode": "memory_preserving",
+          "on_failure": "keep_running"
+        }
+      },
+      "initial_disk": {
+        "kind": "image",
+        "image_ref": "ghcr.io/example/orb:1"
+      }
+    },
+    "spec_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "location": {
+      "kind": "fleet",
+      "backend_id": "fleet",
+      "agent_id": "agent-a"
+    },
+    "last_issued_generation": 4,
+    "observation": {
+      "state": {
+        "kind": "known",
+        "state": {
+          "kind": "sleeping",
+          "checkpoint": {
+            "generation": 2
+          }
+        }
+      },
+      "generation": 4,
+      "observed_at_unix_ms": 1700000000000
+    }
+  },
+  "complete": true,
+  "made_ms": 1700000360000,
+  "rest_ms": 1700000000000,
+  "synced": true,
+  "scope": "orb-0b9d2f3e-6a51-4c7e-9d0a-3f6c1b2a4d58",
+  "key": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+  "needs": {
+    "arch": "amd64",
+    "runtime": "firecracker",
+    "disks": "raw/1"
+  },
+  "disks": [
+    {
+      "name": "disk.raw",
+      "manifest": {
+        "task": "11111111111111111111111111111111",
+        "id": "22222222222222222222222222222222",
+        "bytes": 4096,
+        "hash": "1212121212121212121212121212121212121212121212121212121212121212"
+      },
+      "packs": [
+        {
+          "task": "11111111111111111111111111111111",
+          "id": "33333333333333333333333333333333",
+          "len": 16777216
+        }
+      ],
+      "size": 21474836480,
+      "used_bytes": 33554432
+    }
+  ],
+  "memory": {
+    "manifest": {
+      "task": "44444444444444444444444444444444",
+      "id": "55555555555555555555555555555555",
+      "bytes": 2048,
+      "hash": "4545454545454545454545454545454545454545454545454545454545454545"
+    },
+    "packs": [
+      {
+        "task": "44444444444444444444444444444444",
+        "id": "66666666666666666666666666666666",
+        "len": 8388608
+      }
+    ],
+    "needs": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  }
+}

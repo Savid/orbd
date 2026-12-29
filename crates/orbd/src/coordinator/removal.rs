@@ -2,52 +2,90 @@
 //! move or delete what only it has afterwards. `orbd agent close` says so too, beforehand.
 
 use super::core::state_label;
-use super::moves::{MoveRow, Phase, all_moves, name};
+use super::hosts::name;
 use super::store::{self, DeleteLeft, has_disk, live_orbs_created, never_started};
-use crate::backend::fleet::backup::last_backups;
-use crate::model::{Action, ExecutionTarget, Location, OrbRecord, OrbState, StableOrbState};
+use crate::backend::fleet::backup::{doubt, last_backups};
+use crate::model::{Action, ExecutionTarget, Location, OrbId, OrbRecord, OrbState, StableOrbState};
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
 use rusqlite::Connection;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// What an agent can do now for the orbs on it.
 #[derive(Default)]
 pub(crate) struct Abilities {
     pub connected: bool,
-    /// The runtimes (`pb::RuntimeKind`) whose orbs it can hand to another agent.
+    /// The runtimes (`pb::RuntimeKind`) whose orbs can be moved off it, and why others cannot.
     pub moves: Vec<i32>,
-    /// Orbs it has by what agents have said, whatever the database says: name and line.
+    pub stays: &'static str,
+    /// Orbs it says it has that the database does not have there: name and line.
     pub said: Vec<(String, String)>,
+    /// Whether the store has just shown each orb whole of which it has a copy, as the orb was then.
+    pub shown: Vec<Shown>,
     /// Why there may be more on it than is known.
     pub unknown: Option<String>,
     /// It is removed whatever is lost by that.
     pub forced: bool,
 }
 
+/// What the store has of an orb; Err: why it does not show it whole.
+pub(crate) struct Shown {
+    pub orb: OrbRecord,
+    pub whole: std::result::Result<(), String>,
+}
+
+/// The orbs of which `agent` has a copy, but those deleted.
+pub(crate) fn with_copy(c: &Connection, agent: &str) -> Result<Vec<OrbRecord>> {
+    let mut st = c.prepare("SELECT orb_id FROM copies WHERE agent = ?1 ORDER BY 1")?;
+    let ids: Vec<String> = st
+        .query_map([agent], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for id in ids {
+        let orb = store::get_orb(c, OrbId::parse(&id)?)?;
+        let live =
+            |o: &OrbRecord| !matches!(o.observation.state.last_known(), StableOrbState::Deleted);
+        out.extend(orb.filter(live));
+    }
+    Ok(out)
+}
+
+/// Why nobody may have `orb` whole but the agent that is to go, which has a copy of it.
+fn only_here(c: &Connection, orb: &OrbRecord, can: &Abilities) -> Result<Option<String>> {
+    if let Some(d) = doubt(c, orb.id)? {
+        return Ok(Some(d.why.into()));
+    }
+    let same = |s: &&Shown| {
+        s.orb.id == orb.id
+            && s.orb.location == orb.location
+            && s.orb.last_issued_generation == orb.last_issued_generation
+    };
+    Ok(match can.shown.iter().find(same) {
+        Some(s) => s.whole.clone().err(),
+        None => Some("it was used just now".into()),
+    })
+}
+
 /// One line for each orb, naming it.
 #[derive(Default)]
 pub(crate) struct Ties {
-    /// Orbs that are recorded on the agent, or of which it has the only copy.
+    /// Orbs that are recorded on the agent, or that it says it has.
     pub held: Vec<String>,
     /// Why there may be more on it than is known.
     pub unknown: Option<String>,
-    /// Moves it is part of whose orb another agent has.
+    /// Orbs on their way to it.
     pub others: Vec<String>,
 }
 
-/// What ties orbs to the agent `at`. In the transaction that removes it, so that no move can
-/// be committed between the two; without `removing`, it only might be removed, and moves go on.
+/// What ties orbs to the agent `at`. In the transaction that removes it, so that no orb can get
+/// there between the two; without `removing`, it only might be removed, and moves go on.
 pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities, removing: bool) -> Result<Ties> {
-    let mut moves: HashMap<_, Vec<MoveRow>> = HashMap::new();
-    for m in all_moves(c)? {
-        moves.entry(m.orb).or_default().push(m);
-    }
+    let going = super::errand::going_to(c)?;
+    let its = name(at);
     let mut out = Ties {
         unknown: can.unknown.clone(),
         ..Ties::default()
     };
-    let gone = |l: &Location| crate::backend::fleet::is_removed(c, l);
     let backups = last_backups(c)?;
     // What can be brought back without the agent.
     let backup = |orb: &OrbRecord| match backups.get(&orb.id) {
@@ -69,39 +107,41 @@ pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities, removing: boo
     let mut named = HashSet::new();
     for (orb, _, deleting) in live_orbs_created(c)? {
         let id = &orb.identity.amp_orb_id;
-        let rows = moves.get(&orb.id).map(Vec::as_slice).unwrap_or_default();
-        let here = orb.location == *at;
-        // The one that keeps commands from the orb says most.
-        let row = rows
-            .iter()
-            .filter(|m| m.source == *at || m.target == *at)
-            .max_by_key(|m| (m.phase.holds(), m.created_ms));
-        let lost = match row {
-            Some(m) if m.source == *at => gone(&m.target)?,
-            _ => false,
-        };
-        let said = row.and_then(|m| Some((m, moving(m, at, id.as_str(), lost, removing)?)));
-        let only_copy = |m: &MoveRow| match m.phase {
-            Phase::Committed => m.source == *at,
-            Phase::Releasing => m.source == *at && lost,
-            // On its way back after the commit.
-            Phase::Aborting => m.target == *at && m.generation.is_some(),
-            _ => false,
-        };
-        if here || said.is_some() {
+        let to = going.get(&orb.id);
+        if orb.location == *at {
             named.insert(id.to_string());
+            let state = match to {
+                Some(to) if !removing => format!("on its way to {to}"),
+                Some(to) => format!("its move to {to} is given up"),
+                None => stands(c, &orb, deleting, can)?,
+            };
+            out.held.push(format!("{id}: {state}{}", backup(&orb)));
+        } else if to == Some(&its) {
+            let from = name(&orb.location);
+            out.others.push(match removing {
+                true => format!("{id}: its move here is given up; it is on {from}"),
+                false => format!("{id}: it is on its way here from {from}"),
+            });
         }
-        match said {
-            Some((m, what)) if here || only_copy(m) => {
-                out.held.push(format!("{id}: {what}{}", backup(&orb)));
-            }
-            Some((_, what)) => out.others.push(format!("{id}: {what}")),
-            None if here => out.held.push(format!(
-                "{id}: {}{}",
-                stands(c, &orb, deleting, can)?,
-                backup(&orb)
-            )),
-            None => {}
+    }
+    for orb in with_copy(c, &its)? {
+        let id = &orb.identity.amp_orb_id;
+        if named.contains(id.as_str()) {
+            continue;
+        }
+        if let Some(why) = only_here(c, &orb, can)? {
+            named.insert(id.to_string());
+            let next = match can.forced {
+                true => "",
+                false => {
+                    ". If something is lost there, it is stored again from here while this agent \
+                     is connected"
+                }
+            };
+            out.held.push(format!(
+                "{id}: this agent has a copy, and maybe the only whole one, as the store has not \
+                 shown that it has all of it: {why}{next}"
+            ));
         }
     }
     let said = can.said.iter().filter(|(id, _)| !named.contains(id));
@@ -110,7 +150,7 @@ pub(crate) fn ties(c: &Connection, at: &Location, can: &Abilities, removing: boo
     Ok(out)
 }
 
-/// How an orb that no move holds is, and whether it can be moved off its agent.
+/// How an orb that is on no way is, and whether it can be moved off its agent.
 fn stands(c: &Connection, orb: &OrbRecord, deleting: bool, can: &Abilities) -> Result<String> {
     let id = &orb.identity.amp_orb_id;
     let open = store::open_command(c, orb.id)?.map(|cmd| cmd.action);
@@ -161,79 +201,22 @@ fn stands(c: &Connection, orb: &OrbRecord, deleting: bool, can: &Abilities) -> R
             format!("{state}; cannot be moved while its agent is not connected: start that first")
         }
         _ if !movable => format!(
-            "{state}; its agent cannot move orbs of its runtime. Change Orb… in its thread has Amp \
-             save its work into a new orb; `orbd orb delete {id}` deletes it with all it has"
+            "{state}; it cannot be moved: {}. Change Orb… in its thread has Amp save its work into \
+             a new orb; `orbd orb delete {id}` deletes it with all it has",
+            can.stays
         ),
         _ if matches!(open, Some(Action::Pause { .. })) => {
             format!("{state}; once it is, {to} moves it")
         }
         _ if starting => {
-            format!("{state}; once it runs, `orbd orb pause {id}`, then {to}, moves it")
+            format!("{state}; once it runs, {to} moves it")
         }
-        OrbState::Known {
-            state: StableOrbState::Running,
-        } => format!("{state}; `orbd orb pause {id}`, then {to}, moves it"),
         OrbState::Known { .. } if !has_disk(orb) => {
             format!("{state} when last heard of, but it may have run since")
         }
         OrbState::Known { .. } => format!("{state}; {to} moves it"),
         OrbState::Faulted { .. } => {
             format!("{state}; cannot be moved as it is: `orbd orb show {id}` says why")
-        }
-    })
-}
-
-/// What removing `at` does to the move `m` of the orb `id`, or would do if not `removing`. `lost`:
-/// it is the source, and the target was removed.
-fn moving(m: &MoveRow, at: &Location, id: &str, lost: bool, removing: bool) -> Option<String> {
-    let (from, to) = (name(&m.source), name(&m.target));
-    let (source, target) = (m.source == *at, m.target == *at);
-    // Then this database may be older than what the orb did there.
-    let restarted = match target {
-        true => {
-            " (if the coordinator restarted since it began, only by `orbd orb move <id> --cancel --old-copy`)"
-        }
-        false => "",
-    };
-    let goes_on = match removing {
-        true => String::new(),
-        false => format!("its move from {from} to {to} goes on; if this agent is removed now, "),
-    };
-    Some(match m.phase {
-        Phase::Fencing | Phase::Copying if !removing => {
-            format!("{goes_on}that is given up{restarted}")
-        }
-        Phase::Fencing | Phase::Copying => {
-            format!("its move from {from} to {to} is given up{restarted}")
-        }
-        Phase::Committed | Phase::Releasing if lost => format!(
-            "it went to {to}, which was removed: the copy here is the only one left. `orbd orb \
-             move {id} --cancel --old-copy` has it used again"
-        ),
-        Phase::Committed if target => {
-            format!("{goes_on}it goes back to {from}, if that says that it still has it{restarted}")
-        }
-        Phase::Committed if !removing => format!(
-            "{goes_on}the copy here is given up, the only other one while {to} has not taken it \
-             over"
-        ),
-        Phase::Committed => format!(
-            "it is moving to {to}, which has not taken it over yet; the copy here, the only \
-             other one, is given up"
-        ),
-        Phase::Aborting if source => {
-            format!("it was to stay on this agent; {to} may still have a copy, or nobody")
-        }
-        Phase::Aborting if m.generation.is_some() => format!(
-            "it was to go back to {from}, which has not said that it still has it: the copy here \
-             may be the only one"
-        ),
-        Phase::Aborting => return None,
-        Phase::Releasing if target => format!(
-            "it is on this agent; {from} may still have a copy from before the move, or have deleted it already. If the orb was not used, {from} not told to delete the copy, and the coordinator not restarted since, it goes back to that by itself; else `orbd orb move <id> --cancel --old-copy` does, if the copy is still there"
-        ),
-        Phase::Releasing => {
-            format!("it is on {to}; this agent may still have an old copy")
         }
     })
 }

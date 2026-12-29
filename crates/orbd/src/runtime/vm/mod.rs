@@ -29,6 +29,87 @@ use std::sync::Arc;
 /// bottleneck).
 pub static SAVES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
+/// How fast memory is written here, in bytes a second, and when that was measured.
+#[derive(Debug, Default)]
+pub struct SaveRate(std::sync::Mutex<Option<(u64, std::time::Instant)>>);
+
+impl SaveRate {
+    /// Assumed until something was written: a write that is hopeless even at this rate is not
+    /// begun.
+    const ASSUMED: u64 = 500 << 20;
+    /// A disk may be slow for a while only.
+    const HOLDS: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    /// What was last measured, if that says anything still.
+    fn measured(&self) -> Option<u64> {
+        let last = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        last.filter(|(_, at)| at.elapsed() < Self::HOLDS)
+            .map(|(rate, _)| rate)
+    }
+
+    /// A write that ended, in time or not. Slower ones count at once, faster ones by and by.
+    pub fn note(&self, bytes: u64, took: std::time::Duration) {
+        let rate = bytes.saturating_mul(1000) / (took.as_millis() as u64).max(1);
+        let rate = match self.measured() {
+            Some(old) if old < rate => (old / 4).saturating_mul(3).saturating_add(rate / 4),
+            _ => rate,
+        };
+        let now = std::time::Instant::now();
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((rate.max(1), now));
+    }
+
+    /// Refuses to begin to write `bytes` of memory if that would hardly end by `deadline`.
+    pub fn in_time(&self, bytes: u64, deadline: std::time::Instant) -> Result<(), RuntimeError> {
+        let rate = self.measured().unwrap_or(Self::ASSUMED);
+        let needs = std::time::Duration::from_millis(bytes.saturating_mul(1000) / rate);
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if needs <= left {
+            return Ok(());
+        }
+        Err(RuntimeError::CheckpointFailed(format!(
+            "not begun, as it would come too late: writing the orb's memory takes about {} s \
+             here, and {} s are left (other orbs' memory may have been written first)",
+            needs.as_secs().max(1),
+            left.as_secs()
+        )))
+    }
+}
+
+/// Runs `write`, of an orb that is only put to sleep to be moved, while it has the host's one
+/// permit for writes ([`SAVES`]). The permit goes back after a quarter of the time there is,
+/// though the write goes on: a disk that hangs must not keep the pauses of other orbs waiting,
+/// which would stop those for good once their own time is up.
+pub async fn sharing<T>(
+    permit: Option<tokio::sync::SemaphorePermit<'_>>,
+    deadline: std::time::Instant,
+    write: impl Future<Output = T>,
+) -> T {
+    let share = deadline.saturating_duration_since(std::time::Instant::now()) / 4;
+    tokio::pin!(write);
+    if let Ok(done) = tokio::time::timeout(share, &mut write).await {
+        return done;
+    }
+    drop(permit);
+    write.await
+}
+
+/// Why an orb that must keep its processes is not put to sleep: its host could not restore
+/// the memory it would write.
+pub fn would_be_lost(e: RuntimeError) -> RuntimeError {
+    let RuntimeError::CheckpointIncompatible(why) = e else {
+        return e;
+    };
+    RuntimeError::CheckpointFailed(format!(
+        "its processes would be lost, as its agent could not restore its memory ({why}): the \
+         orb's VM was started before that changed"
+    ))
+}
+
+/// How often it is tried to have a guest run on after a save that failed
+/// ([`Sleep::OrRunOn`](super::Sleep::OrRunOn)), a second apart. One that does not is left
+/// paused, not killed: the next look at the orb resumes it.
+pub const RUN_ON_TRIES: u32 = 10;
+
 /// Base disks (prepared images, project snapshots) in use: a disk is created from a
 /// base under a shared guard held until the orb's recipe names the base, and a project
 /// snapshot is published under one; the agent's garbage collection holds it
@@ -515,9 +596,69 @@ pub fn file_digest(path: &Path, what: &str) -> Result<String, RuntimeError> {
         .map_err(|e| RuntimeError::Other(format!("{what} {}: {e}", path.display())))
 }
 
+/// Runs the unit test `path` again inside a user and network namespace of its own (`unshare
+/// -rn`), where it returns true: there the test does its work, elsewhere nothing more. Skipped
+/// where that or nft is unavailable, unless `ORBD_TEST_NFT=1` (CI) requires it.
+#[cfg(all(test, target_os = "linux"))]
+fn in_own_netns(path: &str) -> bool {
+    use std::process::Command;
+    const INNER: &str = "ORBD_TEST_NETNS_INNER";
+    if std::env::var_os(INNER).is_some() {
+        return true;
+    }
+    let probe = Command::new("unshare")
+        .args(["-rn", "nft", "list", "ruleset"])
+        .output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        assert!(
+            std::env::var("ORBD_TEST_NFT").is_err(),
+            "ORBD_TEST_NFT is set but `unshare -rn nft` does not work"
+        );
+        eprintln!("skipped: no unprivileged network namespace with nft");
+        return false;
+    }
+    let out = Command::new("unshare")
+        .arg("-rn")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", path, "--nocapture", "--test-threads=1"])
+        .env(INNER, "1")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "inner test failed:\n{text}"
+    );
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host that was slow does not begin what it cannot end, until it proves faster.
+    #[test]
+    fn a_write_is_judged_by_the_last_ones() {
+        use std::time::{Duration, Instant};
+        let (rate, gib) = (SaveRate::default(), 1u64 << 30);
+        let fits = |bytes: u64, secs: u64| {
+            rate.in_time(bytes, Instant::now() + Duration::from_secs(secs))
+                .is_ok()
+        };
+        assert!(fits(8 * gib, 30) && !fits(8 * gib, 10), "nothing is known");
+        rate.note(8 * gib, Duration::from_secs(8));
+        assert!(fits(8 * gib, 10));
+        rate.note(gib, Duration::from_secs(50));
+        assert!(!fits(8 * gib, 240) && fits(4 * gib, 240));
+        for _ in 0..9 {
+            rate.note(8 * gib, Duration::from_secs(8));
+        }
+        assert!(fits(8 * gib, 20));
+    }
 
     /// A log past its limit keeps its end, and the VMM writes on after it.
     #[test]

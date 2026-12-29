@@ -76,5 +76,5 @@ orbd-netgroup nc -z -G 3 <a machine on your network> <port>
 ## Differences
 
 - Orbs cannot have `/dev/kvm` or restricted egress.
-- They cannot be moved or backed up.
+- They stay on their Mac: they do not go to the [store](store.md) and cannot be moved.
 - `ORBD_EGRESS_ALLOW` does nothing here. The `pf` rules decide.

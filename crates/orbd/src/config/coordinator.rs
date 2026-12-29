@@ -136,7 +136,7 @@ pub struct BackupConfig {
     pub bucket: String,
     #[serde(default = "default_region")]
     pub region: String,
-    /// They need to read, write and list; not to delete. Agents never get them.
+    /// They need to read, write, list and delete. Agents never get them.
     pub access_key_id: String,
     pub secret_access_key_file: PathBuf,
     /// The key everything is encrypted with; made at the first start with an empty bucket.
@@ -145,8 +145,7 @@ pub struct BackupConfig {
     /// PEM: the authorities that sign the certificate of an `https` store, and no others.
     /// Agents get it from the coordinator. Default: those each host trusts.
     pub ca_file: Option<PathBuf>,
-    /// The most one backup sends and one restore receives, in Mbit/s; 0: no limit. The limit
-    /// of moves (`move_mib_s` of an agent) has no part in it.
+    /// The most one backup sends and one restore receives, in Mbit/s; 0: no limit.
     #[serde(default)]
     pub upload_mbit: u64,
     #[serde(default)]
@@ -154,6 +153,15 @@ pub struct BackupConfig {
     /// How long an orb has been at rest before it is backed up.
     #[serde(default = "default_backup_after")]
     pub after_secs: u64,
+    /// How long a host keeps its copy of an orb that is in the store: a wake there then fetches
+    /// nothing. It goes earlier if its room is needed, and never before the store has shown that
+    /// it has all of the orb. 0: as soon as the orb is stored.
+    #[serde(default = "default_keep_copy")]
+    pub keep_copy_secs: u64,
+    /// `orbd status` warns when the store holds more: it cannot say how much room it has left.
+    /// Default 0: it does not.
+    #[serde(default)]
+    pub warn_gib: u64,
 }
 
 fn default_region() -> String {
@@ -162,6 +170,10 @@ fn default_region() -> String {
 
 fn default_backup_after() -> u64 {
     120
+}
+
+fn default_keep_copy() -> u64 {
+    3600
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

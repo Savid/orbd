@@ -9,7 +9,7 @@
 //! is built on it.
 
 use super::super::Inner;
-use super::{Backups, object, objects};
+use super::{Backups, object};
 use crate::coordinator::db::Db;
 use crate::model::*;
 use anyhow::Result;
@@ -30,6 +30,12 @@ pub(super) struct Check {
     scope: String,
     heard: Instant,
     done: Option<oneshot::Sender<pb::CheckReport>>,
+}
+
+impl Check {
+    pub(super) fn of(&self, scope: &str) -> bool {
+        self.scope == scope
+    }
 }
 
 /// What a check found.
@@ -65,7 +71,8 @@ impl Backups {
         let (mut bad, mut hit) = (HashSet::new(), Vec::new());
         for (record, sealed) in records {
             let r = self.open_record(&record, &sealed)?;
-            let needs: Vec<String> = objects(&r.scope, &r.manifest, &r.packs)
+            let needs: Vec<String> = r
+                .objects()
                 .map(|(n, _)| n)
                 .filter(|n| names.contains(n))
                 .collect();
@@ -97,15 +104,35 @@ impl Backups {
     /// Whether the store still has what the last whole backups need, by its listings: what is
     /// gone is found before it is needed.
     pub(super) async fn compare(&self, db: &Db) -> Result<()> {
-        for orb in db.call(|c| super::last_backups(c)).await?.into_keys() {
+        for (orb, row) in db.call(|c| super::last_backups(c)).await? {
+            if row.deleted_ms.is_some() {
+                continue;
+            }
             let last = super::last_record(orb, true, None);
             if let Some((row, sealed)) = db.call(last).await? {
                 let r = self.open_record(&row.name, &sealed)?;
-                let missing = self.missing(&r.scope, &r.manifest, &r.packs).await?;
+                let missing = self.lacks(db, &row.name, &r).await?;
                 self.mark_bad(db, orb, missing).await?;
             }
         }
         Ok(())
+    }
+
+    /// What the store lacks of the orb as it was, by the record `name`; of its memory only if that
+    /// is of use yet.
+    async fn lacks(&self, db: &Db, name: &str, r: &super::Record) -> Result<Vec<String>> {
+        let name = name.to_owned();
+        let keeps = move |c: &mut rusqlite::Connection| {
+            let mut st = c.prepare("SELECT 1 FROM memories WHERE backup = ?1")?;
+            Ok(st.exists([name])?)
+        };
+        let mut missing = self.missing(&r.scope, r.disk()).await?;
+        if let Some(m) = &r.memory
+            && db.call(keeps).await?
+        {
+            missing.extend(self.absent(&r.scope, &m.manifest, &m.packs).await?);
+        }
+        Ok(missing)
     }
 
     /// The scope that `agent` may read for the check `id`; None: `id` is not a check's.
@@ -142,10 +169,7 @@ impl Inner {
         let mut out = Checked {
             amp_orb_id: row.amp_orb_id,
             agent: agent.clone(),
-            damaged: b
-                .missing(&r.scope, &r.manifest, &r.packs)
-                .await
-                .map_err(failed)?,
+            damaged: b.lacks(&self.db, &row.name, &r).await.map_err(failed)?,
             bytes: 0,
         };
         let away = || Status::unavailable(format!("{agent} is not connected"));
@@ -166,7 +190,7 @@ impl Inner {
         let order = pb::CheckOrder {
             id: id.clone(),
             store: Some((&b.access(&r.scope, &r.key, b.download)).into()),
-            manifest: serde_json::to_string(&r.manifest).expect("serializes"),
+            manifest: serde_json::to_string(&r.disk().manifest).expect("serializes"),
         };
         let event = Some(pb::coordinator_event::Event::Check(order));
         self.send_to(&agent, pb::CoordinatorEvent { event })
@@ -228,7 +252,7 @@ impl Inner {
             }
             return Ok(());
         }
-        let orb = self.restoring(agent, &r.id).await?;
+        let (_, orb, _) = self.trip(agent, &r.id).await?;
         b.mark_bad(&self.db, orb, r.damaged)
             .await
             .map_err(super::fine)

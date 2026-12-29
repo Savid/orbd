@@ -11,7 +11,6 @@
 //!                   /checkpoints/<gen>/      published: memory, vmstate, manifest.json[, consumed]
 //!                   /checkpoints/<gen>.tmp/  save in progress (complete once manifest.json exists)
 //!                   /held.json               a sleep held in RAM by the paused VMM (see [`hold`])
-//!                   /disk.raw.zst, archive.json  the disk, archived (see [`archive`])
 //!                   /logs/{firecracker.log (latest launch),console.log}
 //! <state>/net/<index>                        network index claimed by an orb
 //! <state>/uids/<index>                       jail uid claimed by an orb
@@ -50,16 +49,16 @@
 //! `firecracker::restore::after_load`, `firecracker::restore::after_consume`,
 //! `firecracker::clone::after_publish`, `firecracker::hold::after_record`,
 //! `firecracker::wake::after_resume`, `firecracker::flush::after_manifest`,
-//! `firecracker::flush::after_publish`, `firecracker::archive::after_rename`,
-//! `firecracker::restore_disk::after_rename`, and the shared `vm::launch::after_exec`. Fault
+//! `firecracker::flush::after_publish`, and the shared `vm::launch::after_exec`. Fault
 //! injection: `firecracker::save::write=return` fails a save in progress as a full disk
 //! would; `firecracker::save::throttle=return(<MiB/s>)` stretches a save to that rate.
 
 mod api;
-mod archive;
 mod guest;
 mod hold;
-mod moves;
+mod stored;
+#[cfg(all(test, target_os = "linux"))]
+mod stub;
 
 use super::vm::checkpoints::{Checkpoints, MANIFEST, remove_trashed};
 use super::vm::fsutil::write_json_atomic;
@@ -74,21 +73,21 @@ use super::vm::{
     file_digest, io_err, log, log_tail, machine_id, on_path, publish_project,
 };
 use super::{
-    ArchiveInfo, CheckpointInfo, FlushOutcome, GuestControl, HeldSleep, OpContext, Runtime,
-    RuntimeCapabilities, RuntimeError, RuntimeObservation, StartSource,
+    CheckpointInfo, FlushOutcome, GuestControl, HeldSleep, OpContext, Runtime, RuntimeCapabilities,
+    RuntimeError, RuntimeObservation, Sleep, StartSource,
 };
 use crate::config::agent::FirecrackerRuntimeConfig;
 use crate::image::ImageError;
 use crate::model::{
     InitialDiskSource, MIB, OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef,
-    RuntimeKind, SleepCheckpointRef, unix_ms_now,
+    RuntimeKind, SleepCheckpointRef, StoreSupport, unix_ms_now,
 };
 use api::Api;
 use async_trait::async_trait;
 use orbd_vm::jail::{Access, Bind, Jail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Guest-side vsock port of `orbd-guest` (selected by `orbd.vsock=` on the cmdline).
@@ -99,6 +98,9 @@ const API_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long reconciliation waits for a request still executing in a VMM (a snapshot
 /// being written) before it judges the VMM unresponsive.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an orb that must keep its processes stands still at most behind a write of its
+/// memory that came too late.
+const WRITE_ENDS: Duration = Duration::from_secs(3600);
 const PREPARE_SLEEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a cold stop waits for the guest to reboot out of the VMM.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
@@ -275,8 +277,7 @@ pub struct FirecrackerRuntime {
     limits_disk: bool,
     /// Sleeps held in RAM (see [`hold`]), as their records say.
     held: std::sync::Mutex<std::collections::HashMap<OrbId, hold::Held>>,
-    /// Restores of archived disks running in the background (see [`archive`]).
-    restores: archive::Restores,
+    save_rate: super::vm::SaveRate,
 }
 
 impl FirecrackerRuntime {
@@ -366,7 +367,6 @@ impl FirecrackerRuntime {
         if !limits_disk && config.limits.disk_mib_s.is_some() {
             tracing::warn!(firecracker = %firecracker.version, "ORBD_ORB_DISK_MIB_S has no effect on Firecracker orbs: before 1.19 a limited disk can hang");
         }
-        archive::recover(state_dir);
         tracing::info!(firecracker = %firecracker.version, cpu = %cpu.model, jailed = jail.is_some(), "firecracker runtime ready");
         Ok(Self {
             config,
@@ -380,7 +380,7 @@ impl FirecrackerRuntime {
             discard,
             limits_disk,
             held: Default::default(),
-            restores: Default::default(),
+            save_rate: Default::default(),
         })
         .inspect(|rt: &Self| rt.held_gauge())
     }
@@ -1120,6 +1120,8 @@ impl FirecrackerRuntime {
 
     /// pause (unless `held_since`: a held sleep, paused then and dated then) → snapshot into a fresh `<gen>.tmp` → disk
     /// fsync → manifest. Leaves the VMM paused; the caller kills it and publishes.
+    /// `asked`: when Firecracker was asked for the write, if it came to that.
+    #[allow(clippy::too_many_arguments)]
     async fn save(
         &self,
         orb: OrbId,
@@ -1127,6 +1129,7 @@ impl FirecrackerRuntime {
         generation: u64,
         guest_boot_id: Option<String>,
         held_since: Option<u64>,
+        asked: &OnceLock<Instant>,
         ctx: &OpContext,
     ) -> Result<CheckpointManifest, RuntimeError> {
         let started = Instant::now();
@@ -1160,6 +1163,7 @@ impl FirecrackerRuntime {
         // a failed flush, so orbd checks its own fsync.
         let disk = std::fs::File::open(self.orb_paths(orb).disk).map_err(io_err)?;
         let request = async {
+            let _ = asked.set(Instant::now());
             if let Some(delay) = throttle(recipe.memory_bytes) {
                 tokio::time::sleep(delay).await;
             }
@@ -1194,6 +1198,8 @@ impl FirecrackerRuntime {
             save_ms: started.elapsed().as_millis() as u64,
         };
         write_json_atomic(&tmp.join(MANIFEST), &manifest).map_err(io_err)?;
+        self.save_rate
+            .note(manifest.memory_bytes, started.elapsed());
         tracing::info!(orb = %orb, generation, file_bytes = manifest.memory_bytes, ms = manifest.save_ms, "memory checkpoint written");
         Ok(manifest)
     }
@@ -1202,21 +1208,7 @@ impl FirecrackerRuntime {
     /// partial checkpoint and resume the guest where it stopped. If that cannot happen
     /// in time the VMM is killed (processes lost) and false is returned.
     async fn abort_save(&self, orb: OrbId, proc: &Process, generation: u64, deadline: Instant) {
-        let api = self.api(orb);
-        let resume = async {
-            // Waits behind a snapshot request still executing.
-            let info = api
-                .info(deadline.saturating_duration_since(Instant::now()))
-                .await
-                .map_err(api_err)?;
-            self.checkpoints(orb).discard_tmp(generation)?;
-            if info.state != "Running" {
-                api.set_state("Resumed", API_TIMEOUT)
-                    .await
-                    .map_err(api_err)?;
-            }
-            Ok::<_, RuntimeError>(())
-        };
+        let resume = self.resume_after_save(orb, generation, deadline);
         match tokio::time::timeout_at(deadline.into(), resume).await {
             Ok(Ok(())) => {
                 tracing::info!(orb = %orb, generation, "save aborted; guest resumed");
@@ -1232,6 +1224,46 @@ impl FirecrackerRuntime {
         if self.kill(orb, proc).await.is_ok() {
             let _ = self.checkpoints(orb).discard_tmp(generation);
         }
+    }
+
+    /// The same for an orb that must keep its processes: waits for the end of the write, which
+    /// nothing can stop, and never kills the VMM.
+    async fn run_on(&self, orb: OrbId, proc: &Process, generation: u64) {
+        for _ in 0..super::vm::RUN_ON_TRIES {
+            let until = Instant::now() + WRITE_ENDS;
+            let Err(e) = self.resume_after_save(orb, generation, until).await else {
+                tracing::info!(orb = %orb, generation, "save given up; guest resumed");
+                return;
+            };
+            tracing::error!(orb = %orb, generation, error = %e, "could not resume the guest after a save that was given up");
+            if !proc.is_alive() || Instant::now() >= until {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Once no snapshot request executes any more: discards the partial checkpoint, then
+    /// resumes the guest.
+    async fn resume_after_save(
+        &self,
+        orb: OrbId,
+        generation: u64,
+        deadline: Instant,
+    ) -> Result<(), RuntimeError> {
+        let api = self.api(orb);
+        // Waits behind a snapshot request still executing.
+        let info = api
+            .info(deadline.saturating_duration_since(Instant::now()))
+            .await
+            .map_err(api_err)?;
+        self.checkpoints(orb).discard_tmp(generation)?;
+        if info.state != "Running" {
+            api.set_state("Resumed", API_TIMEOUT)
+                .await
+                .map_err(api_err)?;
+        }
+        Ok(())
     }
 
     /// The held part of a sleep (see [`hold`]): the guest synced, so pause the vCPUs,
@@ -1287,6 +1319,28 @@ impl FirecrackerRuntime {
         self.restorable_in(&dir, &self.read_recipe(orb)?)
     }
 
+    /// Whether this host restores the memory of a VM that runs, or ran, as `m`, of an orb of
+    /// `recipe`.
+    fn can_restore(&self, m: &Machine, recipe: &VmRecipe) -> Result<(), RuntimeError> {
+        let bad = |why: String| Err(RuntimeError::CheckpointIncompatible(why));
+        if m.firecracker != self.firecracker {
+            return bad(format!(
+                "saved by {:?}, this host runs {:?} (or another binary)",
+                m.firecracker.version, self.firecracker.version
+            ));
+        }
+        if m.cpu != self.cpu {
+            return bad(format!(
+                "saved on CPU {:?}, this host has {:?} (or different flags)",
+                m.cpu.model, self.cpu.model
+            ));
+        }
+        if m.memory_mib * MIB != recipe.memory_bytes || m.vcpus != recipe.vcpus {
+            return bad("recipe changed since the save".into());
+        }
+        Ok(())
+    }
+
     /// [`restorable`](Self::restorable) of the checkpoint in `dir`, of an orb of `recipe`.
     fn restorable_in(
         &self,
@@ -1297,21 +1351,7 @@ impl FirecrackerRuntime {
             .map_err(io_err)?
             .ok_or_else(|| RuntimeError::CheckpointIncompatible("manifest missing".into()))?;
         let bad = |why: String| Err(RuntimeError::CheckpointIncompatible(why));
-        if m.machine.firecracker != self.firecracker {
-            return bad(format!(
-                "saved by {:?}, this host runs {:?} (or another binary)",
-                m.machine.firecracker.version, self.firecracker.version
-            ));
-        }
-        if m.machine.cpu != self.cpu {
-            return bad(format!(
-                "saved on CPU {:?}, this host has {:?} (or different flags)",
-                m.machine.cpu.model, self.cpu.model
-            ));
-        }
-        if m.machine.memory_mib * MIB != recipe.memory_bytes || m.machine.vcpus != recipe.vcpus {
-            return bad("recipe changed since the save".into());
-        }
+        self.can_restore(&m.machine, recipe)?;
         for (file, want) in [("memory", m.memory_bytes), ("vmstate", m.vmstate_bytes)] {
             match std::fs::metadata(dir.join(file)) {
                 Ok(meta) if meta.len() == want => {}
@@ -1395,7 +1435,7 @@ impl FirecrackerRuntime {
             self.kill(orb.id, &proc).await?;
             return Err(e);
         }
-        if dir.join(moves::IMPORTED).exists()
+        if dir.join(stored::IMPORTED).exists()
             && let Err(e) = self.expected_vm(orb.id, &recipe, &api).await
         {
             self.kill(orb.id, &proc).await?;
@@ -1521,8 +1561,6 @@ impl Runtime for FirecrackerRuntime {
                         return Err(RuntimeError::Other(format!("cannot boot: orb is {other}")));
                     }
                 }
-                // An archived disk is restored first (it may take longer than `ctx`).
-                self.ensure_disk(orb.id, ctx).await?;
                 // Booting writes the disk: published checkpoints become stale first.
                 self.checkpoints(orb.id).discard_all()?;
                 self.boot(orb, ctx).await
@@ -1535,7 +1573,7 @@ impl Runtime for FirecrackerRuntime {
         &self,
         orb: &OrbDefinition,
         checkpoint_generation: u64,
-        hold: bool,
+        sleep: Sleep,
         ctx: &OpContext,
     ) -> Result<SleepCheckpointRef, RuntimeError> {
         let g = checkpoint_generation;
@@ -1554,6 +1592,12 @@ impl Runtime for FirecrackerRuntime {
             }
         };
         let recipe = self.read_recipe(orb.id)?;
+        if sleep == Sleep::OrRunOn {
+            let vm: LaunchRecord = process::read_record(&self.run_paths(orb.id).launch)
+                .ok_or_else(|| RuntimeError::Other("launch record is missing".into()))?;
+            self.can_restore(&vm.config, &recipe)
+                .map_err(super::vm::would_be_lost)?;
+        }
         let need = recipe.memory_bytes + CHECKPOINT_MARGIN;
         let free = free_bytes(&self.orb_paths(orb.id).checkpoints).map_err(io_err)?;
         if free < need {
@@ -1561,9 +1605,9 @@ impl Runtime for FirecrackerRuntime {
                 "checkpoint needs up to {need} bytes, {free} free"
             )));
         }
-        // A held sleep writes nothing now: no wait for other saves.
         // A held sleep writes nothing now: no wait for other saves (taken below if it
         // saves after all).
+        let hold = sleep == Sleep::Hold;
         let mut permit = match hold {
             true => None,
             false => Some(
@@ -1572,6 +1616,10 @@ impl Runtime for FirecrackerRuntime {
                     .map_err(|_| RuntimeError::Other("save semaphore closed".into()))?,
             ),
         };
+        if sleep == Sleep::OrRunOn {
+            self.save_rate
+                .in_time(recipe.memory_bytes, ctx.work_deadline)?;
+        }
         log(ctx, "asking the guest to prepare for sleep");
         let connector = self.connector(orb.id);
         let prep_deadline = (Instant::now() + PREPARE_SLEEP_TIMEOUT).min(ctx.work_deadline);
@@ -1603,17 +1651,38 @@ impl Runtime for FirecrackerRuntime {
                     .map_err(|_| RuntimeError::Other("save semaphore closed".into()))?,
             );
         }
-        let _permit = permit;
         log(ctx, &format!("saving memory checkpoint {g}"));
-        let manifest = match self
-            .save(orb.id, &recipe, g, guest_boot_id, None, ctx)
-            .await
-        {
+        let asked = OnceLock::new();
+        let write = self.save(orb.id, &recipe, g, guest_boot_id, None, &asked, ctx);
+        // Kept to the end otherwise, that of a failed write included.
+        let mut _permit = None;
+        let saved = match sleep {
+            Sleep::OrRunOn => super::vm::sharing(permit, ctx.work_deadline, write).await,
+            _ => {
+                _permit = permit;
+                write.await
+            }
+        };
+        let manifest = match saved {
             Ok(m) => m,
             Err(e) => {
                 log(ctx, &format!("save failed ({e}); resuming the guest"));
-                self.abort_save(orb.id, &proc, g, ctx.cleanup_deadline)
-                    .await;
+                match sleep {
+                    Sleep::OrRunOn => {
+                        // By now others may write.
+                        self.run_on(orb.id, &proc, g).await;
+                        // Given up before that, it says nothing of the disk.
+                        if let Some(asked) = asked.get()
+                            && matches!(e, RuntimeError::Cancelled | RuntimeError::DeadlineExceeded)
+                        {
+                            self.save_rate.note(recipe.memory_bytes, asked.elapsed());
+                        }
+                    }
+                    _ => {
+                        self.abort_save(orb.id, &proc, g, ctx.cleanup_deadline)
+                            .await
+                    }
+                }
                 return Err(match e {
                     RuntimeError::Cancelled
                     | RuntimeError::DeadlineExceeded
@@ -1706,9 +1775,7 @@ impl Runtime for FirecrackerRuntime {
         }
         let _g = bounded(ctx, self.locks.lock(orb.id)).await?;
         match self.reconcile(orb.id).await? {
-            Observed::Stopped { .. } => self.ensure_disk(orb.id, ctx).await?,
-            // Asleep in RAM: never archived.
-            Observed::Held { .. } => {}
+            Observed::Stopped { .. } | Observed::Held { .. } => {}
             other => {
                 return Err(RuntimeError::Other(format!(
                     "snapshot needs a stopped orb, found {other}"
@@ -1748,7 +1815,6 @@ impl Runtime for FirecrackerRuntime {
 
     async fn delete(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError> {
         let _g = bounded(ctx, self.locks.lock(orb)).await?;
-        self.cancel_restore(orb).await;
         let rp = self.run_paths(orb);
         if let Some(record) = process::read_record::<Machine>(&rp.launch)
             && let Some(proc) = Process::adopt(&record, &marker(&record), None)
@@ -1782,10 +1848,6 @@ impl Runtime for FirecrackerRuntime {
         self
     }
 
-    fn moves(&self) -> Option<String> {
-        Some(self.restore_identity())
-    }
-
     async fn export(
         &self,
         orb: &OrbDefinition,
@@ -1796,55 +1858,35 @@ impl Runtime for FirecrackerRuntime {
         self.export_locked(orb.id, checkpoint).await
     }
 
-    fn backs_up(&self) -> bool {
-        true
-    }
-
-    async fn export_disk(
-        &self,
-        orb: &OrbDefinition,
-        ctx: &OpContext,
-    ) -> Result<super::Export, RuntimeError> {
-        let _lock = bounded(ctx, self.locks.lock(orb.id)).await?;
-        // In a sleep held in RAM the disk is as the guest synced it (see `clone_disk`).
-        match self.reconcile(orb.id).await? {
-            Observed::Stopped { .. } | Observed::Held { .. } => {}
-            other => return Err(RuntimeError::Other(format!("the orb is {other}"))),
-        }
-        self.disk_files(orb.id, false)
+    fn store(&self) -> Result<StoreSupport, String> {
+        Ok(StoreSupport {
+            disks: "raw/1".into(), // one, whole: nothing under it
+            memory: self.restore_identity(),
+        })
     }
 
     fn check_import(
         &self,
         orb: &OrbDefinition,
         checkpoint: Option<&SleepCheckpointRef>,
-        header: &crate::bundle::Header,
+        header: &super::Header,
     ) -> Result<(), String> {
-        moves::check(orb, checkpoint, header).map(|_| ())
+        stored::check(orb, checkpoint, header).map(|_| ())
     }
 
     async fn stage_import(
         &self,
         orb: &OrbDefinition,
         checkpoint: Option<&SleepCheckpointRef>,
-        header: crate::bundle::Header,
+        header: super::Header,
         dir: &Path,
     ) -> Result<(), RuntimeError> {
-        self.stage_moved(orb, checkpoint, header, dir).await
+        self.stage(orb, checkpoint, header, dir).await
     }
 
     async fn publish_import(&self, orb: OrbId, dir: &Path) -> Result<(), RuntimeError> {
         let _lock = self.locks.lock(orb).await;
-        self.publish_moved(orb, dir)
-    }
-
-    fn has_disk(&self, orb: OrbId) -> bool {
-        moves::has_disk(&self.orb_paths(orb).dir)
-    }
-
-    async fn discard_import(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
-        let _lock = self.locks.lock(orb).await;
-        self.discard_moved(orb, placed).await
+        self.publish_staged(orb, dir)
     }
 
     fn held(&self) -> Vec<HeldSleep> {
@@ -1902,6 +1944,7 @@ impl Runtime for FirecrackerRuntime {
                 g,
                 held.guest_boot_id,
                 Some(held.since_unix_ms),
+                &OnceLock::new(),
                 &wctx,
             )
             .await
@@ -1937,30 +1980,6 @@ impl Runtime for FirecrackerRuntime {
 
     fn restore_frees_checkpoint(&self) -> bool {
         Self::RESTORE_FREES_CHECKPOINT
-    }
-
-    fn archives(&self) -> bool {
-        true
-    }
-
-    fn disk_in_flight(&self) -> u64 {
-        self.restoring_bytes()
-    }
-
-    async fn archive_disk(
-        &self,
-        orb: &OrbDefinition,
-        ctx: &OpContext,
-    ) -> Result<Option<ArchiveInfo>, RuntimeError> {
-        let _lock = bounded(ctx, self.locks.lock(orb.id)).await?;
-        match self.reconcile(orb.id).await? {
-            Observed::Stopped { checkpoint: None } => self.archive_locked(orb.id, ctx).await,
-            _ => Ok(None),
-        }
-    }
-
-    fn archived(&self, orb: OrbId) -> Option<ArchiveInfo> {
-        self.archive_info(orb)
     }
 }
 

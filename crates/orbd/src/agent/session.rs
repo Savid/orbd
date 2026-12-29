@@ -4,6 +4,7 @@
 
 use super::db::{self, CancelDecision, Decision, NewReceipt, Receipt};
 use super::{SessionHandle, Shared, executor};
+use crate::config::agent::{ForeignMemory, StoreUse};
 use crate::model::wire;
 use crate::model::{
     CommandKey, CommandOutcome, FailureCode, OperationId, OrbDefinition, OrbId, OrbState,
@@ -14,6 +15,7 @@ use orbd_proto::CONTROL_PROTOCOL_VERSION;
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::agent_control_client::AgentControlClient;
 use secrecy::SecretString;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -61,6 +63,11 @@ pub(super) fn orb_report_event(row: &db::OrbRow) -> pb::AgentEvent {
     }))
 }
 
+/// Asks whether `orbs`, which ran when the agent stopped, may run again.
+pub(super) fn saved_event(orbs: Vec<pb::SavedOrb>) -> pb::AgentEvent {
+    ev(pb::agent_event::Event::Saved(pb::SavedOrbs { orbs }))
+}
+
 // --- connection loop --------------------------------------------------------
 
 /// A session that lasts this long was a good one.
@@ -102,22 +109,39 @@ pub(super) async fn run_loop(sh: &Arc<Shared>) {
     }
 }
 
+/// How orbs of `rt` use the store from this host; Err: why they do not.
+pub(super) fn store_support(
+    sh: &Shared,
+    rt: &dyn crate::runtime::Runtime,
+) -> Result<crate::model::StoreSupport, String> {
+    match sh.config.agent.store {
+        StoreUse::On => rt.store().map(|mut s| {
+            if sh.config.agent.foreign_memory == ForeignMemory::Refuse {
+                // Nobody else's memory is like its own.
+                s.memory = format!("{}@{}", s.memory, sh.identity.agent_id);
+            }
+            s
+        }),
+        StoreUse::Off => Err("switched off there (ORBD_STORE=off)".into()),
+    }
+}
+
 async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     let project_snapshot_keys = sh.db.call(|c| db::list_project_snapshots(c)).await?;
     let highest_epoch = sh.db.call(|c| db::highest_epoch(c)).await?;
     let mut runtimes: Vec<_> = sh
         .runtimes
         .values()
-        .map(|r| (r.capabilities(), r.moves(), r.backs_up()))
+        .map(|r| (r.capabilities(), store_support(sh, &**r)))
         .collect();
-    runtimes.sort_by_key(|(c, ..)| c.kind.as_str());
+    runtimes.sort_by_key(|(c, _)| c.kind.as_str());
     Ok(ev(pb::agent_event::Event::Hello(pb::Hello {
         agent_id: sh.identity.agent_id.0.clone(),
         boot_id: sh.boot_id.clone(),
         protocol_versions: vec![CONTROL_PROTOCOL_VERSION],
         runtimes: runtimes
             .into_iter()
-            .map(|(c, moves, backs_up)| pb::RuntimeInfo {
+            .map(|(c, store)| pb::RuntimeInfo {
                 kind: pb::RuntimeKind::from(c.kind) as i32,
                 version: c.version,
                 memory_preserving_sleep: c.memory_preserving_sleep,
@@ -126,11 +150,17 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                 project_snapshots: c.project_snapshots,
                 arch: pb::Arch::from(c.arch) as i32,
                 egress_policy: c.egress_policy,
-                moves: moves.map(|restore_identity| pb::MoveSupport {
-                    format: crate::bundle::VERSION,
-                    restore_identity,
+                store: Some(match store {
+                    Ok(s) => pb::StoreSupport {
+                        refused: String::new(),
+                        disks: s.disks,
+                        memory: s.memory,
+                    },
+                    Err(refused) => pb::StoreSupport {
+                        refused,
+                        ..Default::default()
+                    },
                 }),
-                backs_up,
             })
             .collect(),
         capacity: Some(sh.capacity.into()),
@@ -304,16 +334,18 @@ async fn session_loop(
         sh.send_control_wait(completed_event(&r.command.key(), &outcome_of(&r)))
             .await;
     }
-    super::moves::reports(sh, None).await?;
-    // Before any question is answered: what this agent says of its orbs while it is
-    // draining is taken differently.
+    super::copies::report(sh, None).await?;
     sh.send_control(heartbeat(sh));
+    super::maintenance::ask(sh);
     let every = Duration::from_millis(heartbeat_ms.max(50));
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     loop {
         tokio::select! {
             _ = kill.cancelled() => return Ok(()),
-            _ = tick.tick() => sh.send_control(heartbeat(sh)),
+            _ = tick.tick() => {
+                sh.send_control(heartbeat(sh));
+                super::maintenance::ask(sh);
+            }
             m = inbound.message() => {
                 let Some(m) = m? else { return Ok(()) };
                 handle_event(sh, m).await?;
@@ -333,9 +365,10 @@ async fn handle_event(sh: &Arc<Shared>, m: pb::CoordinatorEvent) -> anyhow::Resu
         Some(E::Command(d)) => handle_delivery(sh, d).await?,
         Some(E::Cancel(c)) => handle_cancel(sh, c).await?,
         Some(E::Reconcile(r)) => handle_reconcile(sh, r).await?,
-        Some(E::Move(m)) => super::moves::handle(sh, m).await?,
         Some(E::Backup(o)) => super::backup::handle(sh, o).await?,
         Some(E::Check(o)) => super::backup::check(sh, o),
+        Some(E::Copy(o)) => super::copies::handle(sh, o).await?,
+        Some(E::Saved(a)) => super::maintenance::answered(sh, a).await?,
         Some(E::Ack(a)) => {
             if let Some(key) = a.key.as_ref().and_then(|k| CommandKey::try_from(k).ok()) {
                 let op = key.operation_id;
@@ -414,7 +447,8 @@ pub(super) fn refused_by_policy(
     action: &crate::model::Action,
     orb: &OrbDefinition,
 ) -> Option<&'static str> {
-    let spawn = matches!(action, crate::model::Action::Spawn);
+    use crate::model::Action;
+    let spawn = matches!(action, Action::Spawn | Action::Resume);
     if spawn && agent.refuse_nested_kvm && crate::runtime::needs_nested_kvm(orb) {
         return Some(crate::runtime::NESTED_KVM_REFUSED);
     }
@@ -451,34 +485,32 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
             generation: c.generation,
         })
         .unwrap_or_default();
-    if sh.draining.is_cancelled() {
-        // Shutting down: known operations replay, new ones wait for the next start.
-        let known = match CommandKey::try_from(&raw_key) {
-            Ok(k) => {
-                let op = k.operation_id;
-                sh.db.call(move |c| db::get_receipt(c, op)).await?
-            }
-            Err(_) => None,
-        };
-        match known {
-            Some(r) => {
-                sh.send_control(accepted_event(raw_key));
-                if r.terminal {
-                    sh.send_control(completed_event(&r.command.key(), &outcome_of(&r)));
-                }
-            }
-            None => sh.send_control(rejected_event(
-                raw_key,
-                FailureCode::BackendUnavailable,
-                "agent is shutting down".into(),
-            )),
-        }
-        return Ok(());
-    }
-    let p = match parse_delivery(sh, &d) {
+    let parsed = match sh.draining.is_cancelled() {
+        true => Err((
+            FailureCode::BackendUnavailable,
+            "agent is shutting down".into(),
+        )),
+        false => parse_delivery(sh, &d),
+    };
+    let p = match parsed {
         Ok(p) => p,
         Err((code, msg)) => {
-            sh.send_control(rejected_event(raw_key, code, msg));
+            // One that was taken is never refused later: the orb would pass for unused.
+            let known = match CommandKey::try_from(&raw_key) {
+                Ok(k) => {
+                    let op = k.operation_id;
+                    sh.db.call(move |c| db::get_receipt(c, op)).await?
+                }
+                Err(_) => None,
+            };
+            let Some(r) = known else {
+                sh.send_control(rejected_event(raw_key, code, msg));
+                return Ok(());
+            };
+            sh.send_control(accepted_event(raw_key));
+            if r.terminal {
+                sh.send_control(completed_event(&r.command.key(), &outcome_of(&r)));
+            }
             return Ok(());
         }
     };
@@ -486,13 +518,22 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
     let now = unix_ms_now();
     let work = now.saturating_add(d.work_remaining_ms);
     let cleanup = now.saturating_add(d.cleanup_remaining_ms).max(work);
-    let sealed_env = sh
-        .key
-        .seal(&p.env.to_json(), key.operation_id.to_string().as_bytes());
+    // A resume brings no environment.
+    let sealed_env = match p.command.action {
+        crate::model::Action::Resume => Vec::new(),
+        _ => sh
+            .key
+            .seal(&p.env.to_json(), key.operation_id.to_string().as_bytes()),
+    };
+    let copy = match d.version.is_empty() {
+        true => None,
+        false => Some(super::copies::named(sh, &p.orb, d.version).await),
+    };
     let new = NewReceipt {
         command: p.command,
         orb: p.orb,
         orb_exists: d.orb_exists,
+        copy,
         sealed_env,
         work_deadline_unix_ms: work,
         cleanup_deadline_unix_ms: cleanup,
@@ -506,9 +547,9 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
         .await?
     {
         Decision::Rejected(f) => {
+            // Before the refusal, for the coordinator to know where else to start it.
+            super::copies::report(sh, Some(orb_id)).await?;
             sh.send_control(rejected_event(key.into(), f.code, f.message));
-            // Maybe because it is not this agent's now, which the coordinator should know.
-            super::moves::reports(sh, Some(orb_id)).await?;
         }
         Decision::Replay(r) => {
             sh.send_control(accepted_event(key.into()));
@@ -518,6 +559,11 @@ async fn handle_delivery(sh: &Arc<Shared>, d: pb::CommandDelivery) -> anyhow::Re
         }
         Decision::Accepted => {
             crate::crash_point!("agent::accepted_committed");
+            // It decides about an orb that waits for the coordinator's word, too.
+            sh.saved
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&orb_id);
             sh.token_for(key.operation_id);
             sh.send_control(accepted_event(key.into()));
             executor::enqueue(sh, orb_id, key.operation_id);
@@ -576,6 +622,8 @@ fn orb_observation(row: &db::OrbRow) -> pb::OrbObservation {
         orb_id: row.orb_id.to_string(),
         generation: row.highest_generation,
         state: Some(orb_state_pb(row.last_state.as_ref())),
+        saved: row.saved(),
+        copy: String::new(),
     }
 }
 
@@ -594,9 +642,9 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
     let page = r.page_token.clone();
 
     #[allow(clippy::type_complexity)]
-    let (op_reports, orb_rows, definitions, next): (
+    let (op_reports, orbs, definitions, next): (
         Vec<pb::OperationReport>,
-        Vec<db::OrbRow>,
+        Vec<pb::OrbObservation>,
         Vec<OrbDefinition>,
         String,
     ) = sh
@@ -657,25 +705,27 @@ async fn handle_reconcile(sh: &Arc<Shared>, r: pb::ReconcileRequest) -> anyhow::
                 }
                 rows.extend(listed.into_iter().take(RECONCILE_PAGE));
             }
-            // That it is deleted here says nothing of an orb that went to another agent.
-            let mut away = Vec::new();
-            for r in &rows {
-                away.push(db::moved_away(c, r.orb_id)?);
+            let (mut definitions, mut copies) = (Vec::new(), HashMap::new());
+            if all {
+                for r in &rows {
+                    definitions.extend(db::get_orb_definition(c, r.orb_id)?);
+                }
             }
-            let mut away = away.into_iter();
-            rows.retain(|_| !away.next().expect("one each"));
-            let mut definitions = Vec::new();
-            for r in rows.iter().filter(|_| all) {
-                definitions.extend(db::get_orb_definition(c, r.orb_id)?);
+            if !rows.is_empty() {
+                copies.extend(db::copies(c, None)?);
             }
-            Ok((reports, rows, definitions, next))
+            let mut orbs: Vec<_> = rows.iter().map(orb_observation).collect();
+            for o in &mut orbs {
+                o.copy = copies.remove(&o.orb_id).unwrap_or_default();
+            }
+            Ok((reports, orbs, definitions, next))
         })
         .await?;
     sh.send_control(ev(pb::agent_event::Event::Reconcile(
         pb::ReconcileResponse {
             correlation_id: r.correlation_id,
             operations: op_reports,
-            orbs: orb_rows.iter().map(orb_observation).collect(),
+            orbs,
             next_page_token: next,
             definitions: definitions
                 .iter()
@@ -792,6 +842,11 @@ mod tests {
             refused_by_policy(&off, &caps(true), &spawn(&kvm).action, &kvm),
             Some(crate::runtime::NESTED_KVM_REFUSED)
         );
+        // Nor woken without a spawn.
+        assert_eq!(
+            refused_by_policy(&off, &caps(true), &Action::Resume, &kvm),
+            Some(crate::runtime::NESTED_KVM_REFUSED)
+        );
         assert!(
             refused_by_policy(&off, &caps(true), &spawn(&preserved).action, &preserved).is_some()
         );
@@ -807,6 +862,7 @@ mod tests {
             Action::Delete,
             Action::Pause {
                 publish_snapshot: None,
+                keep_running: false,
             },
         ] {
             assert_eq!(
@@ -840,6 +896,10 @@ mod tests {
             Some(crate::runtime::EGRESS_REFUSED)
         );
         assert_eq!(
+            refused_by_policy(&agent, &caps(false), &Action::Resume, &restricted),
+            Some(crate::runtime::EGRESS_REFUSED)
+        );
+        assert_eq!(
             refused_by_policy(&agent, &caps(true), &spawn.action, &restricted),
             None
         );
@@ -847,6 +907,7 @@ mod tests {
             Action::Delete,
             Action::Pause {
                 publish_snapshot: None,
+                keep_running: false,
             },
         ] {
             let c = command(&restricted, action);

@@ -56,6 +56,8 @@ fn the_defaults_in_the_example_are_those_of_the_code() {
         "upload_mbit",
         "download_mbit",
         "after_secs",
+        "keep_copy_secs",
+        "warn_gib",
         "auto_stop_secs",
         "api_url",
         "timeout_secs",

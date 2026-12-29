@@ -9,14 +9,17 @@
 //! commands, host paths or free-form VMM arguments from the coordinator.
 
 pub mod docker;
+mod export;
 pub mod fake;
 pub mod firecracker;
 pub mod qemu;
 pub mod vm;
 
+pub use export::{Export, FileEntry, Header, Source};
+
 use crate::model::{
     Arch, InitialDiskSource, OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef,
-    RuntimeKind, SleepCheckpointRef,
+    RuntimeKind, SleepCheckpointRef, StoreSupport,
 };
 use crate::secrets::PermittedGuestEnv;
 use async_trait::async_trait;
@@ -143,29 +146,6 @@ pub enum FlushOutcome {
     Lost,
 }
 
-/// A stopped orb's disk compressed in place (see [`Runtime::archive_disk`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ArchiveInfo {
-    pub archived_unix_ms: u64,
-    /// The compressed file's size.
-    pub compressed_bytes: u64,
-    /// What the disk held when it was archived (allocated blocks): what a restore
-    /// writes again.
-    pub allocated_bytes: u64,
-    /// The disk's size (apparent).
-    pub disk_bytes: u64,
-    /// A restore of it is running.
-    #[serde(skip)]
-    pub restoring: bool,
-}
-
-/// An orb as [`crate::bundle`] carries it (see [`Runtime::export`]).
-#[derive(Clone, Debug)]
-pub struct Export {
-    pub meta: serde_json::Value,
-    pub files: Vec<crate::bundle::Source>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogStream {
     Stdout,
@@ -186,6 +166,20 @@ pub struct OpContext {
     pub log: LogSink,
 }
 
+/// How [`Runtime::checkpoint_and_stop`] puts an orb to sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sleep {
+    /// Its memory is written to disk.
+    Write,
+    /// It is held in RAM if the runtime can do that (Firecracker), else written.
+    Hold,
+    /// Its memory is written, and nothing may cost the orb its processes (it sleeps only to be
+    /// moved). Refused unless this host could restore the memory and has the time to write it.
+    /// If the write fails or is late, the call returns only once the guest runs on, however
+    /// long the VMM takes to end the write: past `ctx`'s deadlines too.
+    OrRunOn,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error("image not ready: {0}")]
@@ -196,9 +190,6 @@ pub enum RuntimeError {
     CheckpointFailed(String),
     #[error("insufficient disk: {0}")]
     InsufficientDisk(String),
-    /// The orb's archived disk is being restored; the spawn is worth retrying.
-    #[error("disk not ready: {0}")]
-    DiskNotReady(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("cancelled")]
@@ -241,16 +232,16 @@ pub trait Runtime: Send + Sync {
     /// Saves memory to a new checkpoint generation, stops and reaps the VMM, then
     /// atomically publishes the checkpoint. Never returns Ok while the source can run.
     ///
-    /// With `hold`, a runtime that can (Firecracker) instead pauses the VM in place once
+    /// With [`Sleep::Hold`], a runtime that can instead pauses the VM in place once
     /// the guest synced its disk, durably records the hold and returns: the orb sleeps
     /// on `checkpoint_generation` held in RAM ([`HeldSleep`]) until it is woken (resumed
     /// in place by `start` from that checkpoint) or [`flush_held`](Self::flush_held)
-    /// writes the checkpoint. Others ignore `hold`.
+    /// writes the checkpoint.
     async fn checkpoint_and_stop(
         &self,
         orb: &OrbDefinition,
         checkpoint_generation: u64,
-        hold: bool,
+        sleep: Sleep,
         ctx: &OpContext,
     ) -> Result<SleepCheckpointRef, RuntimeError>;
 
@@ -262,7 +253,7 @@ pub trait Runtime: Send + Sync {
         Vec::new()
     }
 
-    /// Whether `checkpoint_and_stop`'s `hold` does anything here.
+    /// Whether [`Sleep::Hold`] holds sleeps here.
     fn holds_sleeps(&self) -> bool {
         false
     }
@@ -285,33 +276,6 @@ pub trait Runtime: Send + Sync {
         _ctx: &OpContext,
     ) -> Result<FlushOutcome, RuntimeError> {
         Ok(FlushOutcome::NotHeld)
-    }
-
-    /// Disk bytes this runtime has committed but not yet written: restores of archived
-    /// disks in progress (what they still write). Cheap.
-    fn disk_in_flight(&self) -> u64 {
-        0
-    }
-
-    /// Whether this runtime can archive stopped orbs' disks ([`archive_disk`](Self::archive_disk)).
-    fn archives(&self) -> bool {
-        false
-    }
-
-    /// Compresses a stopped orb's disk (no VMM, no memory checkpoint) in place; `start`
-    /// restores it before a cold boot. None if the orb is not such an orb, or is
-    /// archived already. Honours `ctx.cancel` promptly, leaving the disk as it was.
-    async fn archive_disk(
-        &self,
-        _orb: &OrbDefinition,
-        _ctx: &OpContext,
-    ) -> Result<Option<ArchiveInfo>, RuntimeError> {
-        Err(RuntimeError::Unsupported("archiving disks".into()))
-    }
-
-    /// The orb's archive, if its disk is archived. Cheap: no orb lock.
-    fn archived(&self, _orb: OrbId) -> Option<ArchiveInfo> {
-        None
     }
 
     /// Removes a checkpoint, marking it consumed first so it is never restored: one that
@@ -344,56 +308,31 @@ pub trait Runtime: Send + Sync {
         ctx: &OpContext,
     ) -> Result<ProjectSnapshotRef, RuntimeError>;
 
-    /// Whether the runtime can hand its orbs to other agents and take theirs
-    /// ([`export`](Self::export) and the imports below): `Some` of an identity, equal
-    /// between two hosts that can restore each other's memory checkpoints (empty: none
-    /// can).
-    fn moves(&self) -> Option<String> {
-        None
-    }
-
-    /// Whether the orb's disk itself is there, whole, and not only what is kept beside it:
-    /// another agent's copy may be deleted on that word.
-    fn has_disk(&self, _orb: OrbId) -> bool {
-        true
-    }
-
     /// The files that make up a stopped orb, with its checkpoint `checkpoint` if given
-    /// (an error if it cannot be restored), and the runtime's description of it, for
-    /// [`crate::bundle`]. The orb must stay as it is while they are read; the caller (its
-    /// fence, see `agent::moves`) sees to that. An archived disk is exported as it is.
+    /// (an error if it cannot be restored), and the runtime's description of it, for the
+    /// store. The orb must stay as it is while they are read; the caller sees to that.
     async fn export(
         &self,
         _orb: &OrbDefinition,
         _checkpoint: Option<&SleepCheckpointRef>,
         _ctx: &OpContext,
     ) -> Result<Export, RuntimeError> {
-        Err(RuntimeError::Unsupported("moving orbs".into()))
+        Err(RuntimeError::Unsupported("storing orbs".into()))
     }
 
-    /// Whether it does [`export_disk`](Self::export_disk), and takes such an export back.
-    fn backs_up(&self) -> bool {
-        false
+    /// How its orbs are kept in the store. Err: why they are not, for operators.
+    fn store(&self) -> Result<StoreSupport, String> {
+        let kind = self.capabilities().kind;
+        Err(format!("{} orbs cannot be stored yet", kind.as_str()))
     }
 
-    /// [`export`](Self::export) of an orb at rest without its memory, for a backup: of one
-    /// whose sleep is held in RAM, too, and never of an archive. It holds no lock when it
-    /// returns and changes nothing. The caller stops reading before the orb is started.
-    async fn export_disk(
-        &self,
-        _orb: &OrbDefinition,
-        _ctx: &OpContext,
-    ) -> Result<Export, RuntimeError> {
-        Err(RuntimeError::Unsupported("backups".into()))
-    }
-
-    /// Judges the header of an export received for `orb`, before any of its data is
+    /// Judges the header of what is fetched for `orb`, before any of its data is
     /// written. It comes from another host: nothing in it is trusted.
     fn check_import(
         &self,
         _orb: &OrbDefinition,
         _checkpoint: Option<&SleepCheckpointRef>,
-        _header: &crate::bundle::Header,
+        _header: &Header,
     ) -> Result<(), String> {
         Err("this runtime takes no orbs from other hosts".into())
     }
@@ -406,10 +345,10 @@ pub trait Runtime: Send + Sync {
         &self,
         _orb: &OrbDefinition,
         _checkpoint: Option<&SleepCheckpointRef>,
-        _header: crate::bundle::Header,
+        _header: Header,
         _dir: &std::path::Path,
     ) -> Result<(), RuntimeError> {
-        Err(RuntimeError::Unsupported("moving orbs".into()))
+        Err(RuntimeError::Unsupported("storing orbs".into()))
     }
 
     /// Makes the orb staged in `dir` exist, atomically and durably. Safe to call again
@@ -419,18 +358,11 @@ pub trait Runtime: Send + Sync {
         _orb: OrbId,
         _dir: &std::path::Path,
     ) -> Result<(), RuntimeError> {
-        Err(RuntimeError::Unsupported("moving orbs".into()))
+        Err(RuntimeError::Unsupported("storing orbs".into()))
     }
 
-    /// Gives up what [`stage_import`](Self::stage_import) claimed for an orb that never
-    /// became one here. What is in the orb's place is removed only if it was put there by
-    /// [`publish_import`](Self::publish_import) (`placed`). Idempotent; the caller removes
-    /// `dir`.
-    async fn discard_import(&self, _orb: OrbId, _placed: bool) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-
-    /// Removes everything for the orb. Idempotent.
+    /// Removes everything for the orb, also what [`stage_import`](Self::stage_import) claimed
+    /// for one that never became one here. Idempotent.
     async fn delete(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError>;
 
     /// Guest control adapter for this runtime (Docker: exec; VMs: vsock).

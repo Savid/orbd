@@ -28,7 +28,7 @@ boat:
 ## What it cannot do
 
 - Sleep keeps files, not running programs. **Boat may delete an orb that slept for 14 days.**
-- Orbs stay at Boat: they cannot be moved or backed up.
+- Orbs stay at Boat: they do not go to the [store](store.md) and cannot be moved.
 - No `/dev/kvm`, `arm64`, `egress` or project snapshots, and `disk_gib` does not count.
 
 If a sandbox is gone, its orb does not wake. `orbd orb delete --force <orb>` lets the thread start over.

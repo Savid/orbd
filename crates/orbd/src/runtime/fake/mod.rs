@@ -12,20 +12,21 @@
 //! * `fake::<method>::after_effect=return` aborts the process right after the effect was
 //!   persisted (crash point).
 //!
-//! An orb may have a payload, `<orb id>.disk`, which only tests write: it moves with the
-//! orb to another agent, as a VM's disk does.
+//! An orb may have a payload, `<orb id>.disk`, which only tests write: it goes with the
+//! orb to another agent, as a VM's disk does. What tests put in `<state_dir>/orbs/<orb id>`
+//! counts as the orb's use of the disk, and goes when it is deleted.
 //!
 //! Methods: `inspect`, `start`, `checkpoint_and_stop`, `cold_stop`, `discard_checkpoint`,
-//! `clone_disk`, `delete`, `bootstrap`.
+//! `clone_disk`, `delete`, `bootstrap`, `resync`.
 
 use super::{
-    BootstrapRequest, CheckpointInfo, Export, GuestControl, GuestError, OpContext, Runtime,
-    RuntimeCapabilities, RuntimeError, RuntimeObservation, StartSource,
+    BootstrapRequest, CheckpointInfo, Export, GuestControl, GuestError, Header, OpContext, Runtime,
+    RuntimeCapabilities, RuntimeError, RuntimeObservation, Source, StartSource,
 };
-use crate::bundle::{Header, Source};
 use crate::config::agent::FakeRuntimeConfig;
 use crate::model::{
     OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef, RuntimeKind, SleepCheckpointRef,
+    StoreSupport,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,9 @@ pub struct FakeCounters {
     pub cold_stops: u64,
     pub deletes: u64,
     pub clones: u64,
+    /// Woken without a bootstrap.
+    #[serde(default)]
+    pub resyncs: u64,
 }
 
 /// One recorded guest bootstrap. Env *names* only, never values.
@@ -97,6 +101,15 @@ pub fn payload_file(state_dir: &Path, orb: OrbId) -> PathBuf {
     fake_dir(state_dir).join(format!("{orb}.disk"))
 }
 
+/// What the orb's last sleep saved: [`memory_of`].
+fn memory_file(state_dir: &Path, orb: OrbId) -> PathBuf {
+    fake_dir(state_dir).join(format!("{orb}.memory"))
+}
+
+fn memory_of(orb: OrbId, generation: u64) -> Vec<u8> {
+    format!("{orb} at {generation}\n").repeat(4000).into()
+}
+
 fn orb_file(state_dir: &Path, orb: OrbId) -> PathBuf {
     fake_dir(state_dir).join(format!("{orb}.json"))
 }
@@ -130,8 +143,8 @@ pub struct FakeRuntime {
     arch: crate::model::Arch,
     egress_policy: bool,
     restore_keeps_checkpoint: bool,
-    /// What [`Runtime::moves`] says.
-    moves: Option<String>,
+    /// Its [`StoreSupport::memory`]; None: it does not use the store.
+    memory: Option<String>,
     /// Serializes read-modify-write of state files (held only for sync file IO).
     lock: Mutex<()>,
 }
@@ -145,7 +158,7 @@ impl FakeRuntime {
             arch: config.arch,
             egress_policy: config.egress_policy,
             restore_keeps_checkpoint: config.restore_keeps_checkpoint,
-            moves: (!config.no_moves).then(|| match config.restore_identity.as_str() {
+            memory: (!config.no_store).then(|| match config.restore_identity.as_str() {
                 "" => "fake".into(),
                 i => i.into(),
             }),
@@ -173,6 +186,13 @@ impl FakeRuntime {
             .map_err(|e| RuntimeError::Other(format!("fake state: {e}")))?;
         Ok(r)
     }
+}
+
+/// `NAME=return(MS)`: that long the call hears nothing, not even that it is cancelled.
+#[cfg_attr(not(feature = "failpoints"), allow(unused_variables))]
+fn stuck(name: &str) -> Option<u64> {
+    fail::fail_point!(name, |ms| ms.and_then(|v| v.parse().ok()));
+    None
 }
 
 /// Async delay failpoint, bounded by cancellation and the work deadline.
@@ -264,6 +284,9 @@ impl Runtime for FakeRuntime {
             return Err(RuntimeError::Unsupported(super::EGRESS_REFUSED.into()));
         }
         delay("fake::start::delay", ctx).await?;
+        fail::fail_point!("fake::start::incompatible", |a| Err(
+            RuntimeError::CheckpointIncompatible(injected(a))
+        ));
         fail::fail_point!("fake::start", |a| Err(RuntimeError::Other(injected(a))));
         self.update(orb.id, |st| {
             if st.running {
@@ -310,17 +333,28 @@ impl Runtime for FakeRuntime {
         &self,
         orb: &OrbDefinition,
         checkpoint_generation: u64,
-        _hold: bool,
+        _sleep: super::Sleep,
         ctx: &OpContext,
     ) -> Result<SleepCheckpointRef, RuntimeError> {
         check_ctx(ctx)?;
         delay("fake::checkpoint_and_stop::delay", ctx).await?;
+        // The guest runs on, as after any save that does not come to its end.
+        if let Some(ms) = stuck("fake::checkpoint_and_stop::stuck") {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            return Err(RuntimeError::DeadlineExceeded);
+        }
+        fail::fail_point!("fake::checkpoint_and_stop::late", |_| Err(
+            RuntimeError::DeadlineExceeded
+        ));
         fail::fail_point!("fake::checkpoint_and_stop", |a| Err(
             RuntimeError::CheckpointFailed(injected(a))
         ));
         if !self.memory_preserving {
             return Err(RuntimeError::Unsupported("memory-preserving sleep".into()));
         }
+        let memory = memory_of(orb.id, checkpoint_generation);
+        std::fs::write(memory_file(&self.state_dir, orb.id), memory)
+            .map_err(|e| RuntimeError::Other(e.to_string()))?;
         self.update(orb.id, |st| {
             if !st.running {
                 return Err(RuntimeError::CheckpointFailed("not running".into()));
@@ -427,10 +461,6 @@ impl Runtime for FakeRuntime {
         Ok(ProjectSnapshotRef { key: key.clone() })
     }
 
-    fn moves(&self) -> Option<String> {
-        self.moves.clone()
-    }
-
     async fn export(
         &self,
         orb: &OrbDefinition,
@@ -458,31 +488,38 @@ impl Runtime for FakeRuntime {
                 path: payload,
             });
         }
+        if checkpoint.is_some() {
+            files.push(Source {
+                name: "memory".into(),
+                path: memory_file(&self.state_dir, orb.id),
+            });
+        }
         Ok(Export {
             meta: serde_json::Value::Null,
             files,
         })
     }
 
-    fn backs_up(&self) -> bool {
-        self.moves.is_some()
-    }
-
-    async fn export_disk(
-        &self,
-        orb: &OrbDefinition,
-        ctx: &OpContext,
-    ) -> Result<Export, RuntimeError> {
-        self.export(orb, None, ctx).await
+    fn store(&self) -> Result<StoreSupport, String> {
+        match &self.memory {
+            Some(memory) => Ok(StoreSupport {
+                disks: "fake/1".into(),
+                memory: memory.clone(),
+            }),
+            None => Err("these fake orbs cannot be stored".into()),
+        }
     }
 
     fn check_import(
         &self,
         orb: &OrbDefinition,
-        _checkpoint: Option<&SleepCheckpointRef>,
+        checkpoint: Option<&SleepCheckpointRef>,
         header: &Header,
     ) -> Result<(), String> {
-        let names: Vec<&str> = header.files.iter().map(|f| f.name.as_str()).collect();
+        let mut names: Vec<&str> = header.files.iter().map(|f| f.name.as_str()).collect();
+        if checkpoint.is_some() && names.pop() != Some("memory") {
+            return Err("its memory is missing".into());
+        }
         if header.orb != orb.id
             || header.runtime != RuntimeKind::Fake
             || !matches!(names[..], ["state.json"] | ["state.json", "disk.raw"])
@@ -494,7 +531,7 @@ impl Runtime for FakeRuntime {
 
     async fn stage_import(
         &self,
-        _orb: &OrbDefinition,
+        orb: &OrbDefinition,
         checkpoint: Option<&SleepCheckpointRef>,
         _header: Header,
         dir: &Path,
@@ -514,6 +551,11 @@ impl Runtime for FakeRuntime {
             if st.latest_checkpoint() != checkpoint.map(|c| c.generation) {
                 return Err(std::io::Error::other("another checkpoint"));
             }
+            if let Some(c) = checkpoint
+                && std::fs::read(dir.join("files/memory"))? != memory_of(orb.id, c.generation)
+            {
+                return Err(std::io::Error::other("another memory"));
+            }
             write_atomic(&dir.join("orb.json"), &serde_json::to_vec_pretty(&st)?)
         };
         staged().map_err(|e| RuntimeError::Other(format!("fake import: {e}")))
@@ -532,9 +574,13 @@ impl Runtime for FakeRuntime {
             };
         }
         let publish = || {
-            let payload = dir.join("files/disk.raw");
-            if payload.exists() {
-                std::fs::rename(payload, payload_file(&self.state_dir, orb))?;
+            for (name, to) in [
+                ("files/disk.raw", payload_file(&self.state_dir, orb)),
+                ("files/memory", memory_file(&self.state_dir, orb)),
+            ] {
+                if dir.join(name).exists() {
+                    std::fs::rename(dir.join(name), to)?;
+                }
             }
             std::fs::rename(staged, orb_file(&self.state_dir, orb))?;
             std::fs::File::open(fake_dir(&self.state_dir))?.sync_all()
@@ -542,38 +588,13 @@ impl Runtime for FakeRuntime {
         publish().map_err(|e| RuntimeError::Other(format!("fake import: {e}")))
     }
 
-    fn has_disk(&self, _orb: OrbId) -> bool {
-        fail::fail_point!("fake::has_disk", |_| false);
-        true
-    }
-
-    async fn discard_import(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
-        fail::fail_point!("fake::discard_import", |a| Err(RuntimeError::Other(
-            injected(a)
-        )));
-        if !placed {
-            return Ok(());
-        }
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        for f in [
-            payload_file(&self.state_dir, orb),
-            orb_file(&self.state_dir, orb),
-        ] {
-            match std::fs::remove_file(f) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(RuntimeError::Other(format!("fake import: {e}")));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
     async fn delete(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError> {
         check_ctx(ctx)?;
         delay("fake::delete::delay", ctx).await?;
         fail::fail_point!("fake::delete", |a| Err(RuntimeError::Other(injected(a))));
         let _ = std::fs::remove_file(payload_file(&self.state_dir, orb));
+        let _ = std::fs::remove_file(memory_file(&self.state_dir, orb));
+        let _ = std::fs::remove_dir_all(self.state_dir.join("orbs").join(orb.to_string()));
         self.update(orb, |st| {
             let existed = st.disk || st.running;
             st.disk = false;
@@ -595,8 +616,15 @@ impl Runtime for FakeRuntime {
 
 #[async_trait]
 impl GuestControl for FakeRuntime {
-    async fn resync(&self, _orb: &OrbDefinition, _ctx: &OpContext) -> Result<(), GuestError> {
-        Ok(())
+    async fn resync(&self, orb: &OrbDefinition, _ctx: &OpContext) -> Result<(), GuestError> {
+        fail::fail_point!("fake::resync", |a| Err(GuestError::BootstrapFailed(
+            injected(a)
+        )));
+        self.update(orb.id, |st| {
+            st.counters.resyncs += 1;
+            Ok(())
+        })
+        .map_err(|e| GuestError::Unreachable(e.to_string()))
     }
 
     async fn bootstrap(

@@ -46,8 +46,15 @@ pub enum Action {
     /// Create, restore or cold-boot the orb, then (re)bootstrap it with the command's
     /// sealed guest env. Runs bootstrap even when the orb is already running.
     Spawn,
+    /// Restore the orb from its memory checkpoint, or do nothing. Amp did not ask for it, so
+    /// there is no guest env: the orb goes on as it was put to sleep.
+    Resume,
     Pause {
         publish_snapshot: Option<ProjectSnapshotKey>,
+        /// If its memory cannot be saved the orb runs on, whatever its pause policy says: it
+        /// is put to sleep only to be moved.
+        #[serde(default)]
+        keep_running: bool,
     },
     Delete,
 }
@@ -56,6 +63,7 @@ impl Action {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Spawn => "spawn",
+            Self::Resume => "resume",
             Self::Pause { .. } => "pause",
             Self::Delete => "delete",
         }
@@ -147,6 +155,9 @@ pub enum ActionResult {
     Spawned {
         start: StartKind,
         bootstrap_generation: u64,
+        /// What did not work, though the orb runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     Paused {
         checkpoint: Option<SleepCheckpointRef>,

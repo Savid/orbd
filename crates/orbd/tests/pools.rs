@@ -1,6 +1,6 @@
 //! Pools of agents (`ORBD_POOL`, an orb type's `pool`), through real processes: which agents a
 //! new orb may go to, that an orb stays where it is, and what operators see. Moves between
-//! agents are in `moves/pools.rs`.
+//! agents are in `backup.rs`.
 #![cfg(feature = "failpoints")]
 mod common;
 use common::*;

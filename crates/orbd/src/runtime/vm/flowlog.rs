@@ -1043,47 +1043,14 @@ mod tests {
     }
 
     /// Real kernel: binds an NFLOG group, logs a UDP packet with an nftables rule like
-    /// orbd's and reads it back, in a throwaway user and network namespace (this test
-    /// runs itself again inside `unshare -rn`). Skipped where that or nft is unavailable,
-    /// unless `ORBD_TEST_NFT=1` (CI) requires it.
+    /// orbd's and reads it back, in a throwaway user and network namespace.
     #[cfg(target_os = "linux")]
     #[test]
     fn nflog_delivers_logged_flows() {
         use std::process::Command;
-        const INNER: &str = "ORBD_TEST_NFLOG_INNER";
-        if std::env::var_os(INNER).is_none() {
-            let probe = Command::new("unshare")
-                .args(["-rn", "nft", "list", "ruleset"])
-                .output();
-            if !probe.is_ok_and(|o| o.status.success()) {
-                assert!(
-                    std::env::var("ORBD_TEST_NFT").is_err(),
-                    "ORBD_TEST_NFT is set but `unshare -rn nft` does not work"
-                );
-                eprintln!("skipped: no unprivileged network namespace with nft");
-                return;
-            }
-            let out = Command::new("unshare")
-                .arg("-rn")
-                .arg(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "runtime::vm::flowlog::tests::nflog_delivers_logged_flows",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(INNER, "1")
-                .output()
-                .unwrap();
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(
-                out.status.success() && text.contains("1 passed"),
-                "inner test failed:\n{text}"
-            );
+        if !crate::runtime::vm::in_own_netns(
+            "runtime::vm::flowlog::tests::nflog_delivers_logged_flows",
+        ) {
             return;
         }
         let ok = |c: &mut Command| {

@@ -1,4 +1,5 @@
-// orbd control protocol, version 1.
+// orbd control protocol. Coordinator and agents must speak the same version of it
+// (`CONTROL_PROTOCOL_VERSION`); an agent of another one is refused.
 //
 // Two services live here:
 //
@@ -9,8 +10,8 @@
 //   bidirectional stream open. It is the private transport of the agent-fleet compute
 //   backend, not the coordinator's core abstraction.
 //
-// Evolution rules: additive changes only; never reuse field numbers; receivers reject
-// unknown `oneof` action variants instead of guessing.
+// Within a version, changes are additive only and no field number is used again. Receivers
+// reject unknown `oneof` action variants instead of guessing.
 syntax = "proto3";
 
 package orbd.control.v1;
@@ -174,9 +175,16 @@ message OrbDefinition {
 
 message SpawnAction {}
 
+// Wake the orb from its memory checkpoint, as it was put to sleep; without one, fail. It
+// carries no secrets.
+message ResumeAction {}
+
 message PauseAction {
   // When set, publish an immutable project snapshot with this key after stopping.
   optional string project_snapshot_key = 1;
+  // The orb runs on if it cannot be put to sleep with its memory, whatever its pause policy
+  // says: it is only paused to be moved.
+  bool keep_running = 2;
 }
 
 message DeleteAction {}
@@ -193,6 +201,7 @@ message Command {
     SpawnAction spawn = 10;
     PauseAction pause = 11;
     DeleteAction delete = 12;
+    ResumeAction resume = 13;
   }
 }
 
@@ -248,6 +257,8 @@ message OrbState {
 message SpawnResult {
   StartKind start = 1;
   uint64 bootstrap_generation = 2;
+  // What did not work, though the orb runs.
+  string warning = 3;
 }
 
 message PauseResult {
@@ -389,18 +400,10 @@ service AgentControl {
   // Issues a fresh certificate for an agent's (unchanged) key. The request, signed with that key,
   // is what proves who asks, so that an agent whose certificate has expired can ask too.
   rpc Renew(RenewRequest) returns (RenewResponse);
-  // Carry the contents of an orb being moved between two agents (see MoveOrder): the
-  // source sends, the coordinator passes the parts on to the target as it takes them,
-  // storing nothing. Each needs an agent's certificate, takes only a transfer the
-  // coordinator opened for a move that has the caller as its source (SendOrb) or
-  // target (FetchOrb), and serves it once. Agents use a connection of their own for
-  // them, never the session's.
-  rpc SendOrb(stream OrbPart) returns (SendOrbResponse);
-  rpc FetchOrb(FetchOrbRequest) returns (stream OrbPart);
-  // For the backup an agent was ordered to make (BackupOrder), or a restore of one
-  // (MoveOrder.restore): a request it may send to the object store, for one object. Agents
+  // For the backup an agent was ordered to make (BackupOrder), or a fetch of one
+  // (CopyOrder.fetch): a request it may send to the object store, for one object. Agents
   // never have the store's credentials, and no object passes through the coordinator.
-  // FAILED_PRECONDITION: the backup or restore is over.
+  // FAILED_PRECONDITION: the backup or fetch is over.
   rpc SignObject(SignObjectRequest) returns (SignedRequest);
   // Records what the agent has stored: a backup, or as much of one as there is. Safe to
   // repeat.
@@ -412,7 +415,7 @@ service AgentControl {
 }
 
 message SignObjectRequest {
-  // The backup's task, the move or the check.
+  // The backup's task, the fetch or the check.
   string id = 1;
   string name = 2;
   // To store it, and then only these bytes; unset: to read it.
@@ -442,22 +445,27 @@ message SaveBackupRequest {
   string task_id = 1;
   // Whether it is all of the disk, as it was after the command the order names.
   bool complete = 2;
-  // JSON: `orbd_store::manifest::Ref`, and `Vec<orbd_store::manifest::Pack>`.
+  // JSON: `orbd_store::manifest::Ref`. The coordinator reads it and looks for all it names.
   string manifest = 3;
-  string packs = 4;
-  uint64 disk_bytes = 5;
-  // What of them is not zero.
-  uint64 used_bytes = 6;
   // The guest had written its files out before it went to sleep.
-  bool synced = 7;
+  bool synced = 4;
+  // As `manifest`, of the memory it sleeps with; empty: without it.
+  string memory = 5;
 }
 
-message SaveBackupResponse {}
+message SaveBackupResponse {
+  // If it was complete: the version of the orb that is stored now. The files on this host are a
+  // copy of it (see Copies) for as long as nothing changes them.
+  string version = 1;
+}
 
 message EndBackupRequest {
   string task_id = 1;
-  // Why there is no backup; empty if there is one, or if the orb is in use again.
+  // Why there is no backup; empty if there is one, if the orb is in use again, or if it is
+  // held.
   string error = 2;
+  // The orb sleeps in RAM, and its memory is no file for about this much longer.
+  uint32 held_secs = 3;
 }
 
 message EndBackupResponse {}
@@ -495,6 +503,16 @@ message BackupOrder {
   string base = 6;
   // The base's packs, by id, that are missing or damaged: not to be built on.
   repeated string bad_packs = 7;
+  // Set if the orb sleeps: where its memory goes, beside the disk.
+  optional MemoryTask memory = 8;
+  // Somebody waits for it: an orb that sleeps in RAM is written to disk for it.
+  bool hurry = 9;
+}
+
+message MemoryTask {
+  string task_id = 1;
+  // Of this memory alone.
+  bytes key = 2;
 }
 
 // Where in the store an orb's backups are, the key they are encrypted with, and how this one
@@ -506,18 +524,6 @@ message StoreAccess {
   string ca = 3;
   // The most it sends or receives; 0: no limit.
   uint64 bytes_per_sec = 4;
-}
-
-// A piece of the byte stream `orbd::bundle` describes.
-message OrbPart {
-  string move_id = 1;  // in the first part from the source; otherwise empty
-  bytes data = 2;
-}
-
-message SendOrbResponse {}
-
-message FetchOrbRequest {
-  string move_id = 1;
 }
 
 message EnrollRequest {
@@ -553,20 +559,20 @@ message RuntimeInfo {
   // Enforces OrbSpec.egress (Linux VM runtimes). Older agents leave it false and get no
   // restricted orbs.
   bool egress_policy = 8;
-  // Set if the runtime can hand its orbs to another agent and take them (MoveOrder).
-  // Older agents leave it unset and take no part in moves.
-  MoveSupport moves = 9;
-  // Whether orbs of this runtime can be backed up (BackupOrder), and restored.
-  bool backs_up = 10;
+  // How this runtime uses the store. Always set.
+  StoreSupport store = 9;
 }
 
-message MoveSupport {
-  // Version of the exported orb (`orbd::bundle::VERSION`). Both agents need the same one;
-  // it may change in any release.
-  uint32 format = 1;
-  // Hosts with equal, non-empty identities can restore each other's memory checkpoints
-  // (same VMM build, CPU and paths): only between them does an orb move with its memory.
-  string restore_identity = 2;
+message StoreSupport {
+  // Why its orbs do not use the store, for operators: they stay on this host. The rest is
+  // empty then.
+  string refused = 1;
+  // How it keeps an orb's disks. It can boot a stored orb whose disks are kept in the same way
+  // (and that is of the same runtime and architecture).
+  string disks = 2;
+  // Hosts with equal, non-empty values can restore each other's memory (same VMM build, CPU,
+  // microcode, host kernel and paths).
+  string memory = 3;
 }
 
 message Hello {
@@ -641,9 +647,8 @@ message OrbDiskUsage {
   uint64 allocated_bytes = 2;
   // The part held by memory checkpoints.
   uint64 checkpoint_bytes = 3;
-  // Its disk is archived (compressed until its next wake); allocated_bytes is the
-  // archive's.
-  bool archived = 4;
+  // The agent has no record of the orb: it neither uses nor deletes these files.
+  bool no_record = 4;
 }
 
 message CommandAccepted {
@@ -704,6 +709,10 @@ message OrbObservation {
   string orb_id = 1;
   uint64 generation = 2;  // highest generation the agent has accepted for this orb
   OrbState state = 3;
+  // The orb ran when the agent stopped and sleeps only for the agent's restart.
+  bool saved = 4;
+  // Set if all orbs were asked for, and this is only a copy: the version it is stored as.
+  string copy = 5;
 }
 
 // Also sent unsolicited, with an empty correlation_id, for an orb whose state changed
@@ -728,126 +737,77 @@ message AgentEvent {
     CommandCompleted completed = 7;
     CancelResult cancel_result = 8;
     ReconcileResponse reconcile = 9;
-    MoveReport move = 10;
+    SavedOrbs saved = 10;
+    Copies copies = 11;
   }
 }
 
-// One step of moving an orb to another agent. The coordinator owns the move: exactly one
-// host may start the orb at any time, and only the coordinator changes which. Steps are
-// repeated until answered, and each is safe to repeat.
-//
-//   CHECK     target  would it take the orb? Changes nothing.
-//   FENCE     source  durably stop taking commands for the orb.
-//   EXPORT    source  send the orb's contents (SendOrb). Answered only if it fails.
-//   IMPORT    target  fetch them (FetchOrb), check them and keep them, not yet as an orb.
-//   (the coordinator then records the target as the orb's location, or gives up)
-//   ACTIVATE  target  make what was imported the orb. Only after that commit.
-//   RELEASE   source  delete its copy. Only after the target answered ACTIVATE.
-//   DISCARD   target  given up: delete what was imported.
-//   UNFENCE   source  given up: take commands for the orb again.
-enum MoveStep {
-  MOVE_STEP_UNSPECIFIED = 0;
-  MOVE_STEP_CHECK = 1;
-  MOVE_STEP_FENCE = 2;
-  MOVE_STEP_EXPORT = 3;
-  MOVE_STEP_IMPORT = 4;
-  MOVE_STEP_ACTIVATE = 5;
-  MOVE_STEP_RELEASE = 6;
-  MOVE_STEP_DISCARD = 7;
-  MOVE_STEP_UNFENCE = 8;
-  // Either: what does it hold of the orb? Changes nothing; answered with `held`.
-  MOVE_STEP_QUERY = 9;
+// Which stored versions this agent has a copy of: all of them when its session starts, or of
+// one orb when that changed, was asked for, or keeps it from doing as it was told.
+message Copies {
+  // Unset: of all.
+  string orb_id = 1;
+  repeated Copy copies = 2;
+  // Of one orb: why it could not be fetched (CopyOrder.fetch).
+  optional CommandFailure failure = 3;
 }
 
-// What an agent holds of an orb, going by its last part in a move of it.
-enum MoveHolding {
-  MOVE_HOLDING_UNSPECIFIED = 0;
-  // Nothing, and it was in no move of the orb that says where it is.
-  MOVE_HOLDING_NOTHING = 1;
-  // The orb: it may start it when told to.
-  MOVE_HOLDING_ORB = 2;
-  // It had the orb and deleted it on command.
-  MOVE_HOLDING_DELETED = 3;
-  // As source: a copy it does not start until told to.
-  MOVE_HOLDING_FENCED = 4;
-  // As target: part of a copy, or a complete one that is not an orb yet.
-  MOVE_HOLDING_PARTIAL = 5;
-  MOVE_HOLDING_STAGED = 6;
-  // As source: the orb moved to `peer` and the copy here is deleted.
-  MOVE_HOLDING_RELEASED = 7;
-  // Files that its records do not explain.
-  MOVE_HOLDING_UNCLEAR = 8;
-  // A record of the orb, but not its disk.
-  MOVE_HOLDING_NO_DISK = 9;
+message Copy {
+  string orb_id = 1;
+  string version = 2;
 }
 
-message MoveHeld {
-  MoveHolding holding = 1;
-  // The move that says so (empty: none), and the other agent in it.
-  string move_id = 2;
-  string peer = 3;
-  // The orb as recorded there; its generation is the last command's.
-  OrbObservation observation = 4;
-  // Whether the orb came here by the move it was asked about.
-  bool took = 5;
-  // The agent looked at its files too, for this answer; else only at its records.
-  bool checked = 6;
-  // When the orb last did something there (0: not known).
-  uint64 last_used_unix_ms = 7;
-  // Whether it threw away what it got by the move it was asked about.
-  bool dropped = 8;
+// The orb is in the store, runs elsewhere or was deleted: what the agent is to do about its copy.
+// It does so only if it has taken no command for it later than `generation`. Answered with
+// Copies, and safe to repeat.
+message CopyOrder {
+  uint64 controller_epoch = 1;
+  OrbDefinition orb = 2;
+  uint64 generation = 3;
+  // The agent's copy of this version is to go; or, with `fetch`, it is to have one, in place of
+  // any other.
+  string version = 4;
+  // Where that is.
+  optional Fetch fetch = 5;
 }
 
-message MoveOrder {
-  string move_id = 1;
-  uint64 controller_epoch = 2;
-  MoveStep step = 3;
-  OrbDefinition orb = 4;
-  // FENCE: the orb's last command generation; the source refuses if it has seen a later
-  // one. IMPORT: the target takes only commands above it.
-  uint64 generation = 5;
-  // FENCE: the checkpoint the orb must be asleep on (unset: stopped without one).
-  // IMPORT: the checkpoint that comes with it.
-  optional uint64 checkpoint_generation = 6;
-  // FENCE: whether that checkpoint is to be sent.
-  bool memory = 7;
-  // IMPORT: the orb's next checkpoint generation, from the source's answer to FENCE.
-  uint64 next_checkpoint_generation = 8;
-  // CHECK, IMPORT: bytes the target will have to write (CHECK: an estimate).
-  uint64 bytes = 9;
-  // CHECK, FENCE and IMPORT carry `orb`; the other steps only its id, since they may go
-  // to an agent that is no party to the move.
-  string orb_id = 10;
-  // FENCE, IMPORT: the other agent.
-  string peer = 11;
-  // CHECK, IMPORT: room the target needs besides `bytes`, to unpack and wake the orb.
-  uint64 spare_bytes = 12;
-  // RELEASE: an operator says to delete a copy that was never fenced.
-  bool leftover = 13;
-  // IMPORT: not from another agent but from a backup.
-  optional RestoreSource restore = 14;
+message Fetch {
+  // What SignObject knows it by.
+  string id = 1;
+  RestoreSource from = 2;
+  // The checkpoint whose memory comes along; unset: it is stopped here, and boots from its disk.
+  optional uint64 checkpoint_generation = 3;
+  uint64 next_checkpoint_generation = 4;
+  uint64 bytes = 5;
+  // Room needed besides, to wake it.
+  uint64 spare_bytes = 6;
+}
+
+// Orbs that ran when the agent stopped: may they run again? Repeated with every heartbeat
+// until each is answered, or a command for it arrives.
+message SavedOrbs {
+  repeated SavedOrb orbs = 1;
+}
+
+message SavedOrb {
+  string orb_id = 1;
+  uint64 generation = 2;  // of the command it ran under
+}
+
+message SavedOrbAnswer {
+  SavedOrb orb = 1;
+  bool wake = 2;
+  // Why it stays asleep.
+  string reason = 3;
 }
 
 message RestoreSource {
   StoreAccess store = 1;
   // JSON: `orbd_store::manifest::Ref`.
   string manifest = 2;
-}
-
-// The answer to a MoveOrder.
-message MoveReport {
-  string move_id = 1;
-  string orb_id = 2;
-  MoveStep step = 3;
-  optional CommandFailure failure = 4;
-  // FENCE: as in MoveOrder.
-  uint64 next_checkpoint_generation = 5;
-  uint64 bytes = 6;
-  // FENCE: what an archived disk takes once unpacked.
-  uint64 unpacked_bytes = 7;
-  // QUERY, and any refused step: what the agent holds. Also sent, as an answer to QUERY,
-  // for each orb it had a part in moving when its session starts.
-  optional MoveHeld held = 8;
+  // The same of the memory that belongs to `checkpoint`, and its key; empty: without it.
+  string memory = 3;
+  bytes memory_key = 4;
 }
 
 message Welcome {
@@ -868,6 +828,9 @@ message CommandDelivery {
   CommandSecrets secrets = 6;
   // The orb was started before: an agent without its disk refuses to make a new one.
   bool orb_exists = 7;
+  // A start of an orb that sleeps in the store: the version it is to start from. An agent that
+  // does not have exactly that refuses.
+  string version = 8;
 }
 
 message CancelCommand {
@@ -895,9 +858,10 @@ message CoordinatorEvent {
     CancelCommand cancel = 3;
     ReconcileRequest reconcile = 4;
     AcknowledgeCompletion ack = 5;
-    MoveOrder move = 6;
-    BackupOrder backup = 7;
-    CheckOrder check = 8;
+    BackupOrder backup = 6;
+    CheckOrder check = 7;
+    SavedOrbAnswer saved = 8;
+    CopyOrder copy = 9;
   }
 }
 
@@ -974,6 +938,10 @@ message AgentInfo {
   uint64 closed_since_unix_ms = 22;
   // The pool it is in, as it last said; empty if it has not since the coordinator started.
   string pool = 24;
+  // The coordinator has a store, and this agent's orbs do not use it: why. They stay on it.
+  string no_store = 21;
+  // Orbs it has files of and no record.
+  repeated OrbDiskUsage no_record = 23;
 }
 
 message ListAgentsResponse {
@@ -981,8 +949,6 @@ message ListAgentsResponse {
   // When agents were found to know of a later start of the coordinator than its database,
   // which was therefore put back from a backup; 0 once every agent has connected since.
   uint64 restored_unix_ms = 2;
-  // RemoveAgent refuses, without force, where orbs would be lost. Older ones do not.
-  bool checks_removal = 3;
   // The orb types (offerings) that run on agents.
   repeated OrbTypePool orb_type_pools = 5;
   // The coordinator has a command that wakes sleeping agents for new orbs (`wake:`).
@@ -1029,19 +995,16 @@ service Orbs {
   // FAILED_PRECONDITION; a command that ran and failed is ABORTED; a result that is
   // not known (it may have happened) is UNKNOWN; an unreachable host is UNAVAILABLE.
   rpc PauseOrb(PauseOrbRequest) returns (PauseOrbResponse);
-  // Moves one stopped or sleeping orb to another agent, with its disk and, where the
-  // target can restore it, its memory checkpoint, and returns once it is there. A
-  // refusal, a failed move, or one a job from Amp cut short (all FAILED_PRECONDITION,
-  // ABORTED or UNAVAILABLE) leaves the orb on its agent as it was. The move goes on if
-  // the caller goes away. Takes the orb's id as PauseOrb does.
+  // Sends an orb to an agent by way of the store, with its processes where that agent can
+  // restore them, and returns once it is there. A refusal or a failure (FAILED_PRECONDITION,
+  // ABORTED or UNAVAILABLE) leaves it where it is, and says where. The move goes on if the
+  // caller goes away. Takes the orb's id as PauseOrb does.
   rpc MoveOrb(MoveOrbRequest) returns (MoveOrbResponse);
-  // Gives an unfinished move up. Fails if the orb is on its new agent already.
+  // Gives an unfinished move up: the orb stays where it is.
   rpc CancelMove(CancelMoveRequest) returns (MoveOrbResponse);
-  // Deletes a copy of an orb on an agent other than the orb's, once the orb's agent has
-  // confirmed that it has the orb.
-  rpc DeleteCopy(CopyRequest) returns (MoveOrbResponse);
-  // Says that the orb is on that agent, as after a database was put back from a backup.
-  rpc Locate(CopyRequest) returns (MoveOrbResponse);
+  // Says that the orb is on that agent, which has it while the coordinator does not know it, or
+  // has it elsewhere.
+  rpc Locate(LocateRequest) returns (MoveOrbResponse);
   // Brings an orb back from its last backup, on an agent that does not have it, and
   // returns once it is there. Refused while its own agent may still have the orb.
   rpc RestoreOrb(RestoreOrbRequest) returns (MoveOrbResponse);
@@ -1116,8 +1079,6 @@ message OrbInfo {
   // spawn) finishes it, files and all, and starts a new orb. Otherwise that spawn is
   // refused and the orb kept, until it is deleted by force.
   optional bool next_spawn_deletes = 22;
-  // The agent the orb is being moved to.
-  string moving_to = 23;
   // A move of the orb that is not finished, or what one left behind. Unset: neither.
   optional OrbMove move = 24;
   // Set if the orb never started and does not start on its agent, but is placed like a new
@@ -1128,6 +1089,14 @@ message OrbInfo {
   // Why it gets no backup, or none for now; empty when nothing is in the way, or backups
   // are not set up.
   string no_backup = 27;
+  // The orb is in the store, and on no agent (agent_id is empty).
+  bool stored = 28;
+  // Then: the agents with a copy of it as it is stored. `disk` is what the first of them has.
+  repeated string copies_on = 29;
+  // And the agent that an operator sent it to: it wakes there, if that can take it.
+  string sent_to = 30;
+  // It cannot be moved now: its agent does without the store or is away, or there is none.
+  bool cannot_move = 31;
 }
 
 message OrbBackup {
@@ -1220,41 +1189,30 @@ message BackupStatus {
   uint32 not_covered = 8;
   // Since when the first of those that wait or fail has been at rest; 0: there is none.
   uint64 waiting_since_unix_ms = 9;
+  // What the store held when it was last listed, once an hour, and from how much on that is
+  // worth a warning; 0: never.
+  uint64 stored_bytes = 10;
+  uint64 warn_bytes = 11;
+  // Why nothing is deleted from the store that is not needed any more; empty if it is.
+  string not_cleared = 12;
+  // Copies of orbs that should have gone from their hosts, and are still there because the store
+  // does not show the orb whole: how many, and why the first is.
+  uint32 copies_stay = 13;
+  string copies_stay_why = 14;
 }
 
+// An orb on its way to an agent, by way of the store.
 message OrbMove {
-  // fencing, copying, committed (the orb is the target's, which has not
-  // confirmed it), releasing (the target has it, the source still a copy), aborting (the
-  // source keeps it and has not confirmed it); empty when no move is under way.
   string phase = 1;
   string from = 2;
   string to = 3;
-  uint64 bytes = 4;
-  // About how many there are in all.
-  uint64 total_bytes = 5;
-  uint64 began_unix_ms = 6;
-  string last_error = 7;
-  // When the step that is due is sent again.
-  uint64 next_try_unix_ms = 8;
-  // Why it does not go on by itself.
-  string problem = 9;
-  // What other agents than the orb's have of it.
-  repeated OrbCopy copies = 10;
-}
-
-message OrbCopy {
-  string agent_id = 1;
-  string what = 2;
-  // Only an operator can say that it may go (DeleteCopy).
-  bool stray = 3;
+  uint64 began_unix_ms = 4;
 }
 
 message DiskUse {
   uint64 allocated_bytes = 1;
   // The part held by memory checkpoints.
   uint64 checkpoint_bytes = 2;
-  // The disk is archived (compressed until the orb's next wake).
-  bool archived = 3;
 }
 
 message OrbFailure {
@@ -1321,12 +1279,17 @@ message ListOrbsResponse {
   // Orbs that left their thread, given up or deleted, and are not known for sure to be deleted
   // where they were, off the agents.
   repeated GivenUpOrb given_up = 13;
+  // Since when no orb is deleted for sleeping long, as the clock and the database do not agree on
+  // the time (ConfirmHosts ends that, too); 0: they are.
+  uint64 idle_held_since_unix_ms = 14;
 }
 message UnknownOrb {
   string agent_id = 1;
   string orb_id = 2;
   // Empty if not known.
   string amp_orb_id = 3;
+  // Where the coordinator has it, if it knows it: "on <agent>", "in the store" or "as deleted".
+  string recorded = 4;
 }
 message ProviderDown {
   string provider_id = 1;
@@ -1394,9 +1357,8 @@ message DeleteOrbRequest {
   uint64 min_asleep_secs = 2;
   // Delete whatever the orb's state; min_asleep_secs is ignored.
   bool force = 3;
-  // With force, for an orb that its agent moved on to another: also while agents
-  // that may have it cannot be asked. Of an orb off the agents: its thread is freed at once,
-  // and orbd goes on trying to delete it.
+  // With force, for an orb off the agents: its thread is freed at once, and orbd goes on trying
+  // to delete it.
   bool give_up = 4;
   // Deletes nothing: the operator says that nothing is left of the given-up orb of this name,
   // and orbd stops trying to delete it. The other fields are ignored.
@@ -1427,16 +1389,12 @@ message MoveOrbRequest {
 
 message CancelMoveRequest {
   string amp_orb_id = 1;
-  // Go back to the copy a removed agent's orb was moved from, though the orb ran there
-  // since: what it did there is lost.
-  bool old_copy = 2;
 }
 
-message CopyRequest {
+message LocateRequest {
   string amp_orb_id = 1;
   string agent_id = 2;
-  // DeleteCopy: though nothing shows that the orb left that agent.
-  // Locate: though another agent has a newer copy, or cannot be asked.
+  // Though the agent may have an old copy.
   bool force = 3;
 }
 
@@ -1450,7 +1408,7 @@ message CloseAgentRequest {
 
 message CloseAgentResponse {
   uint64 since_unix_ms = 1;
-  // What RemoveAgent would find now: the orbs that would be lost, and moves.
+  // What RemoveAgent would find now: the orbs that would be lost, and those on their way there.
   repeated string held = 2;
   repeated string moves = 3;
   // Why there may be more on it than that; empty if there is not.
@@ -1474,6 +1432,6 @@ message RemoveAgentRequest {
 message RemoveAgentResponse {
   // One line for each orb that was on it, or that only it had.
   repeated string lost = 1;
-  // One line for each move it was part of whose orb is elsewhere.
+  // One line for each orb that was on its way there.
   repeated string moves = 2;
 }

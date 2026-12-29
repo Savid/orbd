@@ -226,8 +226,8 @@ t=$SECONDS
 docker start "$agent" >/dev/null
 wait_for 120 "the agent to reconnect" connected
 echo "== docker start: agent connected after $((SECONDS - t))s"
-docker logs "$agent" 2>&1 | strip | has -E 'maintenance restore finished restored=2 not_restored=0' ||
-    fail "the agent did not restore the orbs on start"
+restored() { [ "$(docker logs "$agent" 2>&1 | strip | grep -c 'restored after agent restart')" = 2 ]; }
+wait_for 120 "the agent to restore the orbs" restored
 [ "$(vmms)" = 2 ] || fail "the restored orbs do not both have a VMM process"
 for rt in $runtimes; do
     read -r p n[$rt] < <(wait_counter "$rt" "${n[$rt]}")

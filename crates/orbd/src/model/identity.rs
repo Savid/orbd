@@ -147,8 +147,8 @@ uuid_id!(
     InvocationId
 );
 uuid_id!(
-    /// Id of one move of an orb from one agent to another.
-    MoveId
+    /// Id of one fetch of an orb by a host, from the store.
+    FetchId
 );
 uuid_id!(
     /// Allocation id recorded before an external backend creates anything.

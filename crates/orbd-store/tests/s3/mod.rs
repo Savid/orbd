@@ -24,10 +24,20 @@ pub struct State {
     pub fail_data: bool,
     /// Takes no word of where an orb is (`records/...-place`).
     pub fail_marks: bool,
+    /// The credentials may not delete.
+    pub keeps_all: bool,
     /// Closes connections without an answer.
     pub cut: bool,
+    /// Damages objects of these lengths, once their hash was checked.
+    pub rots: std::ops::Range<usize>,
     /// Before the answer to each PUT, also to those that wait already.
     pub slow_put: Duration,
+    /// Before the answer to each GET of data.
+    pub slow_get: Duration,
+    /// GETs of what has this in its name wait.
+    pub hold: Option<String>,
+    /// Listings leave it out.
+    pub hide: Option<String>,
 }
 
 #[derive(Clone)]
@@ -113,7 +123,19 @@ async fn serve(c: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
             return Ok(());
         }
         let began = std::time::Instant::now();
-        while method == "PUT" && began.elapsed() < state.lock().unwrap().slow_put {
+        let slow = || {
+            let s = state.lock().unwrap();
+            match method.as_str() {
+                "PUT" => s.slow_put,
+                "GET" if target.contains("/data/") => s.slow_get,
+                _ => Duration::ZERO,
+            }
+        };
+        let held = || {
+            let s = state.lock().unwrap();
+            method == "GET" && s.hold.as_ref().is_some_and(|h| target.contains(h.as_str()))
+        };
+        while began.elapsed() < slow() || held() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let (status, body) = {
@@ -178,7 +200,11 @@ fn answer(
             {
                 return error(400, "XAmzContentSHA256Mismatch");
             }
-            s.objects.insert(name, body);
+            let mut body = Vec::from(body);
+            if s.rots.contains(&body.len()) {
+                *body.last_mut().unwrap() ^= 1;
+            }
+            s.objects.insert(name, body.into());
             (200, Bytes::new())
         }
         "GET" if name.is_empty() => {
@@ -186,6 +212,7 @@ fn answer(
             let mut found = s
                 .objects
                 .iter()
+                .filter(|(k, _)| s.hide.as_ref() != Some(*k))
                 .filter(|(k, _)| k.starts_with(prefix) && after.is_none_or(|a| *k > a));
             let mut x = String::from("<ListBucketResult>");
             let mut last = String::new();
@@ -215,6 +242,11 @@ fn answer(
                 return error(416, "InvalidRange");
             }
             (206, o.slice(a..(b + 1).min(o.len())))
+        }
+        "DELETE" if s.keeps_all => error(403, "AccessDenied"),
+        "DELETE" => {
+            s.objects.remove(&name);
+            (204, Bytes::new())
         }
         _ => error(405, "MethodNotAllowed"),
     }

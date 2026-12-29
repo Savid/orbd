@@ -114,6 +114,7 @@ impl DispatchService {
                 }
                 ReqAction::Pause {
                     snapshot_id: p.project_snapshot_id.filter(|s| !s.is_empty()),
+                    keep_running: false,
                 }
             }
             Some(pb::dispatch_request::Action::Delete(_)) => ReqAction::Delete,
@@ -148,7 +149,7 @@ impl DispatchService {
                 Some(self.key.fingerprint(&parts))
             }
             ReqAction::Delete => Some(store::BY_AMP.into()),
-            ReqAction::Pause { .. } => None,
+            ReqAction::Resume | ReqAction::Pause { .. } => None,
         };
         Ok((
             ValidatedRequest {

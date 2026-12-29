@@ -1,9 +1,23 @@
 //! Agents that stop, save their orbs for it and come back, as the coordinator restarts and
-//! jobs and moves go on, in random order: whatever was heard of the orbs meanwhile, they end
+//! jobs go on, in random order: whatever was heard of the orbs meanwhile, they end
 //! as their agents have them. `ORBD_DRAIN_MODEL_SEEDS=1..200` runs more of them.
 
-use super::model::Random;
 use super::*;
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) % n
+    }
+
+    fn of<T: Copy>(&mut self, all: &[T]) -> T {
+        all[self.below(all.len() as u64) as usize]
+    }
+}
 
 const ORBS: [&str; 3] = ["amp-1", "amp-2", "amp-3"];
 
@@ -65,15 +79,6 @@ fn run(seed: u64) {
                 let op = if what < 3 { "spawn" } else { "pause" };
                 log.push(format!("{op} {orb}"));
                 jobs.push(c.dispatch_bg(op, orb, &[]));
-            }
-            6..=8 => {
-                let to = r.of(&[A, B]);
-                let j = c.admin(&["orb", "move", orb, "--to", to]);
-                log.push(format!(
-                    "move {orb} to {to}: {} {}",
-                    j.code,
-                    j.stderr.trim()
-                ));
             }
             9..=11 if !c.agent_runs(agent) => {
                 log.push(format!("start {agent}"));

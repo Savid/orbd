@@ -53,6 +53,16 @@ pub struct AgentJson {
     pub missing_start: bool,
     /// Set while it is closed to new orbs (`orbd agent close`).
     pub closed_since_unix_ms: Option<u64>,
+    /// Why its orbs do not use the coordinator's store, if there is one: they stay on it.
+    pub no_store: Option<String>,
+    /// Orbs (orbd's ids) it has files of and no record.
+    pub orbs_without_record: Vec<FilesJson>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FilesJson {
+    pub orb_id: String,
+    pub allocated_bytes: u64,
 }
 
 impl AgentJson {
@@ -100,6 +110,15 @@ impl AgentJson {
             refused_epoch: Some(a.refused_epoch).filter(|e| *e > 0),
             heard: a.heard,
             missing_start: a.missing_start,
+            no_store: Some(a.no_store.clone()).filter(|w| !w.is_empty()),
+            orbs_without_record: a
+                .no_record
+                .iter()
+                .map(|o| FilesJson {
+                    orb_id: o.orb_id.clone(),
+                    allocated_bytes: o.allocated_bytes,
+                })
+                .collect(),
             closed_since_unix_ms: Some(a.closed_since_unix_ms).filter(|ms| *ms > 0),
         }
     }
@@ -454,9 +473,13 @@ pub async fn agent_list(socket: &Path, json: bool) -> Result<String, CliError> {
             ),
             _ => String::new(),
         };
+        let store = match &a.no_store {
+            Some(why) => format!("\tno store: {why}"),
+            None => String::new(),
+        };
         out.push_str(&format!(
             "{}\t{state}\t{} orbs ({} running)\tvCPUs {}/{}\tmemory {}/{}{host_mem}\t{disk}\t\
-             certificate expires in {days}d\n",
+             certificate expires in {days}d{store}\n",
             a.agent_id,
             a.orbs,
             a.running_orbs,
@@ -520,7 +543,7 @@ pub async fn agent_close(socket: &Path, id: &str) -> Result<String, CliError> {
         list(&mut out, what, &r.held);
     }
     if !r.moves.is_empty() {
-        let what = "moves that are not over, and what becomes of them if it is removed now:\n";
+        let what = "on their way there; if it is removed now, their moves are over:\n";
         list(&mut out, what, &r.moves);
     }
     if !r.unknown.is_empty() {
@@ -594,6 +617,7 @@ Problem kinds (stable; `kind` in --json), worst first:
   backend_not_started Boat could not be started, e.g. for want of its key; all else runs
   agent_disk_full     an agent's free disk is within its reserve: nothing starts there
   orb_faulted         an orb is faulted
+  agent_without_store an agent's orbs do not use the store, by choice or for now (info)
   orb_cannot_wake     an orb's wake was refused lately and still would be
   orb_delete_failed   a delete of an orb started and did not finish
   orb_failing         an orb's spawn, pause or delete failed lately (info when a refused
@@ -624,10 +648,19 @@ Problem kinds (stable; `kind` in --json), worst first:
                       amp_api_token_file)
   hosts_not_confirmed a new coordinator makes no new orbs until an operator says that all hosts
                       are back (error)
+  idle_orbs_kept      no orb is deleted for sleeping long, or without --force, until an operator
+                      says that the clock is right and all hosts are back
   orbs_unknown        agents have orbs that the coordinator does not know
+  orbs_elsewhere      agents have orbs that the coordinator has elsewhere
+  orb_files_unrecorded
+                      an agent has files of orbs that it has no record of
+  orb_move_slow       an orb has been on its way to another agent for a long time
   no_backups          the backup store cannot be used: no orb is backed up (error)
   not_backed_up       backups of these orbs fail (error), or their agent cannot make any
   backups_damaged     a backup is missing something in the store, or damaged there
+  copies_stay         copies of stored orbs stay on hosts: the store does not show them whole
+  store_not_cleared   what is not needed any more is not deleted from the store
+  store_large         the store holds more than `backup.warn_gib`
   backup_records_unreadable
                       records in the store that cannot be read
   orbs_left_behind    orbs whose agent was removed: bring them back from their backups
@@ -714,9 +747,8 @@ impl Default for Thresholds {
     }
 }
 
-/// A move this old is worth a look, and one that cannot go on earlier.
-const MOVE_TAKES_LONG: Duration = Duration::from_secs(600);
-const MOVE_WAITS: Duration = Duration::from_secs(60);
+/// A move this old is worth a look.
+const MOVE_TAKES_LONG: Duration = Duration::from_secs(1800);
 
 /// Everything wrong with the fleet, worst first.
 pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64) -> Vec<Problem> {
@@ -733,38 +765,7 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
     for o in orbs {
         let (id, host) = (o.amp_orb_id.as_str(), o.host());
         let Some(m) = &o.r#move else { continue };
-        let old = m.phase.is_some() && m.age(now) > MOVE_TAKES_LONG;
-        // An agent that restarts is back sooner.
-        let stuck = m.phase.is_none() || m.age(now) > MOVE_WAITS;
-        if let Some(why) = m.problem.as_ref().filter(|_| stuck) {
-            out.push(
-                Problem::new(
-                    Severity::Error,
-                    "orb_move_stuck",
-                    match &m.phase {
-                        Some(p) => format!(
-                            "{id}: its move has been {p} for {}: {why}",
-                            age(m.age(now).as_millis() as u64)
-                        ),
-                        None => format!("{id} gets no commands: {why}"),
-                    },
-                )
-                .agent(host)
-                .orbs([id])
-                .hint(match &m.phase {
-                    Some(_) => format!("`orbd orb show {id}`"),
-                    // Its agent has nothing of it, and so may the others.
-                    None if why.contains("delete --force") => format!(
-                        "`orbd orb locate {id} --on <agent>` if another agent has it; if none \
-                         has, `orbd orb delete --force {id}` lets its thread start over"
-                    ),
-                    None => format!(
-                        "`orbd orb locate {id} --on <agent>`: it asks every agent, and prints \
-                         what each says"
-                    ),
-                }),
-            );
-        } else if old {
+        if m.age(now) > MOVE_TAKES_LONG {
             out.push(
                 Problem::new(
                     Severity::Warning,
@@ -773,54 +774,8 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 )
                 .agent(host)
                 .orbs([id])
-                .hint(match (m.phase.as_deref(), &m.from) {
-                    // It has moved: only the copy it left is still there.
-                    (Some("releasing"), Some(from)) => format!(
-                        "`orbd orb show {id}`; `orbd orb delete-copy {id} --on {from}` deletes \
-                         the copy left there"
-                    ),
-                    _ => format!("`orbd orb show {id}`; `orbd orb move {id} --cancel` gives it up"),
-                }),
-            );
-        }
-        // While it is not certain where the orb is, no copy is called one to delete.
-        let gone = agents
-            .iter()
-            .any(|a| a.agent_id == host && ["disconnected", "removed"].contains(&&*a.state));
-        let unclear = gone || (m.phase.is_none() && m.problem.is_some());
-        for c in m.copies.iter().filter(|c| c.stray && c.agent_id != host) {
-            let at = c.agent_id.as_str();
-            if unclear {
-                let what = &c.what;
-                out.push(
-                    Problem::new(
-                        Severity::Error,
-                        "orb_copy",
-                        format!("{id} is recorded on {host}; {at} {what}. Nothing was changed"),
-                    )
-                    .agent(at)
-                    .orbs([id])
-                    .hint(format!(
-                        "`orbd orb locate {id} --on <agent>` prints what every agent says and \
-                         settles which one has the orb; delete nothing before that"
-                    )),
-                );
-                continue;
-            }
-            out.push(
-                Problem::new(
-                    Severity::Warning,
-                    "orb_copy",
-                    format!(
-                        "{id} is on {host}; {at} also has a copy of it, which is not used and may \
-                         have work that the orb does not"
-                    ),
-                )
-                .agent(at)
-                .orbs([id])
                 .hint(format!(
-                    "`orbd orb locate {id} --on {host}` prints what each agent has, and when it \
-                     was last used. Look at that before you remove the copy: `orbd orb --help` says how"
+                    "`orbd orb show {id}`; `orbd orb move {id} --cancel` gives it up"
                 )),
             );
         }
@@ -958,9 +913,14 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
                 )
                 .agent(id)
                 .orbs(room.iter().map(|o| o.amp_orb_id.as_str()))
-                .hint(format!(
-                    "delete orbs there whose threads are gone, pause idle ones (`orbd orb list --agent {id} --state running`), or move some that are asleep to another agent (`orbd orb move <id> --to <agent>`)"
-                )),
+                .hint(match room.iter().all(|o| o.cannot_move) {
+                    true => format!(
+                        "delete orbs there whose threads are gone, or pause idle ones (`orbd orb list --agent {id} --state running`)"
+                    ),
+                    false => format!(
+                        "delete orbs there whose threads are gone, pause idle ones (`orbd orb list --agent {id} --state running`), or move some that are asleep to another agent (`orbd orb move <id> --to <agent>`)"
+                    ),
+                }),
             );
         }
         let disk: Vec<&OrbJson> = on
@@ -1338,8 +1298,8 @@ fn left_behind(agents: &[AgentJson], orbs: &[OrbJson], now: u64) -> Vec<Problem>
             .agent(id)
             .orbs(these().map(|o| o.amp_orb_id.as_str()))
             .hint(
-                "`orbd orb restore <orb> --to <agent>` brings one back from its backup; `orbd \
-                 orb delete --force <orb>` lets its thread start over"
+                "`orbd orb restore <orb> --to <agent>` brings one back from its backup; without \
+                 one, `orbd orb delete --force <orb>` lets its thread start over"
                     .into(),
             )
         })
@@ -1347,30 +1307,78 @@ fn left_behind(agents: &[AgentJson], orbs: &[OrbJson], now: u64) -> Vec<Problem>
     .collect()
 }
 
-/// What a new coordinator, or one on an old database, does not know, by agent.
+/// What agents have and the coordinator does not know, or has elsewhere: as a new one, or one on an
+/// old database.
 fn unknown_orbs(unknown: &[pb::UnknownOrb], orbs: &[OrbJson]) -> Vec<Problem> {
-    let mut by: BTreeMap<&str, Vec<&pb::UnknownOrb>> = BTreeMap::new();
+    let mut by: BTreeMap<(&str, bool), Vec<&pb::UnknownOrb>> = BTreeMap::new();
     for u in unknown {
-        by.entry(&u.agent_id).or_default().push(u);
+        let known = !u.recorded.is_empty();
+        by.entry((&u.agent_id, known)).or_default().push(u);
     }
-    let problem = |(at, all): (&str, Vec<&pb::UnknownOrb>)| {
+    let problem = |((at, known), all): ((&str, bool), Vec<&pb::UnknownOrb>)| {
         let line = |u: &&pb::UnknownOrb| match &*u.amp_orb_id {
             "" => u.orb_id.clone(),
+            amp if known => format!("{amp} ({})", u.recorded),
             amp if orbs.iter().any(|o| o.amp_orb_id == amp) => {
                 format!("{amp} (whose thread has another orb by now)")
             }
             amp => amp.to_owned(),
         };
         let list = all.iter().map(line).collect::<Vec<_>>().join(", ");
-        let message = format!("{at} has orbs that the coordinator does not know: {list}");
-        Problem::new(Severity::Warning, "orbs_unknown", message)
+        let (message, hint) = match known {
+            false => (
+                format!("{at} has orbs that the coordinator does not know: {list}"),
+                format!(
+                    "once every host is connected, `orbd orb locate <orb> --on {at}` takes one \
+                     over, and `orbd orb locate --all --on {at}` all of them"
+                ),
+            ),
+            true => (
+                format!("{at} has orbs that the coordinator has elsewhere: {list}"),
+                format!(
+                    "they are not used, and may have work that the others do not. `orbd orb locate \
+                     <orb> --on {at} --force` uses the one there instead"
+                ),
+            ),
+        };
+        let kind = if known {
+            "orbs_elsewhere"
+        } else {
+            "orbs_unknown"
+        };
+        Problem::new(Severity::Warning, kind, message)
             .agent(at)
             .orbs(all.iter().map(|u| &*u.amp_orb_id).filter(|a| !a.is_empty()))
-            .hint(format!(
-                "once every host is connected, `orbd orb locate <orb> --on {at}` takes one over"
-            ))
+            .hint(hint)
     };
     by.into_iter().map(problem).collect()
+}
+
+/// Files of orbs that agents have no record of: their database was lost, or is an older one.
+fn files_without_record(agents: &[AgentJson], orbs: &[OrbJson]) -> Vec<Problem> {
+    let all = agents.iter().filter(|a| !a.orbs_without_record.is_empty());
+    let problem = |a: &AgentJson| {
+        let at = &a.agent_id;
+        let of = |f: &FilesJson| orbs.iter().find(|o| o.orb_id == f.orb_id);
+        let line = |f: &FilesJson| {
+            let size = gib_short(f.allocated_bytes);
+            match of(f) {
+                Some(o) => format!("{} ({}, {size})", f.orb_id, o.amp_orb_id),
+                None => format!("{} ({size})", f.orb_id),
+            }
+        };
+        let files = &a.orbs_without_record;
+        let list = files.iter().map(line).collect::<Vec<_>>().join(", ");
+        let what = format!("{at} has files of orbs that it has no record of: {list}");
+        Problem::new(Severity::Warning, "orb_files_unrecorded", what)
+            .agent(at)
+            .orbs(files.iter().filter_map(of).map(|o| &*o.amp_orb_id))
+            .hint(format!(
+                "they are neither used nor deleted: delete `orbs/<id>` in the state directory of \
+                 {at} once nothing there is needed"
+            ))
+    };
+    all.map(problem).collect()
 }
 
 /// How the backups are, in one line.
@@ -1390,6 +1398,9 @@ fn backup_line(b: &pb::BackupStatus, now: u64) -> String {
         if n > 0 {
             out += &format!(", {n} {what}");
         }
+    }
+    if b.stored_bytes > 0 {
+        out += &format!("; the store holds {}", gib_short(b.stored_bytes));
     }
     out + "\n"
 }
@@ -1527,13 +1538,66 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             ),
         );
     }
+    if listed.idle_held_since_unix_ms > 0 {
+        let what = "no orb is deleted for sleeping long, or by `orbd orb delete` without --force: the \
+                    coordinator was off for more than a day, its database is an old copy, or its clock was set";
+        problems.push(
+            Problem::new(Severity::Warning, "idle_orbs_kept", what.into()).hint(
+                "`orbd agent confirm-hosts` once every host is connected and `date` is right. \
+                 `orbd orb list --asleep-days <n>` shows which orbs go then"
+                    .into(),
+            ),
+        );
+    }
     problems.extend(unknown_orbs(&listed.unknown, &orbs));
+    problems.extend(files_without_record(agents, &orbs));
     if let Some(b) = listed.backups.as_ref().filter(|b| !b.problem.is_empty()) {
         problems.push(Problem::new(
             Severity::Error,
             "no_backups",
             format!("orbs are not backed up: {}", b.problem),
         ));
+    }
+    if let Some(b) = &listed.backups {
+        if !b.not_cleared.is_empty() {
+            problems.push(
+                Problem::new(
+                    Severity::Warning,
+                    "store_not_cleared",
+                    format!(
+                        "nothing is deleted from the store, which grows: {}",
+                        b.not_cleared
+                    ),
+                )
+                .hint("`backup.access_key_id` has to be allowed to delete".into()),
+            );
+        }
+        if b.copies_stay > 0 {
+            problems.push(
+                Problem::new(
+                    Severity::Warning,
+                    "copies_stay",
+                    format!(
+                        "{} copies of orbs stay on their hosts, and take room there: the store \
+                         does not show those orbs whole ({})",
+                        b.copies_stay, b.copies_stay_why
+                    ),
+                )
+                .hint("`orbd orb check-backup --all` says what is damaged".into()),
+            );
+        }
+        if b.warn_bytes > 0 && b.stored_bytes > b.warn_bytes {
+            problems.push(Problem::new(
+                Severity::Warning,
+                "store_large",
+                format!(
+                    "the store holds {}, more than the {} of `backup.warn_gib`: once it is full, \
+                     no orb can be stored",
+                    gib_short(b.stored_bytes),
+                    gib_short(b.warn_bytes)
+                ),
+            ));
+        }
     }
     let unreadable = listed.backups.iter().flat_map(|b| &b.unreadable).count();
     if unreadable > 0 {
@@ -1567,12 +1631,26 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
     }
     problems.extend(without_backup(&orbs));
     problems.extend(left_behind(agents, &orbs, now));
+    for a in agents.iter().filter(|a| a.state != "removed") {
+        if let Some(why) = &a.no_store {
+            let id = &a.agent_id;
+            let m = format!("{id} does without the store, so its orbs stay on it: {why}");
+            problems.push(Problem::new(Severity::Info, "agent_without_store", m).agent(id));
+        }
+    }
     for w in listed
         .wake_rooms
         .iter()
         .filter(|w| !w.takes_no_new_orbs.is_empty())
     {
         let id = &w.agent_id;
+        let there = |o: &&OrbJson| o.agent_id.as_ref() == Some(id) && !o.cannot_move;
+        let or_move = match orbs.iter().any(|o| there(&o)) {
+            true => format!(
+                ", or move asleep ones to another agent (`orbd orb list --agent {id} --state asleep`, `orbd orb move <id> --to <agent>`)"
+            ),
+            false => String::new(),
+        };
         problems.push(
             Problem::new(
                 Severity::Info,
@@ -1584,7 +1662,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             )
             .agent(id)
             .hint(format!(
-                "delete orbs there that are not needed, or move asleep ones to another agent (`orbd orb list --agent {id} --state asleep`, `orbd orb move <id> --to <agent>`), or lower `wake_room_orbs`; a running orb that is paused may have its room kept in turn"
+                "delete orbs there that are not needed{or_move}, or lower `wake_room_orbs`; a running orb that is paused may have its room kept in turn"
             )),
         );
     }
@@ -1641,6 +1719,9 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                     "running": b.running,
                     "not_covered": b.not_covered,
                     "waiting_since_unix_ms": since,
+                    "stored_bytes": b.stored_bytes,
+                    "copies_stay": b.copies_stay,
+                    "not_cleared": Some(&b.not_cleared).filter(|p| !p.is_empty()),
                     "problem": Some(&b.problem).filter(|p| !p.is_empty()),
                 })
             }),
@@ -1769,7 +1850,10 @@ mod tests {
             state_since_unix_ms: since,
             state_for_secs: (NOW - since) / 1000,
             agent_id: Some(agent.into()),
-            moving_to: None,
+            stored: false,
+            copies_on: Vec::new(),
+            sent_to: None,
+            cannot_move: false,
             backup_unix_ms: None,
             backup_current: None,
             no_backup: None,
@@ -1784,7 +1868,6 @@ mod tests {
             disk_size_bytes: 50 * G,
             disk_allocated_bytes: Some(12 * G),
             checkpoint_bytes: Some(8 * G),
-            disk_archived: false,
             created_unix_ms: 0,
             last_active_unix_ms: active,
             fault: None,
@@ -1826,6 +1909,8 @@ mod tests {
             heard: state == "connected",
             missing_start: false,
             closed_since_unix_ms: None,
+            no_store: None,
+            orbs_without_record: vec![],
         }
     }
 
@@ -2120,75 +2205,26 @@ mod tests {
         assert!(undriven.hint.as_ref().unwrap().contains("delete --force"));
     }
 
-    /// Moves that wait, and copies left somewhere: which of them is the orb, and how the
-    /// other goes.
     #[test]
-    fn stuck_moves_and_copies_are_problems() {
-        use crate::cli::orbs::{CopyJson, MoveJson};
-        let with = |m: MoveJson| {
+    fn slow_moves_are_problems() {
+        let with = |mins: u64| {
             let mut o = orb("amp-1", "agent-a", "asleep", NOW - 1000, NOW - 1000);
-            o.r#move = Some(m);
+            o.r#move = Some(crate::cli::orbs::MoveJson {
+                phase: "being fetched".into(),
+                from: "agent-a".into(),
+                to: "agent-b".into(),
+                began_unix_ms: NOW - mins * 60_000,
+            });
             problems(&[], &[o], Thresholds::default(), NOW)
         };
-        let base = |phase: Option<&str>, secs: u64| MoveJson {
-            phase: phase.map(Into::into),
-            from: Some("agent-a".into()),
-            to: Some("agent-b".into()),
-            bytes: G,
-            total_bytes: 4 * G,
-            began_unix_ms: NOW - secs * 1000,
-            last_error: None,
-            next_try_unix_ms: None,
-            problem: None,
-            copies: vec![],
-        };
-        assert!(with(base(Some("copying"), 60)).is_empty(), "just moving");
-        let p = with(MoveJson {
-            last_error: Some("agent-b: disk full".into()),
-            next_try_unix_ms: Some(NOW + 30_000),
-            ..base(Some("committed"), 3600)
-        });
+        assert!(with(20).is_empty(), "just moving");
+        let p = with(60);
         assert_eq!((p.len(), p[0].kind), (1, "orb_move_slow"));
-        for part in ["waiting for agent-b", "disk full", "next try in 30s"] {
-            assert!(p[0].message.contains(part), "{}", p[0].message);
-        }
-        assert!(p[0].hint.as_ref().unwrap().contains("--cancel"));
-        let p = with(base(Some("releasing"), 3600));
-        let hint = p[0].hint.as_ref().unwrap();
-        assert!(hint.contains("delete-copy amp-1 --on agent-a"), "{hint}");
-        // Refused commands are worth saying at once.
-        let p = with(MoveJson {
-            problem: Some("agent-b is not connected".into()),
-            ..base(None, 1)
-        });
-        assert_eq!((p.len(), p[0].kind), (1, "orb_move_stuck"));
-        assert!(p[0].message.contains("gets no commands"));
-        for (secs, shown) in [(30, 0), (90, 1)] {
-            let p = with(MoveJson {
-                problem: Some("agent-b is not connected".into()),
-                ..base(Some("releasing"), secs)
-            });
-            assert_eq!(p.len(), shown);
-        }
-        let copy = |stray| MoveJson {
-            copies: vec![CopyJson {
-                agent_id: "agent-b".into(),
-                what: "a copy".into(),
-                stray,
-            }],
-            ..base(None, 1)
-        };
-        assert!(with(copy(false)).is_empty(), "goes by itself");
-        let p = with(copy(true));
-        assert_eq!((p.len(), p[0].kind), (1, "orb_copy"));
         assert!(
+            p[0].message.contains("to agent-b: being fetched"),
+            "{}",
             p[0].message
-                .starts_with("amp-1 is on agent-a; agent-b also")
         );
-        let hint = p[0].hint.as_ref().unwrap();
-        assert!(
-            hint.contains("`orbd orb locate amp-1 --on agent-a`") && !hint.contains("delete"),
-            "{hint}"
-        );
+        assert!(p[0].hint.as_ref().unwrap().contains("--cancel"));
     }
 }

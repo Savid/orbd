@@ -428,7 +428,15 @@ impl Packer {
         let name = data_name(&self.scope, &self.task, &p.id);
         self.uploads.spawn(async move {
             let _slot = slot;
-            store.put(&name, p.buf.into()).await?;
+            // Read back while what was sent is still here to compare with: once a manifest
+            // names the pack, this may be the only copy of what is in it.
+            let sent = bytes::Bytes::from(p.buf);
+            store.put(&name, sent.clone()).await?;
+            let there = store.get_range(&name, 0..sent.len() as u64).await?;
+            ensure!(
+                there == sent,
+                "the store does not give {name} back as it was sent"
+            );
             crash_point!("put::after_pack");
             Ok(())
         });

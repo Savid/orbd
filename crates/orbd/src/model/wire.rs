@@ -372,8 +372,13 @@ impl From<&Command> for pb::Command {
         use pb::command::Action as A;
         let action = match &c.action {
             Action::Spawn => A::Spawn(pb::SpawnAction {}),
-            Action::Pause { publish_snapshot } => A::Pause(pb::PauseAction {
+            Action::Resume => A::Resume(pb::ResumeAction {}),
+            Action::Pause {
+                publish_snapshot,
+                keep_running,
+            } => A::Pause(pb::PauseAction {
                 project_snapshot_key: publish_snapshot.as_ref().map(|k| k.0.clone()),
+                keep_running: *keep_running,
             }),
             Action::Delete => A::Delete(pb::DeleteAction {}),
         };
@@ -394,8 +399,10 @@ impl TryFrom<&pb::Command> for Command {
         use pb::command::Action as A;
         let action = match &c.action {
             Some(A::Spawn(_)) => Action::Spawn,
+            Some(A::Resume(_)) => Action::Resume,
             Some(A::Pause(p)) => Action::Pause {
                 publish_snapshot: p.project_snapshot_key.clone().map(ProjectSnapshotKey),
+                keep_running: p.keep_running,
             },
             Some(A::Delete(_)) => Action::Delete,
             None => return err("unknown or missing command action"),
@@ -523,9 +530,11 @@ impl From<&CommandOutcome> for pb::CommandOutcome {
             Ok(ActionResult::Spawned {
                 start,
                 bootstrap_generation,
+                warning,
             }) => R::Spawned(pb::SpawnResult {
                 start: pb::StartKind::from(*start) as i32,
                 bootstrap_generation: *bootstrap_generation,
+                warning: warning.clone().unwrap_or_default(),
             }),
             Ok(ActionResult::Paused { checkpoint }) => R::Paused(pb::PauseResult {
                 checkpoint_generation: checkpoint.as_ref().map(|c| c.generation),
@@ -560,6 +569,7 @@ impl TryFrom<&pb::CommandOutcome> for CommandOutcome {
             Some(R::Spawned(s)) => Ok(ActionResult::Spawned {
                 start: start_kind(s.start)?,
                 bootstrap_generation: s.bootstrap_generation,
+                warning: (!s.warning.is_empty()).then(|| s.warning.clone()),
             }),
             Some(R::Paused(p)) => Ok(ActionResult::Paused {
                 checkpoint: p
@@ -595,146 +605,49 @@ impl TryFrom<&pb::CommandOutcome> for CommandOutcome {
     }
 }
 
-// --- moves ------------------------------------------------------------------
+// --- the store --------------------------------------------------------------
 
-impl From<MoveStepKind> for pb::MoveStep {
-    fn from(s: MoveStepKind) -> Self {
-        match s {
-            MoveStepKind::Check => Self::Check,
-            MoveStepKind::Fence => Self::Fence,
-            MoveStepKind::Export => Self::Export,
-            MoveStepKind::Import => Self::Import,
-            MoveStepKind::Activate => Self::Activate,
-            MoveStepKind::Release => Self::Release,
-            MoveStepKind::Discard => Self::Discard,
-            MoveStepKind::Unfence => Self::Unfence,
-            MoveStepKind::Query => Self::Query,
+fn source_pb(r: &RestoreSource) -> pb::RestoreSource {
+    let manifest = |m: &orbd_store::manifest::Ref| serde_json::to_string(m).expect("serializes");
+    pb::RestoreSource {
+        store: Some((&r.store).into()),
+        manifest: manifest(&r.manifest),
+        memory: r
+            .memory
+            .as_ref()
+            .map_or_else(String::new, |(m, _)| manifest(m)),
+        memory_key: r.memory.as_ref().map_or_else(Vec::new, |(_, k)| k.to_vec()),
+    }
+}
+
+impl From<&Fetch> for pb::Fetch {
+    fn from(f: &Fetch) -> Self {
+        Self {
+            id: f.id.to_string(),
+            from: Some(source_pb(&f.from)),
+            checkpoint_generation: f.checkpoint.as_ref().map(|c| c.generation),
+            next_checkpoint_generation: f.next_checkpoint,
+            bytes: f.bytes,
+            spare_bytes: f.spare,
         }
     }
 }
 
-fn move_step(v: i32) -> Result<MoveStepKind, WireError> {
-    Ok(match pb::MoveStep::try_from(v) {
-        Ok(pb::MoveStep::Check) => MoveStepKind::Check,
-        Ok(pb::MoveStep::Fence) => MoveStepKind::Fence,
-        Ok(pb::MoveStep::Export) => MoveStepKind::Export,
-        Ok(pb::MoveStep::Import) => MoveStepKind::Import,
-        Ok(pb::MoveStep::Activate) => MoveStepKind::Activate,
-        Ok(pb::MoveStep::Release) => MoveStepKind::Release,
-        Ok(pb::MoveStep::Discard) => MoveStepKind::Discard,
-        Ok(pb::MoveStep::Unfence) => MoveStepKind::Unfence,
-        Ok(pb::MoveStep::Query) => MoveStepKind::Query,
-        _ => return err(format!("move step {v}")),
-    })
-}
-
-fn move_id(s: &str) -> Result<MoveId, WireError> {
-    uuid(s, "move_id", MoveId)
-}
-
-/// `epoch`: the coordinator's, which agents check as for commands.
-pub fn move_order_pb(o: &MoveOrder, epoch: u64) -> Result<pb::MoveOrder, WireError> {
-    let mut m = pb::MoveOrder {
-        move_id: o.id.to_string(),
-        controller_epoch: epoch,
-        step: pb::MoveStep::from(o.step.kind()) as i32,
-        orb: o.definition.as_ref().map(TryInto::try_into).transpose()?,
-        orb_id: o.orb.to_string(),
-        ..Default::default()
-    };
-    match &o.step {
-        MoveStep::Check {
-            bytes,
-            spare,
-            memory,
-        } => (m.bytes, m.spare_bytes, m.memory) = (*bytes, *spare, *memory),
-        MoveStep::Fence {
-            generation,
-            checkpoint,
-            memory,
-            to,
-        } => {
-            m.peer = to.clone();
-            m.generation = *generation;
-            m.checkpoint_generation = checkpoint.as_ref().map(|c| c.generation);
-            m.memory = *memory;
-        }
-        MoveStep::Import(i) => {
-            m.generation = i.generation;
-            m.checkpoint_generation = i.checkpoint.as_ref().map(|c| c.generation);
-            m.next_checkpoint_generation = i.next_checkpoint;
-            m.bytes = i.bytes;
-            m.spare_bytes = i.spare;
-            m.peer = i.from.clone();
-            m.restore = i.restore.as_ref().map(|r| pb::RestoreSource {
-                store: Some((&r.store).into()),
-                manifest: serde_json::to_string(&r.manifest).expect("serializes"),
-            });
-        }
-        MoveStep::Release { leftover } => {
-            m.leftover = leftover.is_some();
-            m.peer = leftover.clone().unwrap_or_default();
-        }
-        MoveStep::Export
-        | MoveStep::Activate
-        | MoveStep::Discard
-        | MoveStep::Unfence
-        | MoveStep::Query => {}
-    }
-    Ok(m)
-}
-
-impl TryFrom<&pb::MoveOrder> for MoveOrder {
-    type Error = WireError;
-    fn try_from(m: &pb::MoveOrder) -> Result<Self, WireError> {
-        let checkpoint = m
+/// `generation`: of the order it is in.
+pub fn fetch(f: &pb::Fetch, generation: u64) -> Result<Fetch, WireError> {
+    let from = f.from.as_ref();
+    let from = from.ok_or_else(|| WireError("a fetch from nowhere".into()))?;
+    Ok(Fetch {
+        id: uuid(&f.id, "fetch id", FetchId)?,
+        generation,
+        checkpoint: f
             .checkpoint_generation
-            .map(|generation| SleepCheckpointRef { generation });
-        let kind = move_step(m.step)?;
-        let orb = orb_id(&m.orb_id)?;
-        let definition: Option<OrbDefinition> =
-            m.orb.as_ref().map(TryInto::try_into).transpose()?;
-        if definition.as_ref().is_some_and(|d| d.id != orb)
-            || kind.needs_definition() && definition.is_none()
-        {
-            return err("move order without its orb");
-        }
-        Ok(Self {
-            id: move_id(&m.move_id)?,
-            orb,
-            definition,
-            step: match kind {
-                MoveStepKind::Check => MoveStep::Check {
-                    bytes: m.bytes,
-                    spare: m.spare_bytes,
-                    memory: m.memory,
-                },
-                MoveStepKind::Fence => MoveStep::Fence {
-                    generation: m.generation,
-                    checkpoint,
-                    memory: m.memory,
-                    to: m.peer.clone(),
-                },
-                MoveStepKind::Export => MoveStep::Export,
-                MoveStepKind::Import => MoveStep::Import(Import {
-                    generation: m.generation,
-                    checkpoint,
-                    next_checkpoint: m.next_checkpoint_generation,
-                    bytes: m.bytes,
-                    spare: m.spare_bytes,
-                    from: m.peer.clone(),
-                    restore: m.restore.as_ref().map(restore_source).transpose()?,
-                }),
-                MoveStepKind::Activate => MoveStep::Activate,
-                MoveStepKind::Release => MoveStep::Release {
-                    leftover: m.leftover.then(|| m.peer.clone()),
-                },
-                MoveStepKind::Discard => MoveStep::Discard,
-                MoveStepKind::Unfence => MoveStep::Unfence,
-                MoveStepKind::Query => MoveStep::Query,
-            },
-        })
-    }
+            .map(|generation| SleepCheckpointRef { generation }),
+        next_checkpoint: f.next_checkpoint_generation,
+        bytes: f.bytes,
+        spare: f.spare_bytes,
+        from: Box::new(restore_source(from)?),
+    })
 }
 
 impl From<&StoreAccess> for pb::StoreAccess {
@@ -751,112 +664,30 @@ impl From<&StoreAccess> for pb::StoreAccess {
 pub fn store_access(k: Option<&pb::StoreAccess>) -> Result<StoreAccess, WireError> {
     let k = k.ok_or_else(|| WireError("no access to the store".into()))?;
     orbd_store::check_scope(&k.scope).map_err(|e| WireError(e.to_string()))?;
-    let key = <[u8; 32]>::try_from(k.key.as_slice())
-        .map_err(|_| WireError("a store key is 32 bytes".into()))?;
     Ok(StoreAccess {
         scope: k.scope.clone(),
-        key: key.into(),
+        key: store_key(&k.key)?,
         ca: k.ca.clone(),
         bytes_per_sec: k.bytes_per_sec,
     })
 }
 
 fn restore_source(r: &pb::RestoreSource) -> Result<RestoreSource, WireError> {
+    let manifest =
+        |m: &str| serde_json::from_str(m).map_err(|e| WireError(format!("manifest: {e}")));
     Ok(RestoreSource {
         store: store_access(r.store.as_ref())?,
-        manifest: serde_json::from_str(&r.manifest)
-            .map_err(|e| WireError(format!("manifest: {e}")))?,
-    })
-}
-
-const HOLDINGS: [(Holding, pb::MoveHolding); 9] = [
-    (Holding::Nothing, pb::MoveHolding::Nothing),
-    (Holding::Orb, pb::MoveHolding::Orb),
-    (Holding::Deleted, pb::MoveHolding::Deleted),
-    (Holding::Fenced, pb::MoveHolding::Fenced),
-    (Holding::Partial, pb::MoveHolding::Partial),
-    (Holding::Staged, pb::MoveHolding::Staged),
-    (Holding::Released, pb::MoveHolding::Released),
-    (Holding::Unclear, pb::MoveHolding::Unclear),
-    (Holding::NoDisk, pb::MoveHolding::NoDisk),
-];
-
-fn held_pb(h: &Held, orb: OrbId) -> pb::MoveHeld {
-    let holding = HOLDINGS.iter().find(|(a, _)| *a == h.holding);
-    pb::MoveHeld {
-        holding: holding.expect("listed").1 as i32,
-        move_id: h.move_id.map(|i| i.to_string()).unwrap_or_default(),
-        peer: h.peer.clone(),
-        observation: Some(pb::OrbObservation {
-            orb_id: orb.to_string(),
-            generation: h.generation,
-            state: h.state.as_ref().map(Into::into),
-        }),
-        took: h.took,
-        checked: h.checked,
-        last_used_unix_ms: h.last_used_ms,
-        dropped: h.dropped,
-    }
-}
-
-fn held(h: &pb::MoveHeld) -> Result<Held, WireError> {
-    let holding = HOLDINGS.iter().find(|(_, b)| *b as i32 == h.holding);
-    let seen = h.observation.as_ref();
-    Ok(Held {
-        holding: holding
-            .ok_or_else(|| WireError(format!("move holding {}", h.holding)))?
-            .0,
-        move_id: match h.move_id.as_str() {
-            "" => None,
-            id => Some(move_id(id)?),
+        manifest: manifest(&r.manifest)?,
+        memory: match r.memory.is_empty() {
+            true => None,
+            false => Some((manifest(&r.memory)?, store_key(&r.memory_key)?)),
         },
-        peer: h.peer.clone(),
-        generation: seen.map_or(0, |o| o.generation),
-        state: seen
-            .and_then(|o| o.state.as_ref())
-            .map(TryInto::try_into)
-            .transpose()?,
-        took: h.took,
-        checked: h.checked,
-        last_used_ms: h.last_used_unix_ms,
-        dropped: h.dropped,
     })
 }
 
-impl From<&MoveReport> for pb::MoveReport {
-    fn from(r: &MoveReport) -> Self {
-        let fenced = r.result.as_ref().copied().unwrap_or_default();
-        Self {
-            move_id: r.id.to_string(),
-            orb_id: r.orb.to_string(),
-            step: pb::MoveStep::from(r.step) as i32,
-            failure: r.result.as_ref().err().map(Into::into),
-            next_checkpoint_generation: fenced.next_checkpoint,
-            bytes: fenced.bytes,
-            unpacked_bytes: fenced.unpacked,
-            held: r.held.as_ref().map(|h| held_pb(h, r.orb)),
-        }
-    }
-}
-
-impl TryFrom<&pb::MoveReport> for MoveReport {
-    type Error = WireError;
-    fn try_from(r: &pb::MoveReport) -> Result<Self, WireError> {
-        Ok(Self {
-            id: move_id(&r.move_id)?,
-            orb: orb_id(&r.orb_id)?,
-            step: move_step(r.step)?,
-            result: match &r.failure {
-                Some(f) => Err(f.try_into()?),
-                None => Ok(Fenced {
-                    next_checkpoint: r.next_checkpoint_generation,
-                    bytes: r.bytes,
-                    unpacked: r.unpacked_bytes,
-                }),
-            },
-            held: r.held.as_ref().map(held).transpose()?,
-        })
-    }
+pub fn store_key(k: &[u8]) -> Result<orbd_store::crypto::Key, WireError> {
+    let k = <[u8; 32]>::try_from(k).map_err(|_| WireError("a store key is 32 bytes".into()))?;
+    Ok(k.into())
 }
 
 #[cfg(test)]

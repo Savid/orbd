@@ -23,7 +23,8 @@
 
 use super::api::{ApiError, Client, CreateSandbox, Sandbox};
 use crate::backend::{
-    BackendEvent, CommandDelivery, CommandSecrets, LogChunk, LogStream, OperationStatus,
+    BackendEvent, CommandDelivery, CommandSecrets, LogChunk, LogStream, ObservedOrb,
+    OperationStatus,
 };
 use crate::coordinator::db::Db;
 use crate::model::{
@@ -804,7 +805,13 @@ impl Executor {
             self.emit(BackendEvent::OrbsObserved {
                 asked_ms: Some(asked_ms),
                 location: parse(&location)?,
-                orbs: vec![(orb, generation as u64, state)],
+                orbs: vec![ObservedOrb {
+                    id: orb,
+                    generation: generation as u64,
+                    state,
+                    saved: false,
+                    copy: None,
+                }],
             });
         }
         Ok(())
@@ -1235,7 +1242,8 @@ impl Executor {
         let publish = matches!(
             r.command.action,
             Action::Pause {
-                publish_snapshot: Some(_)
+                publish_snapshot: Some(_),
+                ..
             }
         );
         let snapshot = if publish {
@@ -1247,6 +1255,11 @@ impl Executor {
         };
         let result = match &r.command.action {
             Action::Spawn => self.spawn(&r, &ctx).await,
+            // For orbs that move between agents: never sent here.
+            Action::Resume => Err(Stop::Failed(CommandFailure {
+                code: FailureCode::UnsupportedCapability,
+                message: "Boat orbs are woken by a spawn only".into(),
+            })),
             Action::Pause { .. } => self.pause(&r, &ctx).await,
             Action::Delete => self.delete(&r, &ctx).await,
         };
@@ -1576,6 +1589,7 @@ impl Executor {
             Ok(_) => Ok(ActionResult::Spawned {
                 start,
                 bootstrap_generation: r.command.generation,
+                warning: None,
             }),
             Err(message) => {
                 ctx.log(&message);

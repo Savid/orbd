@@ -39,8 +39,10 @@
 //! [`Egress`] allows them too); other private destinations are dropped (so no name can
 //! open them); the addresses the agent's DNS proxy resolved for the orb's allowlisted
 //! names (set `resolved<i>`, each with a timeout) accept on the policy's ports;
-//! everything else is dropped. Both ends go through `egress_accept` and `egress_drop`,
-//! which log restricted verdicts for the flow log. The proxy listens on [`DNS_PROXY`] on
+//! everything else is dropped, TCP packets that open no connection with a reset to the orb
+//! (`egress_reset`): it came here with the connection, or its policy changed. All ends go
+//! through `egress_accept`, `egress_drop` and `egress_reset`, which log restricted verdicts for
+//! the flow log. The proxy listens on [`DNS_PROXY`] on
 //! the agent's loopback, reachable (port 53) only from restricted orbs (set
 //! `egress_orbs`), at most [`DNS_RATE`] packets a second each; their namespace sends
 //! what the guest asks its gateway on port 53 there; the table `arp orbd` keeps the agent
@@ -129,7 +131,7 @@ impl NetAttachment {
         Ok(att)
     }
 
-    /// The attachment of an orb moved here from another host: its guest keeps the
+    /// The attachment of an orb that ran on another host: its guest keeps the
     /// addresses `from` gave it (a restored guest has them configured), on an index of
     /// this host. `from` is another host's word: anything [`tap`](Self::tap) could not
     /// have made is refused.
@@ -388,7 +390,7 @@ pub fn prepare_host(
     std::fs::write("/proc/sys/net/ipv4/ip_forward", "1")
         .map_err(|e| format!("enabling IPv4 forwarding: {e}"))?;
     ip(&["addr", "replace", &format!("{DNS_PROXY}/32"), "dev", "lo"])?;
-    nft(&host_table(egress, dns_servers, restricted))?;
+    load_table(&host_table(egress, dns_servers, restricted), nft)?;
     probe_forwarding_in_background(dns_servers);
     if let Err(e) = nft(&connections_table(limits.max_connections)) {
         tracing::warn!(
@@ -568,6 +570,9 @@ fn restricted_rules(index: u32, policy: &EgressPolicy, mark: u32, agent: &Egress
             }
         }
     }
+    // A connection from before the orb came here (or its policy changed): the orb hears
+    // that it is gone, or it would wait for minutes. Nothing leaves the host for it.
+    rules.push("tcp flags & (syn | rst) == 0x0 goto egress_reset".to_owned());
     rules.push("goto egress_drop".to_owned());
     rules
 }
@@ -799,6 +804,9 @@ table inet orbd {{
     }}
     chain egress_drop {{
 {log_drop}        drop
+    }}
+    chain egress_reset {{
+{log_drop}        {RESET}
     }}
 {restricted_chains}    chain input {{
         type filter hook input priority filter; policy accept;
@@ -1496,6 +1504,27 @@ fn ip(args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// What `egress_reset` does.
+const RESET: &str = "reject with tcp reset";
+
+/// Loads orbd's table. A kernel without `reject` (NFT_REJECT) gets one that drops instead, as
+/// strict: only the orb does not hear that a connection is gone. Whatever else is wrong with
+/// the table fails that one too.
+fn load_table(table: &str, mut nft: impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+    let Err(e) = nft(table) else {
+        return Ok(());
+    };
+    if nft(&table.replacen(RESET, "drop", 1)).is_err() {
+        return Err(e);
+    }
+    tracing::warn!(
+        error = %e,
+        "restricted orbs wait for connections that are gone (kernel without NFT_REJECT?): their \
+         packets are dropped, not answered with a reset"
+    );
+    Ok(())
+}
+
 /// Applies an nftables script atomically.
 fn nft(script: &str) -> Result<(), String> {
     use std::io::Write;
@@ -1854,6 +1883,7 @@ mod tests {
                  198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 } goto egress_drop comment \"private\"".to_owned(),
                 format!(r#"ip daddr @resolved70 tcp dport {{ 443, 8000-8100 }} {accept} comment "domains""#),
                 format!(r#"ip daddr @resolved70 udp dport {{ 443 }} {accept} comment "domains""#),
+                "tcp flags & (syn | rst) == 0x0 goto egress_reset".to_owned(),
                 "goto egress_drop".to_owned(),
             ]
         );
@@ -1865,6 +1895,7 @@ mod tests {
         ));
         assert_eq!(chain(&t, "egress_accept"), ["accept"]);
         assert_eq!(chain(&t, "egress_drop"), ["drop"]);
+        assert_eq!(chain(&t, "egress_reset"), ["reject with tcp reset"]);
         // Before the unrestricted decision; the rest as without restricted orbs.
         let plain = host_table(&e, &dns, &[]);
         assert_eq!(forward(&t), forward(&plain));
@@ -2760,5 +2791,154 @@ mod tests {
         let cfg = att.guest_config(&[]);
         assert_eq!(cfg.ipv4_cidr, "192.168.240.15/20");
         assert_eq!(cfg.ipv4_gateway, "192.168.240.2");
+    }
+
+    /// Without `reject` in the kernel the agent starts, and lets nothing more through.
+    #[test]
+    fn a_kernel_without_reject_drops() {
+        let p = policy(&[], &[], &["tcp:34.0.0.0/8"]);
+        let r = Restricted {
+            index: 70,
+            policy: &p,
+            mark: 1,
+            opened: &[],
+        };
+        let t = host_table(&egress(&[]), &[], &[r]);
+        let load = |refused: &str| {
+            let mut loaded = None;
+            let r = load_table(&t, |s| match s.contains(refused) {
+                true => Err(format!("no {refused}")),
+                false => {
+                    loaded = Some(s.to_owned());
+                    Ok(())
+                }
+            });
+            (r, loaded)
+        };
+        assert_eq!(load("nothing").1.unwrap(), t);
+        let (r, loaded) = load("reject");
+        assert_eq!(r, Ok(()));
+        let loaded = loaded.unwrap();
+        assert_eq!(chain(&loaded, "egress_reset"), ["drop"]);
+        for c in ["egress70", "egress_drop", "forward", "input"] {
+            assert_eq!(chain(&loaded, c), chain(&t, c));
+        }
+        // Another reason stops the start, and is the one that is said.
+        let (r, loaded) = load("masquerade");
+        assert_eq!((r, loaded), (Err("no masquerade".into()), None));
+    }
+
+    /// Real kernel: an orb hears that a connection is gone which its policy no longer lets
+    /// through, as after a move, whereas a new one is dropped as ever.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lost_connection_is_reset() {
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        if !crate::runtime::vm::in_own_netns("runtime::vm::net::tests::a_lost_connection_is_reset")
+        {
+            return;
+        }
+        let sh = |script: &str| {
+            let o = Command::new("sh").args(["-ec", script]).output().unwrap();
+            assert!(o.status.success(), "{script}: {o:?}");
+        };
+        let nft = |script: &str| {
+            let mut c = Command::new("nft")
+                .args(["-f", "-"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = c.stdin.take().unwrap();
+            stdin.write_all(script.as_bytes()).unwrap();
+            drop(stdin);
+            assert!(c.wait().unwrap().success(), "{script}");
+        };
+        // A thread in a network namespace of its own, once `setup` (given its id) has run here.
+        let elsewhere = |setup: &dyn Fn(i32), work: Box<dyn FnOnce() + Send>| {
+            let (tid_tx, tid_rx) = channel();
+            let (go_tx, go_rx) = channel::<()>();
+            let t = std::thread::spawn(move || {
+                // SAFETY: plain system calls; only this thread changes its namespace.
+                let tid = unsafe {
+                    assert_eq!(nix::libc::unshare(nix::libc::CLONE_NEWNET), 0);
+                    nix::libc::syscall(nix::libc::SYS_gettid) as i32
+                };
+                tid_tx.send(tid).unwrap();
+                go_rx.recv().unwrap();
+                work();
+            });
+            setup(tid_rx.recv().unwrap());
+            go_tx.send(()).unwrap();
+            t
+        };
+        let (host, veth) = transit(70);
+        let old = policy(&[], &[], &["tcp:35.0.0.0/8"]);
+        let new = policy(&[], &[], &["tcp:34.0.0.0/8"]);
+        let e = egress(&[]);
+        let with = |policy, mark| Restricted {
+            index: 70,
+            policy,
+            mark,
+            opened: &[],
+        };
+        nft(&host_table(&e, &[], &[with(&old, 1)]));
+        sh("echo 1 > /proc/sys/net/ipv4/ip_forward");
+        let (ready_tx, ready_rx) = channel();
+        elsewhere(
+            &|tid| {
+                sh(&format!(
+                    "ip link add s0 type veth peer name eth0 netns {tid}; ip link set s0 up; \
+                     ip addr add 35.0.0.1/24 dev s0; \
+                     nsenter -t {tid} -n sh -ec 'ip link set lo up; ip addr add 35.0.0.2/24 dev eth0; ip link set eth0 up'"
+                ));
+            },
+            Box::new(move || {
+                let l = TcpListener::bind("35.0.0.2:443").unwrap();
+                ready_tx.send(()).unwrap();
+                for c in l.incoming() {
+                    let (mut r, mut w) = {
+                        let c = c.unwrap();
+                        (c.try_clone().unwrap(), c)
+                    };
+                    let _ = std::io::copy(&mut r, &mut w);
+                }
+            }),
+        );
+        ready_rx.recv().unwrap();
+        let (open_tx, open_rx) = channel();
+        let (changed_tx, changed_rx) = channel::<()>();
+        let orb = elsewhere(
+            &|tid| {
+                sh(&format!(
+                    "ip link add orbd70 type veth peer name eth0 netns {tid}; ip addr add {host}/30 dev orbd70; \
+                     ip link set orbd70 up; \
+                     nsenter -t {tid} -n sh -ec 'ip addr add {veth}/30 dev eth0; ip link set eth0 up; ip route add default via {host}'"
+                ));
+            },
+            Box::new(move || {
+                let to = "35.0.0.2:443".parse().unwrap();
+                let mut c = TcpStream::connect_timeout(&to, Duration::from_secs(10)).unwrap();
+                c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut b = [0u8; 1];
+                c.write_all(b"a").unwrap();
+                c.read_exact(&mut b).unwrap();
+                open_tx.send(()).unwrap();
+                changed_rx.recv().unwrap();
+                c.write_all(b"b").unwrap();
+                let e = c.read_exact(&mut b).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::ConnectionReset, "{e}");
+                let e = TcpStream::connect_timeout(&to, Duration::from_millis(1500)).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::TimedOut, "{e}");
+            }),
+        );
+        open_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the connection");
+        nft(&restrict_script(&with(&new, 2), &e, false));
+        changed_tx.send(()).unwrap();
+        orb.join().unwrap();
     }
 }

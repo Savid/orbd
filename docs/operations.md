@@ -13,7 +13,8 @@ docker logs orbd-agent   # the agent, on its host
 ```
 
 If an orb does not wake, its host usually lacks memory: run `orbd orb pause <orb>` on one that you do not
-need. If the host lacks disk, move or delete sleeping orbs.
+need. With a [store](store.md), a sleeping orb goes to another host by itself. Without one, a host that
+lacks disk needs you to delete sleeping orbs.
 
 ## What survives what
 
@@ -22,16 +23,20 @@ need. If the host lacks disk, move or delete sleeping orbs.
 | Sleep, or `docker stop` of the agent | kept | kept |
 | Update with another Firecracker, QEMU or guest kernel | kept | lost once |
 | Crash or power cut | kept, except the last writes | lost |
-| Host lost, with a [store](store.md) | as of the last backup | lost |
-| Host lost, without a store | lost | lost |
-| Orb deleted, with a store | last backup, by `orbd orb restore --deleted` | lost |
-| Orb deleted, without a store | lost | lost |
+| Host lost, orb in the [store](store.md) | kept | kept on a [like host](store.md#keep-programs-across-hosts) |
+| Host lost, orb used since it was stored | as it was stored | same, if it woke less than a day ago |
+| Host lost, orb not in the store | lost | lost |
+| Coordinator lost without a copy, orb in the store | kept | lost |
+| Orb deleted, was in the store | for a day, by `orbd orb restore --deleted` | same |
+| Orb deleted, not in the store | lost | lost |
+| Store lost | lost, but for orbs that a host still has | same |
 
 Work that you pushed with Git is safe in every case.
 
 ## Bring a host back
 
-Start it. The agent connects by itself. Until then its orbs wait, and new ones go to other hosts.
+Start it. The agent connects by itself. Until then, orbs that only it has wait. All others go to other
+hosts.
 
 Before a host leaves your hands, [empty it](#empty-a-host). If it is already gone, run
 `orbd agent remove <host> --force`: its key works until then.
@@ -42,11 +47,12 @@ If its disk still works, start the agent on that disk in another machine. If not
 
 1. **Make sure that the host stays off.** An orb must never run twice.
 2. Run `orbd agent remove <host> --force`.
-3. With a [store](store.md), run `orbd orb restore <orb> --to host-2` for each orb that `orbd status`
-   names. If the orb was used after its backup, this is refused. `--lose-changes` accepts that loss.
-4. [Add the new host](setup.md#add-a-host) under a new name.
-
-Without a backup, the orbs are gone and their threads cannot go on. Start new threads.
+3. Orbs that slept in the [store](store.md) wake elsewhere by themselves. For each orb that `orbd status`
+   still names, run `orbd orb restore <orb>`. If it was used since it was stored, this is refused.
+   `--lose-changes` accepts that loss.
+4. If the store does not have it, run `orbd orb delete --force <orb>`. Its thread then starts over with an
+   empty orb.
+5. [Add the new host](setup.md#add-a-host) under a new name.
 
 ## Replace a lost coordinator
 
@@ -59,8 +65,9 @@ Running orbs go on without it. None starts, wakes or sleeps until it is back.
    `provider:`.
 3. If its address changed, start the agents with `-e ORBD_COORDINATOR_URL=<url>`, and list it in
    `extra_urls`.
-4. Once all agents are connected, follow `orbd status`. Then put `provider:` back and restart. **Not
-   earlier:** a message to an orb that is newer than the copy starts an empty one.
+4. Once all agents are connected, follow `orbd status`. With a store, wait until it no longer says that
+   orbs are not backed up. Then put `provider:` back and restart. **Not earlier:** a message to an orb
+   that is newer than the copy starts an empty one, or an old state of it.
 
 **Without a copy:**
 
@@ -70,8 +77,10 @@ Running orbs go on without it. None starts, wakes or sleeps until it is back.
 3. For each host, run `orbd join-token <host>` with its old name. Start its agent again with that token.
    It keeps its orbs.
 4. For each orb that `orbd status` calls unknown, run `orbd orb locate <orb> --on <host>`.
-5. With a store, run `orbd agent confirm-hosts` once all hosts are connected. Then, for orbs of dead
-   hosts: `orbd orb restore <orb> --to <host> --old-host-off --lose-changes`.
+   With `--all` instead of `<orb>`, it takes all that the host has.
+5. With a store, run `orbd agent confirm-hosts` once all hosts are connected. Then run
+   `orbd orb restore <orb>` for each orb that `orbd orb backups` lists and no host has. A refusal names
+   the option that accepts what would be lost.
 6. Put `provider:` back and restart the coordinator, for the same reason not earlier.
 
 Orbs at Boat are lost: delete their sandboxes there.
@@ -81,10 +90,11 @@ Orbs at Boat are lost: delete their sandboxes there.
 ```sh
 orbd orb pause <orb>                # only if it runs
 orbd orb move <orb> --to host-2
+orbd orb move <orb> --cancel        # it stays where it is
 ```
 
-If its programs would be lost on the other host, the move is refused. `--lose-processes` accepts that.
-Orbs with `/dev/kvm` and orbs on Macs cannot be moved.
+This needs a [store](store.md). If its programs would be lost on the other host, the move is refused.
+`--lose-processes` accepts that. Orbs with `/dev/kvm` and orbs on Macs cannot be moved.
 
 ## Reboot a host
 
@@ -96,10 +106,12 @@ are kept.
 Before it leaves for good, or before you wipe its disk:
 
 1. Run `orbd agent close host-1`: it gets no new orbs. `orbd agent open host-1` takes that back.
-2. Move each orb that it lists. If one cannot be moved, push its work, then run
+2. Run `orbd orb pause <orb>` for those that still run. With a [store](store.md), sleeping orbs are in it
+   a few minutes later.
+3. Without a store, and for orbs with `/dev/kvm`: push their work, then run
    `orbd orb delete --force <orb>`.
-3. Run `orbd agent remove host-1`, without `--force`. It refuses while an orb would be lost.
-4. Only then wipe the disk.
+4. Run `orbd agent remove host-1`, without `--force`. It refuses while an orb would be lost.
+5. Only then wipe the disk.
 
 ## Update orbd
 

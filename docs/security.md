@@ -82,6 +82,6 @@ thread. Give an orb only secrets that all its tools may see.
   `ORBD_IMAGE_ALLOW` and `ORBD_EGRESS_ALLOW`.
 - **The agent:** it needs no `--privileged`, but it is as powerful as root on its host. Docker's
   `userns-remap` does not work with it.
-- **Hosts:** each sees everything in the orbs that it runs. If you move an orb, the new host gets its
-  secrets. A pool is no security boundary, as each agent names its own.
+- **Hosts:** each sees everything in the orbs that it runs. If an orb wakes on another host, that one
+  gets its secrets. A pool is no security boundary, as each agent names its own.
 - **The store:** it sees names and sizes, but no contents. It can lose data.

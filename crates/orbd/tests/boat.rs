@@ -2,6 +2,8 @@
 //! fake Boat API, jobs run through `orbd dispatch`.
 
 mod common;
+#[path = "../../orbd-store/tests/s3/mod.rs"]
+mod s3;
 use common::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -695,6 +697,123 @@ fn new_orbs_spill_to_boat_only_when_the_agents_are_full() {
         "{status}"
     );
     assert_ok(&c.dispatch("spawn", "amp-3", &[]), "third spawn");
+    assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
+}
+
+/// Orbs on Boat stay there, and a backup store changes nothing for them: it gets nothing of
+/// them, nobody is told that something is missing, and they wake on Boat or not at all.
+#[test]
+fn a_store_changes_nothing_for_boat_orbs() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let store = rt.block_on(s3::S3::start());
+    let (fake, url) = FakeBoat::start();
+    let mut c = Cluster::new(&["agent-a"], 4);
+    let (key, secret) = (c.root().join("boat-key"), c.root().join("s3-secret"));
+    std::fs::write(&key, format!("{API_KEY}\n")).unwrap();
+    std::fs::write(&secret, "secret").unwrap();
+    let path = c.root().join("coordinator.yaml");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n  - id: boat-2vcpu-4gb\n    runtime: boat\n    \
+             resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 51 }}\n\
+             boat:\n  api_key_file: {}\n  capacity: {{ vcpus: 4, memory_mib: 8192 }}\n  \
+             auto_stop_secs: 7200\n  api_url: {url}\n\
+             backup:\n  endpoint: {}\n  bucket: bucket\n  region: us-east-1\n  \
+             access_key_id: id\n  secret_access_key_file: {}\n  after_secs: 1\n",
+            yaml.trim_end(),
+            key.display(),
+            store.url,
+            secret.display(),
+        ),
+    )
+    .unwrap();
+    c.start_all();
+    assert_ok(&c.admin(&["orb", "backups", "--use-bucket"]), "begin");
+    // One on the agent, which is backed up after the other could have been.
+    let own = std::mem::replace(&mut c.offering, "boat-2vcpu-4gb".into());
+    assert_ok(&c.dispatch("spawn", "amp-boat-1", &[]), "spawn on Boat");
+    assert_ok(&c.dispatch("pause", "amp-boat-1", &[]), "pause on Boat");
+    c.offering = own;
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on the agent");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause on the agent");
+    let id = c.orb_id("amp-1");
+    let disk = orbd::runtime::fake::payload_file(&c.root().join("agents/agent-a/state"), id);
+    std::fs::write(disk, vec![7; 1 << 20]).unwrap();
+    let orb = |amp: &str| {
+        let l = c.admin(&["orb", "list", "--json"]);
+        assert_ok(&l, "orb list");
+        let v: Value = serde_json::from_str(&l.stdout).unwrap();
+        let orbs = v["orbs"].as_array().unwrap();
+        orbs.iter()
+            .find(|o| o["amp_orb_id"] == amp)
+            .unwrap()
+            .clone()
+    };
+    wait_until(Duration::from_secs(60), "the agent's orb backed up", || {
+        orb("amp-1")["backup_current"] == true
+    });
+
+    let boat = orb("amp-boat-1");
+    assert!(boat["no_backup"].is_null(), "{boat}");
+    assert!(boat["backup_unix_ms"].is_null(), "{boat}");
+    let status = c.admin(&["status"]).stdout;
+    assert!(!status.contains("not backed up"), "{status}");
+    let scope = format!("records/orb-{}/", c.orb_id("amp-boat-1"));
+    assert!(store.names(&scope).is_empty());
+
+    for args in [
+        &["orb", "move", "amp-boat-1", "--to", "agent-a"][..],
+        &["orb", "move", "amp-boat-1", "--cancel"],
+        &["orb", "restore", "amp-boat-1", "--to", "agent-a"],
+        &["orb", "locate", "amp-boat-1", "--on", "agent-a"],
+    ] {
+        let j = c.admin(args);
+        assert_ne!(j.code, 0, "{args:?}: {}", j.stdout);
+        assert!(
+            j.stderr.contains("amp-boat-1 is on Boat, and stays there"),
+            "{args:?}: {}",
+            j.stderr
+        );
+    }
+
+    let calls = |end: &str| {
+        fake.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|c| c.ends_with(end))
+            .count()
+    };
+    assert_ok(&c.dispatch("spawn", "amp-boat-1", &[]), "wake on Boat");
+    assert_eq!(calls("/resume"), 1);
+    assert_eq!(c.fake_orbs("agent-a").len(), 1);
+
+    // Given up: the thread's next orb is one of the agent's, and is stored like any other. The
+    // store hears nothing of the old one, not even when it is dropped.
+    fake.lock().unwrap().refuse_deletes = true;
+    let give_up = ["orb", "delete", "--force", "--give-up", "amp-boat-1"];
+    assert_ok(&c.admin(&give_up), "give up");
+    assert_ok(&c.dispatch("spawn", "amp-boat-1", &[]), "a new orb");
+    let id = c.orb_id("amp-boat-1");
+    let disk = orbd::runtime::fake::payload_file(&c.root().join("agents/agent-a/state"), id);
+    std::fs::write(disk, vec![9; 1 << 20]).unwrap();
+    assert_ok(&c.dispatch("pause", "amp-boat-1", &[]), "pause");
+    wait_until(Duration::from_secs(60), "the new orb stored", || {
+        orb("amp-boat-1")["stored"] == true
+    });
+    let listed = |c: &Cluster| problem(&status_of(c), "orb_given_up").is_some();
+    assert!(listed(&c));
+    let drop = ["orb", "delete", "--drop-given-up", "amp-boat-1"];
+    assert_ok(&c.admin(&drop), "drop");
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    assert!(!listed(&c));
+    assert_ok(&c.dispatch("spawn", "amp-boat-1", &[]), "wake on the agent");
+    assert_eq!(c.orb_id("amp-boat-1"), id);
+    assert!(store.names(&scope).is_empty());
     assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
 }
 

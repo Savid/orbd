@@ -1520,7 +1520,7 @@ impl Runtime for QemuRuntime {
         &self,
         orb: &OrbDefinition,
         checkpoint_generation: u64,
-        _hold: bool,
+        _sleep: super::Sleep,
         ctx: &OpContext,
     ) -> Result<SleepCheckpointRef, RuntimeError> {
         let g = checkpoint_generation;

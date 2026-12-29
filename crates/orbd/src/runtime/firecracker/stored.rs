@@ -1,17 +1,16 @@
-//! Handing a stopped orb to another agent, and taking one (see `agent::moves`).
+//! An orb on its way to or from the store (`agent::backup`, `agent::copies`).
 //!
-//! An export is the orb's recipe and its files: the disk, or its archive as it is; the
-//! memory checkpoint it sleeps on, if the target can restore it; the egress policy it last
-//! launched with. Logs stay behind.
+//! An export is the orb's recipe and its files: the disk, the memory checkpoint it sleeps on,
+//! and the egress policy it last launched with. Logs stay behind.
 //!
-//! Host-local claims do not move: the target takes a network index and jail uid of its
+//! Host-local claims do not go along: another host takes a network index and jail uid of its
 //! own. What the guest sees does (addresses, MAC, machine), since a restored guest has it
-//! configured. A snapshot also names its disk and vsock by path, so memory moves only
-//! between hosts with the same state and run directories, besides the same Firecracker
+//! configured. A snapshot also names its disk and vsock by path, so memory is of use only
+//! on hosts with the same state and run directories, besides the same Firecracker
 //! and CPU (`restorable`), kernel and microcode: all of that is
 //! [`FirecrackerRuntime::restore_identity`].
 //!
-//! The target takes nothing the source says about the orb's shape on trust ([`check`]),
+//! A host takes nothing that comes with the orb about its shape on trust ([`check`]),
 //! nor what a snapshot opens on the host ([`FirecrackerRuntime::expected_vm`]). It does
 //! trust it with what the guest is: its disk, memory and CPU state.
 //!
@@ -24,20 +23,17 @@ use super::api::{Api, VmConfig};
 use super::{
     Checkpoints, DiskSource, FirecrackerRuntime, MANIFEST, NetAttachment, Observed, VmRecipe,
 };
-use crate::bundle::{Header, Source};
 use crate::model::{MIB, OrbDefinition, OrbId, RuntimeKind, SleepCheckpointRef};
 use crate::runtime::vm::fsutil::{
-    create_private_dir, fsync_dir, read_json, remove_via_trash, rename_durable, write_json_atomic,
+    create_private_dir, fsync_dir, rename_durable, write_json_atomic,
 };
-use crate::runtime::vm::{egress, io_err, jail, net};
-use crate::runtime::{ArchiveInfo, Export, RuntimeError};
+use crate::runtime::vm::{egress, io_err, net};
+use crate::runtime::{Export, Header, RuntimeError, Source};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const DISK: &str = "disk.raw";
-const ARCHIVE: &str = "disk.raw.zst";
-const ARCHIVE_META: &str = "archive.json";
-/// In a checkpoint's directory: it was saved by another agent.
+/// In a checkpoint's directory: it came from the store.
 pub(super) const IMPORTED: &str = "imported";
 const CHECKPOINT: [&str; 3] = ["memory", "vmstate", MANIFEST];
 /// JSON files and the VM state are small; larger ones are not what they say.
@@ -88,11 +84,8 @@ pub(super) fn check(
         return Err("the orb's recipe names a bad base".into());
     }
     let size = |name: &str| header.files.iter().find(|f| f.name == name).map(|f| f.size);
-    match (size(DISK), size(ARCHIVE), size(ARCHIVE_META)) {
-        (Some(d), None, None) if d == recipe.disk_bytes => {}
-        // zstd adds next to nothing to what it cannot shrink.
-        (None, Some(a), Some(m)) if m <= MAX_SMALL && a <= recipe.disk_bytes + 64 * MIB => {}
-        _ => return Err("the export has no disk, or a disk of another size".into()),
+    if size(DISK) != Some(recipe.disk_bytes) {
+        return Err("the export has no disk, or a disk of another size".into());
     }
     let memory = CHECKPOINT.map(size);
     match (checkpoint, memory) {
@@ -101,9 +94,7 @@ pub(super) fn check(
             if memory == recipe.memory_bytes && state <= MAX_SMALL && manifest <= MAX_SMALL => {}
         _ => return Err("the export's memory checkpoint is not the expected one".into()),
     }
-    let known = |n: &str| {
-        [DISK, ARCHIVE, ARCHIVE_META, egress::POLICY_FILE].contains(&n) || CHECKPOINT.contains(&n)
-    };
+    let known = |n: &str| [DISK, egress::POLICY_FILE].contains(&n) || CHECKPOINT.contains(&n);
     if header.files.iter().any(|f| !known(&f.name))
         || size(egress::POLICY_FILE).is_some_and(|s| s > MAX_SMALL)
     {
@@ -120,19 +111,6 @@ fn publish(staged: &Path, dest: &Path) -> Result<(), RuntimeError> {
         (true, true) => Err(RuntimeError::Other("the orb exists here already".into())),
         (false, false) => Err(RuntimeError::NotFound("nothing staged".into())),
     }
-}
-
-/// Whether the orb's directory `dir` holds its disk or its archive: one is always complete.
-pub(super) fn has_disk(dir: &Path) -> bool {
-    ["disk.raw", ARCHIVE]
-        .iter()
-        .any(|f| std::fs::symlink_metadata(dir.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
-}
-
-/// Removes an orb's directory for good. Ok only if no copy is left, in the trash neither.
-fn remove_copy(dir: &Path, trash: &Path, orb: OrbId) -> std::io::Result<()> {
-    remove_via_trash(dir, trash)?;
-    crate::runtime::vm::purge_trashed(trash, orb)
 }
 
 /// What of `vm` is not as orbd configures the VM of `recipe`, if anything.
@@ -180,14 +158,11 @@ impl FirecrackerRuntime {
         orb: OrbId,
         checkpoint: Option<&SleepCheckpointRef>,
     ) -> Result<Export, RuntimeError> {
-        // Of an archived disk, the archive moves; a restore of it under way would only
-        // race the reads.
-        self.cancel_restore(orb).await;
         let found = match self.reconcile(orb).await? {
             Observed::Stopped { checkpoint } => checkpoint,
             other => return Err(RuntimeError::Other(format!("the orb is {other}"))),
         };
-        let mut export = self.disk_files(orb, true)?;
+        let mut export = self.disk_files(orb)?;
         if let Some(cp) = checkpoint {
             if found != Some(cp.generation) {
                 return Err(RuntimeError::CheckpointIncompatible(format!(
@@ -206,28 +181,22 @@ impl FirecrackerRuntime {
         Ok(export)
     }
 
-    /// The export without memory; of an archive only if `archived`.
-    pub(super) fn disk_files(&self, orb: OrbId, archived: bool) -> Result<Export, RuntimeError> {
+    /// The export without memory.
+    fn disk_files(&self, orb: OrbId) -> Result<Export, RuntimeError> {
         let recipe = self.read_recipe(orb)?;
         let dir = self.orb_paths(orb).dir;
-        let mut files = Vec::new();
-        let mut add = |name: &str| {
-            files.push(Source {
-                name: name.into(),
-                path: dir.join(name),
-            })
-        };
-        if dir.join(DISK).is_file() {
-            add(DISK);
-        } else if archived && self.archive_info(orb).is_some() {
-            add(ARCHIVE);
-            add(ARCHIVE_META);
-        } else {
+        if !dir.join(DISK).is_file() {
             return Err(RuntimeError::NotFound("the orb has no disk".into()));
         }
+        let mut files = vec![DISK];
         if dir.join(egress::POLICY_FILE).is_file() {
-            add(egress::POLICY_FILE);
+            files.push(egress::POLICY_FILE);
         }
+        let files = files.into_iter().map(|name| Source {
+            name: name.into(),
+            path: dir.join(name),
+        });
+        let files = files.collect();
         Ok(Export {
             meta: serde_json::to_value(Meta { recipe })
                 .map_err(|e| RuntimeError::Other(e.to_string()))?,
@@ -236,7 +205,7 @@ impl FirecrackerRuntime {
     }
 
     /// [`crate::runtime::Runtime::stage_import`].
-    pub(super) async fn stage_moved(
+    pub(super) async fn stage(
         &self,
         orb: &OrbDefinition,
         checkpoint: Option<&SleepCheckpointRef>,
@@ -254,24 +223,7 @@ impl FirecrackerRuntime {
         }
         let take =
             |name: &str, to: &Path| std::fs::rename(from.join(name), to.join(name)).map_err(io_err);
-        if from.join(DISK).is_file() {
-            take(DISK, &to)?;
-        } else {
-            let mut info: ArchiveInfo = read_json(&from.join(ARCHIVE_META))
-                .map_err(io_err)?
-                .ok_or_else(|| RuntimeError::NotFound(ARCHIVE_META.into()))?;
-            let size = std::fs::metadata(from.join(ARCHIVE)).map_err(io_err)?.len();
-            if info.disk_bytes != recipe.disk_bytes || info.compressed_bytes != size {
-                return Err(RuntimeError::Other(
-                    "the orb's archive is not of its disk".into(),
-                ));
-            }
-            // How much room is kept for its restore here: what it says it fills of the disk
-            // is only the source's word.
-            info.allocated_bytes = info.disk_bytes;
-            take(ARCHIVE, &to)?;
-            write_json_atomic(&to.join(ARCHIVE_META), &info).map_err(io_err)?;
-        }
+        take(DISK, &to)?;
         let policy = from.join(egress::POLICY_FILE);
         let policy = match policy.is_file() {
             true => Some(std::fs::read(&policy).map_err(io_err)?),
@@ -318,35 +270,11 @@ impl FirecrackerRuntime {
     }
 
     /// [`crate::runtime::Runtime::publish_import`], the caller holding the orb's lock.
-    pub(super) fn publish_moved(&self, orb: OrbId, dir: &Path) -> Result<(), RuntimeError> {
+    pub(super) fn publish_staged(&self, orb: OrbId, dir: &Path) -> Result<(), RuntimeError> {
         publish(&dir.join("orb"), &self.orb_paths(orb).dir)
     }
 
-    /// [`crate::runtime::Runtime::discard_import`], the caller holding the orb's lock.
-    pub(super) async fn discard_moved(&self, orb: OrbId, placed: bool) -> Result<(), RuntimeError> {
-        let (state, dir, trash) = (
-            self.state_dir.clone(),
-            self.orb_paths(orb).dir,
-            self.trash(),
-        );
-        if !placed && dir.exists() {
-            // Not the import's, and the claims are its own.
-            return Ok(());
-        }
-        tokio::task::spawn_blocking(move || {
-            if placed {
-                remove_copy(&dir, &trash, orb)?;
-            }
-            net::release(orb, &state);
-            jail::release(&state, orb);
-            Ok(())
-        })
-        .await
-        .map_err(|e| RuntimeError::Other(e.to_string()))?
-        .map_err(io_err)
-    }
-
-    /// Whether the VM loaded from a checkpoint another agent saved is the one orbd would
+    /// Whether the VM loaded from a checkpoint that came from the store is the one orbd would
     /// have made, before it runs: a snapshot names the files and devices it opens.
     pub(super) async fn expected_vm(
         &self,
@@ -368,33 +296,14 @@ impl FirecrackerRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::bundle::FileEntry;
     use crate::model::*;
+    use crate::runtime::FileEntry;
 
     const DISK_BYTES: u64 = 1 << 30;
 
-    /// What is kept beside a disk is no orb.
-    #[test]
-    fn an_orb_without_its_disk_is_not_there() {
-        let d = tempfile::tempdir().unwrap();
-        assert!(!has_disk(&d.path().join("gone")));
-        for f in ["vm.json", "disk.raw.zst.tmp"] {
-            std::fs::write(d.path().join(f), b"x").unwrap();
-        }
-        assert!(!has_disk(d.path()));
-        for f in ["disk.raw", ARCHIVE] {
-            let f = d.path().join(f);
-            std::fs::write(&f, b"").unwrap();
-            assert!(!has_disk(d.path()), "empty");
-            std::fs::write(&f, b"x").unwrap();
-            assert!(has_disk(d.path()));
-            std::fs::remove_file(f).unwrap();
-        }
-    }
-
-    fn orb() -> OrbDefinition {
+    pub(in super::super) fn orb() -> OrbDefinition {
         let spec = OrbSpec {
             template: SpecTemplate {
                 target: ExecutionTarget::Fleet {
@@ -431,7 +340,7 @@ mod tests {
         }
     }
 
-    fn header(
+    pub(in super::super) fn header(
         orb: &OrbDefinition,
         edit: impl Fn(&mut serde_json::Value),
         files: &[(&str, u64)],
@@ -475,17 +384,13 @@ mod tests {
         let ok = |files: &[(&str, u64)], cp| check(&orb, cp, &header(&orb, |_| {}, files)).is_ok();
         assert!(ok(&[disk], None));
         assert!(ok(&[disk, ("egress.json", 9)], None));
-        assert!(ok(&[("disk.raw.zst", 5), ("archive.json", 9)], None));
         assert!(ok(&memory, Some(&cp)));
         assert!(!ok(&memory, None), "a checkpoint nobody expects");
         assert!(!ok(&[disk], Some(&cp)), "no checkpoint");
         assert!(!ok(&memory[..3], Some(&cp)), "part of a checkpoint");
         assert!(!ok(&[], None));
         assert!(!ok(&[("disk.raw", 5)], None), "another size");
-        assert!(!ok(&[disk, ("disk.raw.zst", 5), ("archive.json", 9)], None));
         assert!(!ok(&[disk, ("vm.json", 5)], None));
-        let bomb = [("disk.raw.zst", 2 * DISK_BYTES), ("archive.json", 9)];
-        assert!(!ok(&bomb, None), "an archive bigger than its disk");
         assert!(!ok(&[disk, ("consumed", 0)], None));
         assert!(!ok(&[disk, ("egress.json", u64::MAX / 4)], None));
 
@@ -519,7 +424,7 @@ mod tests {
         assert!(check(&orb, None, &other).is_err());
     }
 
-    /// The guest's addresses come from the source, but only ones orbd gives.
+    /// The guest's addresses come with the orb, but only ones orbd gives.
     #[test]
     fn foreign_network_attachments_are_refused() {
         let state = tempfile::tempdir().unwrap();
@@ -554,7 +459,7 @@ mod tests {
     #[test]
     fn a_staged_orb_is_published_once() {
         let d = tempfile::tempdir().unwrap();
-        let (staged, dest) = (d.path().join("moves/orb"), d.path().join("orbs/7"));
+        let (staged, dest) = (d.path().join("arriving/orb"), d.path().join("orbs/7"));
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         let nothing = publish(&staged, &dest).unwrap_err();
         assert!(matches!(nothing, RuntimeError::NotFound(_)), "{nothing}");
@@ -568,25 +473,6 @@ mod tests {
         std::fs::create_dir_all(&staged).unwrap();
         assert!(publish(&staged, &dest).is_err());
         assert_eq!(std::fs::read(dest.join("disk.raw")).unwrap(), b"disk");
-    }
-
-    /// A copy is gone only when nothing of it is left, an earlier try's trash included.
-    #[test]
-    fn a_copy_is_removed_from_the_trash_too() {
-        let d = tempfile::tempdir().unwrap();
-        let (orb, other) = (orb().id, OrbId(uuid::Uuid::from_u128(8)));
-        let trash = d.path().join("trash");
-        let dir = d.path().join("orbs").join(orb.to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        // Renamed there by a deletion that then failed.
-        let earlier = trash.join(format!("{orb}-0123"));
-        let others = trash.join(format!("{other}-0123"));
-        for t in [&earlier, &others] {
-            std::fs::create_dir_all(t).unwrap();
-        }
-        remove_copy(&dir, &trash, orb).unwrap();
-        assert!(!dir.exists() && !earlier.exists() && others.exists());
-        remove_copy(&dir, &trash, orb).unwrap();
     }
 
     /// A snapshot from elsewhere runs only as the VM orbd would have made.

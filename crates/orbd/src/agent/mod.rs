@@ -15,10 +15,8 @@
 //! * [`hold`]: sleeps held in RAM (`ORBD_SLEEP_HOLD_MINUTES`): their checkpoints are
 //!   written when the hold runs out, when an orb being admitted needs the memory, and on
 //!   a graceful stop.
-//! * [`archive`]: compresses the disks of orbs stopped and unused for
-//!   `ORBD_ARCHIVE_AFTER_HOURS`.
-//! * [`moves`]: hands stopped orbs to other agents and takes theirs, as the coordinator
-//!   orders.
+//! * [`backup`] sends orbs at rest to the store, and [`copies`] fetches them from there, as
+//!   the coordinator orders.
 //! * The egress flow log (`ORBD_FLOW_LOG`, [`crate::runtime::vm::flowlog`]) runs on a
 //!   thread of its own, naming orbs from the network index and this agent's records.
 //! * On a Linux VM agent, the DNS proxy of orbs with restricted egress
@@ -35,11 +33,12 @@
 //! `agent::pause::after_stop`, `agent::pause::after_snapshot`, `agent::delete::after_stop`,
 //! `agent::delete::after_delete` (each after a runtime side effect, before the terminal
 //! commit) and `agent::terminal_committed` (result durable, Completed not yet sent).
-//! The fake runtime adds `fake::<method>::after_effect`. [`moves`] lists its own.
+//! The fake runtime adds `fake::<method>::after_effect`. [`copies`] has `agent::copy::…`.
 
-mod archive;
+mod arrivals;
 pub(crate) mod backup;
 mod checkpoint_age;
+mod copies;
 pub(crate) mod db;
 mod detect;
 mod executor;
@@ -48,7 +47,6 @@ mod hold;
 mod identity;
 mod logs;
 mod maintenance;
-mod moves;
 mod objects;
 mod session;
 
@@ -86,21 +84,16 @@ pub(crate) struct Shared {
     /// accepted), running orbs checkpointed.
     pub draining: CancellationToken,
     pub reserved: Mutex<HashMap<OrbId, Resources>>,
+    /// Orbs that ran when the agent stopped, until the coordinator says whether they may run
+    /// again (see [`maintenance`]).
+    pub saved: Mutex<HashMap<OrbId, db::RestoreIntent>>,
     /// Orbs with a liveness check queued or running, so a slow `inspect` cannot pile
     /// checks up behind it.
     pub liveness_queued: Mutex<std::collections::HashSet<OrbId>>,
     /// Orbs with a write of their held sleep queued or running (see [`hold`]).
     pub flush_queued: Mutex<std::collections::HashSet<OrbId>>,
-    /// Archives running, by orb: a command for the orb cancels its archive (see
-    /// [`archive`]).
-    pub archiving: Mutex<HashMap<OrbId, CancellationToken>>,
     /// The backup running, if any: work for its orb cancels it (see [`backup`]).
     pub backing_up: Mutex<HashMap<OrbId, backup::Running>>,
-    /// Archives that failed or were not worth it, by orb: not tried again before then.
-    pub archive_backoff: Mutex<HashMap<OrbId, std::time::Instant>>,
-    /// The most an archived orb's restore needs beyond its archive (last measured):
-    /// kept free, so one archived orb can always be restored.
-    pub archive_restore_max: AtomicU64,
     /// Last measurement of the bytes allocated under the state directory.
     pub disk_allocated: AtomicU64,
     /// The same measurement per orb directory.
@@ -129,8 +122,10 @@ pub(crate) struct Shared {
     pub tasks: TaskTracker,
     /// The image pipeline, when VM runtimes use it (for garbage collection).
     pub images: Option<crate::image::ImageStore>,
-    /// Orbs being sent to or fetched from other agents.
-    pub transfers: moves::Transfers,
+    /// What is being fetched from the store writes.
+    pub arrivals: arrivals::Arrivals,
+    /// Copies being fetched.
+    pub fetching: copies::Fetching,
     /// Signalled after an orb was deleted: its base may now be unused.
     pub orb_deleted: tokio::sync::Notify,
     /// Project snapshots deleted since the last heartbeat, which tells the coordinator.
@@ -233,14 +228,11 @@ impl Shared {
         self.held_memory_bytes().saturating_add(pending)
     }
 
-    /// Disk committed but not written yet: what the holds have committed, restores and
-    /// imports of orbs running, and room for the largest archived orb's restore.
+    /// Disk committed but not written yet: what the holds have committed, and orbs that
+    /// are being fetched.
     pub(crate) fn disk_committed(&self) -> u64 {
-        let in_flight: u64 = self.runtimes.values().map(|r| r.disk_in_flight()).sum();
         self.holds_committed()
-            .saturating_add(in_flight)
-            .saturating_add(self.transfers.disk_in_flight())
-            .saturating_add(self.archive_restore_max.load(Ordering::Relaxed))
+            .saturating_add(self.arrivals.disk_in_flight())
     }
 
     /// Free disk less what is committed ([`disk_committed`](Self::disk_committed)).
@@ -344,11 +336,9 @@ pub(crate) fn disk_stats(config: &AgentConfig) -> (u64, u64) {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DiskUse {
     total: u64,
-    /// Per `orbs/<orb id>` directory, sorted by orb id: (orb id, bytes, checkpoint bytes,
-    /// disk archived). Blocks shared with another file (a reflinked disk) count in full.
-    orbs: Vec<(String, u64, u64, bool)>,
-    /// The most an archived orb's restore writes beyond its archive.
-    archive_restore_max: u64,
+    /// Per `orbs/<orb id>` directory, sorted by orb id: (orb id, bytes, checkpoint
+    /// bytes). Blocks shared with another file (a reflinked disk) count in full.
+    orbs: Vec<(String, u64, u64)>,
 }
 
 /// Bytes allocated under `dir`: every file's blocks (sparse disks and checkpoints count
@@ -400,28 +390,9 @@ fn measure(dir: &std::path::Path) -> DiskUse {
             }
         }
     }
-    let archive_restore_max = per_orb
-        .keys()
-        .filter_map(|o| {
-            let info: crate::runtime::ArchiveInfo =
-                serde_json::from_slice(&std::fs::read(orbs_dir.join(o).join("archive.json")).ok()?)
-                    .ok()?;
-            (!orbs_dir.join(o).join("disk.raw").exists())
-                .then(|| info.allocated_bytes.saturating_sub(info.compressed_bytes))
-        })
-        .max()
-        .unwrap_or(0);
     DiskUse {
         total,
-        archive_restore_max,
-        orbs: per_orb
-            .into_iter()
-            .map(|(o, (b, c))| {
-                let d = orbs_dir.join(&o);
-                let archived = !d.join("disk.raw").exists() && d.join("disk.raw.zst").is_file();
-                (o, b, c, archived)
-            })
-            .collect(),
+        orbs: per_orb.into_iter().map(|(o, (b, c))| (o, b, c)).collect(),
     }
 }
 
@@ -502,17 +473,23 @@ async fn measure_disk(sh: &Arc<Shared>) {
         .await
         .unwrap_or_default();
     sh.disk_allocated.store(used.total, Ordering::Relaxed);
-    sh.archive_restore_max
-        .store(used.archive_restore_max, Ordering::Relaxed);
+    // Asked after that: an orb is recorded before it has files.
+    let recorded = sh.db.call(|c| db::recorded_orbs(c)).await.ok();
+    let orbs = sh.config.agent.state_dir.join("orbs");
+    let no_record = |id: &str| {
+        crate::model::OrbId::parse(id).is_ok()
+            && recorded.as_ref().is_some_and(|r| !r.contains(id))
+            && orbs.join(id).exists()
+    };
     *sh.orb_disk.lock().unwrap() = used
         .orbs
         .into_iter()
         .map(
-            |(orb_id, allocated_bytes, checkpoint_bytes, archived)| pb::OrbDiskUsage {
+            |(orb_id, allocated_bytes, checkpoint_bytes)| pb::OrbDiskUsage {
+                no_record: no_record(&orb_id),
                 orb_id,
                 allocated_bytes,
                 checkpoint_bytes,
-                archived,
             },
         )
         .collect();
@@ -532,8 +509,8 @@ fn acquire_lock(path: &std::path::Path) -> anyhow::Result<nix::fcntl::Flock<std:
 }
 
 /// Removes what a crash or power cut in the middle of a write left behind: unfinished files
-/// of `write_atomic` in uids/ and net/, and the empty directories by which moves check that
-/// orbs/ takes a rename. Nothing refers to any of them.
+/// of `write_atomic` in uids/ and net/, and the empty directories by which fetches check
+/// that orbs/ takes a rename. Nothing refers to any of them.
 fn remove_leftovers(state_dir: &std::path::Path) {
     let named = |dir: &str, is: fn(&str) -> bool| {
         let all = std::fs::read_dir(state_dir.join(dir)).into_iter().flatten();
@@ -614,9 +591,6 @@ pub async fn run(
         None => crate::model::disk_reserve(disk_stats(&config).1),
     };
     tracing::info!(disk_reserve_gib = disk_reserve / GIB, "disk reserve");
-    if let Some(f) = config.runtime.firecracker.as_mut() {
-        f.disk_reserve = disk_reserve;
-    }
     let memory_reserve = match config.agent.capacity.memory_reserve_gib {
         Some(g) => g.saturating_mul(GIB),
         None => (4 * GIB).max(detect::mem_total().unwrap_or(0) / 10),
@@ -709,15 +683,13 @@ pub async fn run(
         shutdown: CancellationToken::new(),
         draining: CancellationToken::new(),
         reserved: Mutex::default(),
+        saved: Mutex::default(),
         liveness_queued: Mutex::default(),
         flush_queued: Mutex::default(),
         flush_backoff: Mutex::default(),
         hold_pending: Mutex::default(),
         save_rate: AtomicU64::new(0),
-        archiving: Mutex::default(),
         backing_up: Mutex::default(),
-        archive_backoff: Mutex::default(),
-        archive_restore_max: AtomicU64::new(0),
         disk_allocated: AtomicU64::new(0),
         orb_disk: Mutex::default(),
         disk_wake_releases: Mutex::default(),
@@ -730,7 +702,8 @@ pub async fn run(
         logs: Arc::new(logs::LogQueue::new(256)),
         tasks: TaskTracker::new(),
         images: image_store,
-        transfers: Default::default(),
+        arrivals: Default::default(),
+        fetching: Default::default(),
         orb_deleted: tokio::sync::Notify::new(),
         deleted_snapshots: Mutex::default(),
     });
@@ -741,14 +714,13 @@ pub async fn run(
     }
 
     empty_trash(shared.config.agent.state_dir.join("trash"));
-    moves::recover(&shared).await?;
-    // Ready (Hello) only after interrupted work is requeued and drained orbs restored.
+    copies::recover(&shared).await?;
+    // Ready (Hello) only after interrupted work is requeued.
     executor::recover(&shared).await?;
     tokio::spawn(executor::watch(shared.clone()));
     tokio::spawn(gc::run_loop(shared.clone()));
     tokio::spawn(checkpoint_age::run_loop(shared.clone()));
     tokio::spawn(hold::run_loop(shared.clone()));
-    tokio::spawn(archive::run_loop(shared.clone()));
     tokio::spawn(watch_orb_limits(shared.clone()));
     measure_disk(&shared).await;
     tokio::spawn({
@@ -884,20 +856,13 @@ mod tests {
         w("orbs/a/checkpoints/3/memory", 128 << 10);
         w("orbs/b/logs/console.log", 16 << 10);
         w("images/x/rootfs", 32 << 10);
-        w("orbs/c/disk.raw.zst", 4 << 10);
+        w("orbs/c/disk.raw", 4 << 10);
         std::fs::create_dir_all(dir.path().join("orbs/empty")).unwrap();
         let used = measure(dir.path());
-        let archived: Vec<&str> = used
-            .orbs
-            .iter()
-            .filter(|o| o.3)
-            .map(|o| o.0.as_str())
-            .collect();
-        assert_eq!(archived, ["c"], "an archive without its disk is archived");
         let orbs: HashMap<&str, (u64, u64)> = used
             .orbs
             .iter()
-            .map(|(o, b, c, _)| (o.as_str(), (*b, *c)))
+            .map(|(o, b, c)| (o.as_str(), (*b, *c)))
             .collect();
         assert_eq!(orbs.len(), 4, "{orbs:?}");
         assert_eq!(

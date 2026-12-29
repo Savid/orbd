@@ -15,105 +15,7 @@ pub struct Db {
 
 /// Bump on any schema change. There are no upgrade paths: a database with another
 /// version is refused, unchanged ([`crate::other_schema`]).
-const SCHEMA_VERSION: i64 = 2;
-
-/// Moves of orbs between agents (see `super::moves`). Added after version 2 without a new
-/// version, at every open: an older orbd opens the database too. It ignores moves, and
-/// still refuses to change an orb's location.
-///
-/// A location changes only together with the move that explains it: from its source to
-/// its target once `committed`, and back only if the target turned out not to have the
-/// orb (`aborting`).
-///
-/// `epochs`: the epoch of each start (see `super::epoch`), added in the same way.
-const MOVES: &str = r#"
-CREATE TABLE IF NOT EXISTS epochs (epoch INTEGER PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS moves (
-    id TEXT PRIMARY KEY,
-    orb_id TEXT NOT NULL REFERENCES orbs(id),
-    source_json TEXT NOT NULL,
-    target_json TEXT NOT NULL,
-    phase TEXT NOT NULL CHECK (phase IN
-        ('fencing', 'copying', 'committed', 'releasing', 'aborting')),
-    -- The orb's observation before the move, for the way back.
-    observation_json TEXT NOT NULL,
-    created_ms INTEGER NOT NULL,
-    -- The orb's last command at the commit: more since, and it was used at the target.
-    generation INTEGER
-);
--- Agents that take no new orbs (`orbd agent close`).
-CREATE TABLE IF NOT EXISTS closed_agents (
-    agent_id TEXT PRIMARY KEY,
-    since_ms INTEGER NOT NULL
-);
--- Moves whose source is the orb's backup (`coordinator::restore`): which record.
-CREATE TABLE IF NOT EXISTS restores (
-    move_id TEXT PRIMARY KEY REFERENCES moves(id) ON DELETE CASCADE,
-    manifest TEXT NOT NULL
-);
--- A copy of the records in the backup store (`backend::fleet::backup`), as they are there:
--- each orb's last whole one and what is newer. Of orbs that are not in `orbs`, too.
-CREATE TABLE IF NOT EXISTS backups (
-    name TEXT PRIMARY KEY,
-    orb_id TEXT NOT NULL,
-    amp_orb_id TEXT NOT NULL,
-    agent TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    complete INTEGER NOT NULL,
-    -- The orb's last command by then, and when it went to rest after it.
-    generation INTEGER NOT NULL,
-    rest_ms INTEGER NOT NULL,
-    used_bytes INTEGER NOT NULL,
-    sealed BLOB NOT NULL,
-    -- Of a whole one: since when the orb was used after it, by the store or an agent.
-    used_ms INTEGER,
-    -- When one of its objects was found missing or damaged, and when all of it was last read
-    -- and found right.
-    damaged_ms INTEGER,
-    checked_ms INTEGER,
-    -- The agent that restored the orb from it, and so has seen all of it.
-    restored_on TEXT,
-    -- The orb as it was (`OrbRecord`), to take it over from an agent that has it.
-    orb_json TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS backups_orb ON backups (orb_id, seq);
--- The newest statement in the store of where an orb is, numbered with its records: which
--- agent has it (NULL: it was deleted), and since when it was used after its last whole backup.
-CREATE TABLE IF NOT EXISTS places (
-    orb_id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    agent TEXT,
-    at_ms INTEGER NOT NULL,
-    used_ms INTEGER
-);
--- The store had a newer word of where these orbs are than this database (NULL: deleted).
-CREATE TABLE IF NOT EXISTS newer_places (orb_id TEXT PRIMARY KEY, agent TEXT);
--- The backups under way.
-CREATE TABLE IF NOT EXISTS backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);
--- Objects in the backup store that are missing or damaged: nothing is built on them.
-CREATE TABLE IF NOT EXISTS bad_objects (name TEXT PRIMARY KEY, found_ms INTEGER NOT NULL);
--- What this database calls itself in the backup store.
-CREATE TABLE IF NOT EXISTS backup_owner (id TEXT NOT NULL);
-CREATE UNIQUE INDEX IF NOT EXISTS one_move_per_orb ON moves (orb_id) WHERE phase <> 'releasing';
-DROP TRIGGER IF EXISTS orbs_identity_immutable;
-CREATE TRIGGER orbs_identity_immutable
-BEFORE UPDATE OF id, amp_endpoint, amp_orb_id, offering_id, spec_json, spec_digest
-ON orbs
-BEGIN
-    SELECT RAISE(ABORT, 'orb offering and spec are immutable');
-END;
-CREATE TRIGGER IF NOT EXISTS orbs_location_moves
-BEFORE UPDATE OF location_json ON orbs
-WHEN NOT EXISTS (SELECT 1 FROM moves m WHERE m.orb_id = OLD.id AND (
-    m.phase = 'committed' AND m.source_json = OLD.location_json
-        AND m.target_json = NEW.location_json
-    OR m.phase = 'aborting' AND m.target_json = OLD.location_json
-        AND m.source_json = NEW.location_json))
-BEGIN
-    SELECT RAISE(ABORT, 'orb location changes only by a move');
-END;
-"#;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (
@@ -139,16 +41,20 @@ CREATE TABLE orbs (
 );
 CREATE UNIQUE INDEX orbs_identity ON orbs (amp_endpoint, amp_orb_id) WHERE retired_ms IS NULL;
 CREATE TRIGGER orbs_identity_immutable
-BEFORE UPDATE OF id, amp_endpoint, amp_orb_id, offering_id, spec_json, spec_digest, location_json
+BEFORE UPDATE OF id, amp_endpoint, amp_orb_id, offering_id, spec_json, spec_digest
 ON orbs
 BEGIN
-    SELECT RAISE(ABORT, 'orb offering, spec and location are immutable');
+    SELECT RAISE(ABORT, 'orb offering and spec are immutable');
 END;
 
 CREATE TABLE commands (
     operation_id TEXT PRIMARY KEY,
     orb_id TEXT NOT NULL REFERENCES orbs(id),
     generation INTEGER NOT NULL,
+    -- Where it was sent: the orb may be elsewhere by now.
+    location_json TEXT NOT NULL,
+    -- The version of the orb it starts from, if that was in the store.
+    version TEXT,
     action_json TEXT NOT NULL,
     command_digest TEXT NOT NULL,
     fingerprint TEXT,
@@ -237,20 +143,121 @@ CREATE TABLE join_tokens (
     cert_der BLOB
 );
 CREATE INDEX join_tokens_agent ON join_tokens (agent_id);
+
+CREATE TABLE epochs (epoch INTEGER PRIMARY KEY);
+-- Agents that take no new orbs (`orbd agent close`).
+CREATE TABLE closed_agents (
+    agent_id TEXT PRIMARY KEY,
+    since_ms INTEGER NOT NULL
+);
+-- A copy of the records in the backup store (`backend::fleet::backup`), as they are there:
+-- each orb's last whole one and what is newer. Of orbs that are not in `orbs`, too.
+CREATE TABLE backups (
+    name TEXT PRIMARY KEY,
+    orb_id TEXT NOT NULL,
+    amp_orb_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    complete INTEGER NOT NULL,
+    -- The orb's last command by then, and when it went to rest after it.
+    generation INTEGER NOT NULL,
+    rest_ms INTEGER NOT NULL,
+    used_bytes INTEGER NOT NULL,
+    sealed BLOB NOT NULL,
+    -- Of a whole one: which version of the orb it is.
+    version TEXT,
+    -- Of a whole one: since when the orb was used after it, by the store or an agent.
+    used_ms INTEGER,
+    -- When one of its objects was found missing or damaged, and when all of it was last read
+    -- and found right.
+    damaged_ms INTEGER,
+    checked_ms INTEGER,
+    -- The agent that restored the orb from it, and so has seen all of it.
+    restored_on TEXT,
+    -- The pool of the agent that stored it, if that is known: the orb wakes in it.
+    pool TEXT,
+    -- The agent that an operator sent it to: it wakes there, if that can take it.
+    prefer TEXT,
+    -- And whether also if that loses its programs.
+    prefer_loses INTEGER NOT NULL DEFAULT 0,
+    -- The orb as it was (`OrbRecord`), to take it over from an agent that has it.
+    orb_json TEXT NOT NULL
+);
+CREATE INDEX backups_orb ON backups (orb_id, seq);
+-- The newest statement in the store of where an orb is, numbered with its records: on which
+-- agent, or in the store as which version, or neither: it was deleted.
+CREATE TABLE places (
+    orb_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    agent TEXT,
+    version TEXT,
+    -- The orb's last command by then.
+    generation INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    -- Since when it was used after its last whole backup, if it was.
+    used_ms INTEGER,
+    -- As it is in the store. NULL: whether it got there is not known, or it cannot be read.
+    sealed BLOB
+);
+-- Orbs whose place an operator chose while the store could not be told: it hears of that later,
+-- whatever it says now.
+CREATE TABLE overruled (orb_id TEXT PRIMARY KEY);
+-- Which hosts have a copy of which stored version of an orb, as they say.
+CREATE TABLE copies (
+    orb_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    version TEXT NOT NULL,
+    -- Since when, and whether it was fetched there.
+    since_ms INTEGER NOT NULL,
+    fetched INTEGER NOT NULL DEFAULT 0,
+    -- When the host was told to delete it.
+    told_ms INTEGER,
+    PRIMARY KEY (orb_id, agent)
+);
+-- Orbs that hosts fetch from the store: who may read which version of what.
+CREATE TABLE trips (
+    orb_id TEXT PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    agent TEXT NOT NULL,
+    version TEXT NOT NULL,
+    memory INTEGER NOT NULL
+);
+-- Orbs that an operator sends to an agent (`super::errand`).
+CREATE TABLE errands (
+    orb_id TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    ran INTEGER NOT NULL,
+    paused INTEGER NOT NULL,
+    woken INTEGER NOT NULL,
+    lose_processes INTEGER NOT NULL,
+    change_pool INTEGER NOT NULL,
+    began_ms INTEGER NOT NULL
+);
+-- The backups under way.
+CREATE TABLE backup_tasks (id TEXT PRIMARY KEY, sealed BLOB NOT NULL);
+-- Objects in the backup store that are missing or damaged: nothing is built on them.
+CREATE TABLE bad_objects (name TEXT PRIMARY KEY, found_ms INTEGER NOT NULL);
+-- What this database calls itself in the backup store.
+CREATE TABLE backup_owner (id TEXT NOT NULL);
+-- The memory of orbs asleep in the store, with its key: nowhere else. `backup`: the row in
+-- `backups` it belongs to, once it is there.
+CREATE TABLE memories (
+    task TEXT PRIMARY KEY,
+    orb_id TEXT NOT NULL,
+    backup TEXT,
+    sealed BLOB NOT NULL
+);
 "#;
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_and(path, SCHEMA, SCHEMA_VERSION, MOVES)
+        Self::open_with(path, SCHEMA, SCHEMA_VERSION, "")
     }
 
     /// Opens a database with its own schema (backend-private stores, e.g. Boat's).
-    pub(crate) fn open_with(path: &Path, schema: &str, version: i64, always: &str) -> Result<Self> {
-        Self::open_and(path, schema, version, always)
-    }
-
     /// `always`: run at every open, after the schema exists.
-    fn open_and(path: &Path, schema: &str, version: i64, always: &str) -> Result<Self> {
+    pub(crate) fn open_with(path: &Path, schema: &str, version: i64, always: &str) -> Result<Self> {
         let mut conn =
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -258,12 +265,7 @@ impl Db {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         migrate(&mut conn, path, schema, version)?;
-        let tx = conn.transaction()?;
-        tx.execute_batch(always)?;
-        if always == MOVES && tx.prepare("SELECT generation FROM moves").is_err() {
-            tx.execute_batch("ALTER TABLE moves ADD COLUMN generation INTEGER")?;
-        }
-        tx.commit()?;
+        conn.execute_batch(always)?;
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("orbd-db".into())
@@ -298,7 +300,6 @@ pub(crate) fn test_connection() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", "ON").unwrap();
     conn.execute_batch(SCHEMA).unwrap();
-    conn.execute_batch(MOVES).unwrap();
     conn
 }
 

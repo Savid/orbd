@@ -99,6 +99,24 @@ pub struct PlacementCandidate {
     pub pool: Option<PoolId>,
 }
 
+impl PlacementCandidate {
+    /// `bytes` of what its disk holds count as free.
+    pub fn gains(&mut self, bytes: u64) {
+        if let Some(d) = &mut self.disk {
+            d.free_bytes = d.free_bytes.saturating_add(bytes);
+            d.allocated_bytes = d.allocated_bytes.saturating_sub(bytes);
+        }
+    }
+}
+
+/// What a host is to do about its copy of an orb.
+pub enum CopyOrder<'a> {
+    /// Delete the one of this version.
+    Delete(&'a crate::model::OrbVersion),
+    /// Have one of this version, in place of any other.
+    Fetch(&'a crate::model::OrbVersion, &'a crate::model::Fetch),
+}
+
 /// Domain form of a delivery. `secrets` is secret-bearing: never logged.
 #[derive(Clone, Debug)]
 pub struct CommandDelivery {
@@ -108,6 +126,8 @@ pub struct CommandDelivery {
     pub orb: OrbDefinition,
     /// It was started before: its host is not to make a new disk for it.
     pub orb_exists: bool,
+    /// The version it is to start from, if it sleeps in the store.
+    pub version: Option<String>,
     pub location: Location,
     pub secrets: CommandSecrets,
 }
@@ -143,15 +163,25 @@ pub enum OperationStatus {
     Unknown,
 }
 
+/// What a host says of one orb it has.
+#[derive(Clone, Debug)]
+pub struct ObservedOrb {
+    pub id: crate::model::OrbId,
+    /// Of the last command for it that the host took.
+    pub generation: u64,
+    pub state: crate::model::OrbState,
+    /// It ran when its host stopped, and sleeps only for the host's restart: not asleep.
+    pub saved: bool,
+    /// It is only a copy, of this version. Known if the host was asked for all its orbs.
+    pub copy: Option<crate::model::OrbVersion>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ReconcilePage {
     pub operations: Vec<(CommandKey, OperationStatus)>,
-    pub orbs: Vec<(crate::model::OrbId, u64, crate::model::OrbState)>,
+    pub orbs: Vec<ObservedOrb>,
     /// What these orbs are, if all were asked for.
     pub definitions: Vec<crate::model::OrbDefinition>,
-    /// The host was shutting down when it answered: an orb it says sleeps may only be
-    /// saved, to run again once the host is back.
-    pub draining: bool,
     pub next_page_token: Option<String>,
 }
 
@@ -214,18 +244,27 @@ pub enum BackendEvent {
         location: Location,
         reply: tokio::sync::mpsc::UnboundedSender<OrbsSaid>,
     },
-    /// A host's answer to a [`MoveOrder`](crate::model::MoveOrder), or what it still
-    /// holds of a move as it connects.
-    Move {
+    /// A host is back and asks whether orbs that ran when it stopped may run again: each
+    /// with the generation it ran under. Asked again until it is told
+    /// ([`ComputeBackend::answer_saved`]).
+    Saved {
         location: Location,
-        report: crate::model::MoveReport,
+        orbs: Vec<(crate::model::OrbId, u64)>,
+    },
+    /// Which stored versions a host has copies of: all of them, or that of `only`.
+    Copies {
+        location: Location,
+        only: Option<crate::model::OrbId>,
+        copies: Vec<(crate::model::OrbId, crate::model::OrbVersion)>,
+        /// Why it could not fetch `only`.
+        failure: Option<crate::model::CommandFailure>,
     },
     /// Orb states observed outside any command (a VM that exited on its own). One that runs
     /// counts only with `asked_ms`: when its host was asked.
     OrbsObserved {
         asked_ms: Option<u64>,
         location: Location,
-        orbs: Vec<(crate::model::OrbId, u64, crate::model::OrbState)>,
+        orbs: Vec<ObservedOrb>,
     },
 }
 
@@ -235,8 +274,6 @@ pub struct OrbDiskUse {
     pub allocated_bytes: u64,
     /// The part held by memory checkpoints.
     pub checkpoint_bytes: u64,
-    /// The disk is archived (compressed until the orb's next wake).
-    pub archived: bool,
 }
 
 /// What waking one orb would free on its location's disk now, as the location last
@@ -281,21 +318,30 @@ pub struct OrbsSaid {
     pub listed: bool,
 }
 
-/// A host as a party to a move of an orb (see `coordinator::moves`).
+/// A host that an orb may be on, or go to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MoveHost {
+pub struct OrbHost {
     /// Removed for good: it will never answer, or run, anything again.
     pub removed: bool,
     pub connected: bool,
+    /// Since when it is not, if it was since this process started.
+    pub away: Option<std::time::Duration>,
     /// Whether it has the runtime asked about, as it said when it last connected; None if it
     /// has not since this process started.
     pub runs: Option<bool>,
-    /// Set if it said then that it can move orbs of that runtime.
-    pub support: Option<crate::model::MoveSupport>,
     /// The pool it is in; None if it has not connected since this process started.
     pub pool: Option<PoolId>,
-    /// It can restore backups of such orbs.
-    pub restores: bool,
+    /// How such orbs use the store there; None: they do not, as `refused` says.
+    pub store: Option<StoreHost>,
+    pub refused: String,
+}
+
+/// What a host has of what a stored orb needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreHost {
+    pub needs: crate::model::Needs,
+    /// See [`crate::model::StoreSupport::memory`].
+    pub memory: String,
 }
 
 /// A backend that is one place for orbs itself, without agents, as operators see it.
@@ -346,8 +392,8 @@ pub trait ComputeBackend: Send + Sync {
         key: CommandKey,
     ) -> Result<(), BackendError>;
 
-    /// Disk use of each orb at `location`, by orb id, as the location last reported it
-    /// (for operators). None when the backend does not measure it.
+    /// Disk use of each orb at `location`, by orb id, as the location last reported it.
+    /// None when the backend does not measure it, or the host has yet to say after it connected.
     fn orb_disk(
         &self,
         _location: &Location,
@@ -376,45 +422,44 @@ pub trait ComputeBackend: Send + Sync {
         None
     }
 
-    /// The host at `location` as a party to moves of orbs of `target`. None if there is no
-    /// such host, or the backend cannot move orbs.
-    fn move_host(&self, _location: &Location, _target: &ExecutionTarget) -> Option<MoveHost> {
+    /// The host at `location` for orbs of `target`. None if there is no such host, or orbs of
+    /// the backend cannot go from one to another.
+    fn orb_host(&self, _location: &Location, _target: &ExecutionTarget) -> Option<OrbHost> {
         None
     }
 
     /// All of them.
-    fn move_hosts(&self, _target: &ExecutionTarget) -> Vec<(Location, MoveHost)> {
+    fn orb_hosts(&self, _target: &ExecutionTarget) -> Vec<(Location, OrbHost)> {
         Vec::new()
     }
 
-    /// Sends one step of a move to a host. Like `submit`, no proof that it arrived; it
-    /// answers with [`BackendEvent::Move`].
-    fn move_order(
+    /// `location`'s disk as it last reported it, and the most that orbs may take of it.
+    fn disk(&self, _location: &Location) -> Option<(crate::model::DiskReport, u64)> {
+        None
+    }
+
+    /// Tells a host what to do about its copy of `orb`, unless it took a command for it later than
+    /// `generation`. It answers with [`BackendEvent::Copies`].
+    fn copy_order(
         &self,
         _location: &Location,
-        _order: crate::model::MoveOrder,
+        _orb: &crate::model::OrbDefinition,
+        _generation: u64,
+        _order: CopyOrder<'_>,
     ) -> Result<(), BackendError> {
-        Err(BackendError::Invalid("orbs cannot be moved here".into()))
+        Err(BackendError::Invalid("no copies of orbs here".into()))
     }
 
-    /// Lets the host at `from` send an orb to the one at `to`, for this move only, until
-    /// `close_transfer`.
-    fn open_transfer(
+    /// Answers [`BackendEvent::Saved`] for one orb: it may run again, or why it stays asleep.
+    fn answer_saved(
         &self,
-        _id: crate::model::MoveId,
-        _from: &Location,
-        _to: &Location,
+        _location: &Location,
+        _orb: crate::model::OrbId,
+        _generation: u64,
+        _answer: Result<(), String>,
     ) -> Result<(), BackendError> {
-        Err(BackendError::Invalid("orbs cannot be moved here".into()))
+        Err(BackendError::Invalid("this host never asks".into()))
     }
-
-    /// Bytes, and parts, an open transfer has passed on.
-    fn transfer_progress(&self, _id: crate::model::MoveId) -> (u64, u64) {
-        (0, 0)
-    }
-
-    /// Ends a transfer, finished or not. Idempotent.
-    fn close_transfer(&self, _id: crate::model::MoveId) {}
 
     /// What waking each orb at `location` would free on its disk, by orb id, as the
     /// location last reported it ([`WakeRelease`]). Empty when it reports none.

@@ -122,13 +122,23 @@ impl Admin for AdminService {
                     missing_start: s.missing_start,
                     pool: s.pool().map(|p| p.to_string()).unwrap_or_default(),
                     closed_since_unix_ms: s.closed.map_or(0, |c| c.since_ms),
+                    no_store: match &self.0.backups {
+                        Some(_) => s.no_store(),
+                        None => String::new(),
+                    },
+                    no_record: s.heartbeat.as_ref().map_or_else(Vec::new, |(hb, _)| {
+                        hb.orb_disk
+                            .iter()
+                            .filter(|o| o.no_record)
+                            .cloned()
+                            .collect()
+                    }),
                 }
             })
             .collect();
         Ok(Response::new(pb::ListAgentsResponse {
             agents,
             restored_unix_ms: st.restored.unwrap_or_default(),
-            checks_removal: true,
             orb_type_pools: self.0.orb_types.iter().map(|t| t.report(&st)).collect(),
             wakes_agents: self.0.wakes_agents,
         }))
@@ -345,30 +355,6 @@ pub async fn cli_remove(
     force: bool,
 ) -> anyhow::Result<Vec<String>> {
     let mut client = client(socket).await?;
-    // One that was not restarted since this binary was replaced removes at once.
-    let agents = client
-        .list_agents(pb::ListAgentsRequest {})
-        .await
-        .map_err(status)?
-        .into_inner();
-    let mut unchecked = Vec::new();
-    if !agents.checks_removal {
-        let orbs = crate::cli::orbs_client(socket)
-            .await?
-            .list_orbs(pb::ListOrbsRequest {})
-            .await
-            .map_err(status)?
-            .into_inner();
-        unchecked = unchecked_orbs(&orbs.orbs, agent_id);
-        if !unchecked.is_empty() && !force {
-            anyhow::bail!(
-                "{agent_id} was not removed: the coordinator runs an older orbd, and these orbs \
-                 would be lost with the agent:\n  {}\nRestart the coordinator, or pass --force \
-                 if the agent is dead for good",
-                unchecked.join("\n  ")
-            );
-        }
-    }
     let r = client
         .remove_agent(pb::RemoveAgentRequest {
             agent_id: agent_id.to_owned(),
@@ -377,32 +363,5 @@ pub async fn cli_remove(
         .await
         .map_err(status)?
         .into_inner();
-    Ok([unchecked, r.lost, r.moves].concat())
-}
-
-/// The orbs on `agent_id`, for a coordinator that does not look itself.
-fn unchecked_orbs(orbs: &[pb::OrbInfo], agent_id: &str) -> Vec<String> {
-    let on = orbs.iter().filter(|o| o.agent_id == agent_id);
-    on.map(|o| format!("{}: {}", o.amp_orb_id, o.state))
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_cli_looks_for_orbs_where_the_coordinator_does_not() {
-        let orb = |id: &str, on: &str| pb::OrbInfo {
-            amp_orb_id: id.into(),
-            agent_id: on.into(),
-            state: "asleep".into(),
-            ..Default::default()
-        };
-        let orbs = [orb("amp-1", "a"), orb("amp-2", "b")];
-        assert_eq!(unchecked_orbs(&orbs, "a"), ["amp-1: asleep"]);
-        assert!(unchecked_orbs(&orbs, "c").is_empty());
-        // As an older one answers.
-        assert!(!pb::ListAgentsResponse::default().checks_removal);
-    }
+    Ok([r.lost, r.moves].concat())
 }

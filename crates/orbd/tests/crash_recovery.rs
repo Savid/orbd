@@ -757,7 +757,11 @@ fn states(c: &Cluster) -> Vec<String> {
 /// What is booked on the agent: vCPUs.
 fn booked(c: &Cluster) -> i64 {
     db(c)
-        .query_row("SELECT sum(vcpus) FROM reservations", [], |r| r.get(0))
+        .query_row(
+            "SELECT coalesce(sum(vcpus), 0) FROM reservations",
+            [],
+            |r| r.get(0),
+        )
         .unwrap()
 }
 
@@ -824,10 +828,96 @@ fn a_restored_coordinator_does_not_take_saved_orbs_for_asleep() {
         "the next command is newer than any the agent took"
     );
     restart_drained(&mut c);
-    assert_eq!((states(&c), booked(&c)), (vec!["running".into(); 3], 6));
+    wait_until(Duration::from_secs(10), "all count as running", || {
+        (states(&c), booked(&c)) == (vec!["running".into(); 3], 6)
+    });
     for orb in orbs {
         assert_ok(&c.dispatch("pause", orb, &[]), orb);
         assert!(!c.fake_orb("agent-a", orb).running, "{orb} was paused");
+    }
+}
+
+/// One orb, saved by its agent, which has stopped.
+fn saved_orb() -> Cluster {
+    let mut c = Cluster::new(&["agent-a", "agent-b"], 2);
+    c.start_coordinator("");
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert!(
+        c.terminate_agent("agent-a", Duration::from_secs(20))
+            .success()
+    );
+    assert!(!c.fake_orb("agent-a", "amp-1").running);
+    c
+}
+
+/// An agent that is back starts no orb that ran before until the coordinator lets it, which
+/// may take a while.
+#[test]
+fn saved_orbs_wait_for_the_coordinator() {
+    let mut c = saved_orb();
+    c.kill_coordinator();
+    c.start_agent("agent-a", "");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!c.only_orb("agent-a").running, "nobody said so");
+    // Killed while it waits, it asks again.
+    c.kill_agent("agent-a");
+    c.start_agent("agent-a", "");
+    c.start_coordinator("");
+    c.wait_connected(1);
+    wait_until(Duration::from_secs(10), "the orb runs again", || {
+        c.fake_orb("agent-a", "amp-1").running
+    });
+    assert_eq!((states(&c), booked(&c)), (vec!["running".into()], 2));
+    let orb = c.fake_orb("agent-a", "amp-1");
+    assert_eq!(orb.counters.restores, 1, "with its processes");
+    assert_eq!(orb.bootstraps.len(), 1, "without a spawn");
+}
+
+/// An orb that lives on another host by now does not run a second time where it was.
+#[test]
+fn a_saved_orb_that_is_elsewhere_stays_asleep() {
+    let mut c = saved_orb();
+    c.kill_coordinator();
+    db(&c)
+        .execute_batch(
+            "UPDATE orbs SET location_json = replace(location_json, 'agent-a', 'agent-b');",
+        )
+        .unwrap();
+    c.start_coordinator("");
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+    let mut stays = || c.logs().contains("stays asleep") && c.agent_runs("agent-a");
+    wait_until(Duration::from_secs(10), "the agent is told", &mut stays);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!c.fake_orb("agent-a", "amp-1").running);
+    // Nor after another restart.
+    c.kill_agent("agent-a");
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!c.fake_orb("agent-a", "amp-1").running);
+}
+
+/// A command decides about an orb that waits for the coordinator's word.
+#[test]
+fn a_command_goes_before_the_word_on_a_saved_orb() {
+    for (op, runs) in [("pause", false), ("spawn", true), ("delete", false)] {
+        let mut c = saved_orb();
+        c.kill_coordinator();
+        c.start_coordinator("coordinator::saved_orb=return");
+        c.start_agent("agent-a", "");
+        c.wait_connected(1);
+        assert_ok(&c.dispatch(op, "amp-1", &[]), op);
+        // Answered from now on, but nothing is asked any more.
+        c.kill_coordinator();
+        c.start_coordinator("");
+        c.wait_connected(1);
+        std::thread::sleep(Duration::from_secs(2));
+        let on: Vec<_> = c.fake_orbs("agent-a").iter().map(|o| o.running).collect();
+        assert!(on.iter().all(|r| *r == runs), "{op}: {on:?}");
+        assert_eq!(booked(&c), if runs { 2 } else { 0 }, "{op}");
     }
 }
 
@@ -871,4 +961,142 @@ fn an_orb_recorded_asleep_that_runs_is_corrected() {
     }
     assert_eq!(booked(&c), 0);
     assert_ok(&c.dispatch("spawn", "amp-3", &[]), "there is room again");
+}
+
+/// Queues a job for `orb` that is not Amp's, as the coordinator itself does, which finds it at
+/// its next tick. It has `secs` seconds, and as many again to clean up.
+fn queue(c: &Cluster, orb: &str, action: &str, secs: i64) {
+    c.wait_connected(1);
+    let now = orbd::model::unix_ms_now() as i64;
+    let n = db(c)
+        .execute(
+            "INSERT INTO requests(invocation_id, offering_id, amp_endpoint, amp_orb_id,
+                action_json, status, start_ms, work_deadline_ms, cleanup_deadline_ms,
+                dispatch_deadline_ms)
+             SELECT ?1, offering_id, amp_endpoint, amp_orb_id, ?2, 'queued', ?3, ?3 + ?4,
+                ?3 + 2 * ?4, ?3 + 2 * ?4 + 1000
+             FROM orbs WHERE amp_orb_id = ?5",
+            rusqlite::params![
+                uuid::Uuid::new_v4().to_string(),
+                action,
+                now,
+                secs * 1000,
+                orb
+            ],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// The outcome of the `n`th command of a `kind`, once it has one.
+fn outcome(c: &Cluster, kind: &str, n: i64) -> String {
+    let mut outcome = None;
+    wait_until(Duration::from_secs(30), "the command to end", || {
+        outcome = db(c)
+            .query_row(
+                "SELECT outcome_json FROM commands
+                 WHERE json_extract(action_json, '$.kind') = ?1
+                 ORDER BY generation LIMIT 1 OFFSET ?2",
+                rusqlite::params![kind, n - 1],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten();
+        outcome.is_some()
+    });
+    outcome.unwrap()
+}
+
+const RESUME: &str = r#"{"kind":"resume"}"#;
+
+/// An orb can wake without a spawn from Amp: it goes on as it slept, with its clock and network
+/// set and no bootstrap, also if its agent dies in the middle of it.
+#[test]
+fn an_orb_wakes_without_a_spawn() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    for (n, points, crashes, warns) in [
+        (1, "", false, false),
+        (2, "agent::spawn::after_start=return", true, false),
+        (3, "fake::resync=return", false, true),
+    ] {
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        c.kill_agent("agent-a");
+        c.start_agent("agent-a", points);
+        let before = c.only_orb("agent-a");
+        queue(&c, "amp-1", RESUME, 15);
+        if crashes {
+            c.wait_agent_crash("agent-a", Duration::from_secs(10));
+            c.start_agent("agent-a", "");
+        }
+        let outcome = outcome(&c, "resume", n);
+        assert!(outcome.contains(r#""Ok""#), "{points}: {outcome}");
+        assert_eq!(outcome.contains("could not be set"), warns, "{outcome}");
+        let now = c.only_orb("agent-a");
+        assert!(now.running, "{points}");
+        assert_eq!(now.counters.restores, before.counters.restores + 1);
+        let resyncs = before.counters.resyncs + if warns { 0 } else { 1 };
+        assert_eq!(now.counters.resyncs, resyncs, "{points}");
+        assert_eq!(
+            now.bootstraps, before.bootstraps,
+            "{points}: Amp did nothing"
+        );
+        assert_eq!((states(&c), booked(&c)), (vec!["running".into()], 2));
+    }
+    // Amp finds it running.
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(c.only_orb("agent-a").bootstraps.len(), 2);
+}
+
+/// Without its memory only a spawn can start it, as a booted guest needs what that brings.
+#[test]
+fn an_orb_without_memory_waits_for_its_spawn() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.lose_checkpoints("agent-a", "amp-1");
+    queue(&c, "amp-1", RESUME, 15);
+    let outcome = outcome(&c, "resume", 1);
+    assert!(outcome.contains("boots on its next spawn"), "{outcome}");
+    assert!(!c.only_orb("agent-a").running);
+    assert_eq!(booked(&c), 0);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert!(c.only_orb("agent-a").running);
+}
+
+/// An orb that is put to sleep only to go on elsewhere never pays for it with its processes:
+/// if its memory cannot be saved, or not in time, or the save hears nothing until long after
+/// every deadline, it runs on, and the command ends only then.
+#[test]
+fn a_sleep_that_must_not_lose_processes_lets_the_orb_run_on() {
+    let mut c = Cluster::new(&["agent-a"], 2);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let before = c.only_orb("agent-a").counters;
+    let sleep = r#"{"kind":"pause","snapshot_id":null,"keep_running":true}"#;
+    for (n, points) in [
+        (1, "fake::checkpoint_and_stop=return"),
+        (2, "fake::checkpoint_and_stop::late=return"),
+        (3, "fake::checkpoint_and_stop::stuck=return(6000)"),
+    ] {
+        c.kill_agent("agent-a");
+        c.start_agent("agent-a", points);
+        queue(&c, "amp-1", sleep, 2);
+        let outcome = outcome(&c, "pause", n);
+        assert!(outcome.contains(r#""Err""#), "{points}: {outcome}");
+        let now = c.only_orb("agent-a");
+        assert!(now.running, "{points}: {outcome}");
+        assert_eq!(now.counters.cold_stops, before.cold_stops, "{points}");
+        assert_eq!((states(&c), booked(&c)), (vec!["running".into()], 2));
+    }
+    // One that works puts it to sleep as any other does.
+    c.kill_agent("agent-a");
+    c.start_agent("agent-a", "");
+    queue(&c, "amp-1", sleep, 15);
+    let outcome = outcome(&c, "pause", 4);
+    assert!(outcome.contains(r#""Ok""#), "{outcome}");
+    assert!(!c.only_orb("agent-a").running);
+    assert_eq!((states(&c), booked(&c)), (vec!["asleep".into()], 0));
 }

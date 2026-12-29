@@ -47,18 +47,20 @@ orb_types:
 # Prometheus metrics, without a password. Off by default. Example:
 #metrics_listen: 0.0.0.0:9464
 
-# Backups of sleeping orbs, see docs/store.md. Off by default. Example:
+# The object store that sleeping orbs go to, see docs/store.md. Off by default. Example:
 #backup:
 #  endpoint: http://192.0.2.20:8333   # as the coordinator and every host reach it
 #  bucket: orbs                       # exists already, and nothing else uses it
 #  region: us-east-1                  # the default
 #  access_key_id: orbd
 #  secret_access_key_file: /etc/orbd/tokens/s3
-#  key_file: /var/lib/orbd/backup.key # the default; without this file no backup can be read
+#  key_file: /var/lib/orbd/backup.key # the default; without this file nothing there can be read
 #  ca_file: /etc/orbd/s3-ca.pem       # for https with an authority of your own
-#  upload_mbit: 0                     # the most that one backup sends; 0: no limit
-#  download_mbit: 0                   # the most that one restore fetches; 0: no limit
-#  after_secs: 120                    # how long an orb sleeps before its backup
+#  upload_mbit: 0                     # the most that one orb sends; 0: no limit
+#  download_mbit: 0                   # the most that one orb fetches; 0: no limit
+#  after_secs: 120                    # how long an orb sleeps before it is stored
+#  keep_copy_secs: 3600               # how long its host keeps it after that, for a fast wake
+#  warn_gib: 0                        # `orbd status` warns above this size; 0: never
 
 # Orbs at boat.dev, see docs/boat.md. Off by default. Example:
 #boat:

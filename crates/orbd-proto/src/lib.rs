@@ -21,4 +21,4 @@ pub mod guest {
 
 /// Current `orbd.control.v1` protocol revision negotiated in `Hello`/`Welcome`.
 #[cfg(feature = "control")]
-pub const CONTROL_PROTOCOL_VERSION: u32 = 1;
+pub const CONTROL_PROTOCOL_VERSION: u32 = 2;

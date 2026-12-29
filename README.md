@@ -14,13 +14,12 @@ Amp is a coding agent, and an orb is the computer that one of its threads works 
     <source media="(prefers-color-scheme: dark)" srcset="assets/how-orbd-works-dark.svg">
     <img src="assets/how-orbd-works-light.svg" width="830" alt="orbd runs Amp orbs on your own machines. The coordinator puts a thread's orb on a host with room. A quiet orb sleeps in the optional object store, and a new message wakes it on any host with room. You can also move it to the host you choose.">
   </picture>
-  <br>
-  <sub>Still being built: today an orb wakes only on the host it started on. The object store holds backups.</sub>
 </p>
 
 - **Quiet orbs sleep** and free their memory. The next message wakes them, programs still running.
 - **Orbs are kept apart** from each other and from your home network. They do reach the internet.
-- **Several hosts act as one:** orbd picks one with room.
+- **Several hosts act as one:** orbd picks one with room. With an object store, sleeping orbs also wake on
+  any of them.
 
 > **Early.** Settings and on-disk formats may still change.
 

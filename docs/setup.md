@@ -52,7 +52,7 @@ They are environment variables, listed by `orbd agent --help`. Run
 Set `kvm: true` on an orb type. Start the agents that may run it with `-e ORBD_NESTED_KVM=true`.
 
 This [opens more of the host's kernel](security.md#keep-host-kernels-current) to orbs. These orbs stay
-on their host: they cannot be moved or backed up.
+on their host: they do not go to the [store](store.md) and cannot be moved.
 
 ## Steer orbs with pools
 

@@ -6,29 +6,34 @@
 //!   database with another one is refused, unchanged.
 //! * `store` — typed queries and the multi-statement transactions.
 //! * `core` — the single actor owning admission, queueing, delivery and results.
-//! * `moves` — moving a stopped orb from one agent to another; `strays`: orbs whose agents
-//!   say something else than this database.
-//! * `restore` — moves whose source is the orb's backup (`backend::fleet::backup`).
+//! * `hosts` — what is asked of the hosts of orbs.
+//! * `found` — orbs that agents have and this database does not know, or has elsewhere.
+//! * `errand` — orbs that an operator sends to an agent, through the store.
+//! * `restore` — which stored version of an orb counts, on an operator's word.
 //! * `service` — the tonic `Dispatch` service (validation only).
 //! * `orbs` — the tonic `Orbs` admin service and the `orbd orb` CLI.
 
+pub(crate) mod clock;
 mod core;
 pub(crate) mod db;
 pub(crate) mod epoch;
+mod errand;
 mod found;
+mod freeing;
+mod hosts;
 mod logs;
-mod moves;
 pub mod orbs;
+mod pull;
 pub(crate) mod removal;
 mod restore;
 mod service;
 pub(crate) mod store;
-mod strays;
+mod stored;
 mod types;
 mod wake;
 
-pub(crate) use moves::holding_move;
-pub(crate) use restore::restoring;
+pub(crate) use pull::trip;
+pub(crate) use stored::{add_copy, holders};
 
 use crate::backend::{BackendHandle, ComputeBackend};
 use crate::config::coordinator::CoordinatorConfig;

@@ -60,7 +60,7 @@ RUN printf 'Types: deb\nURIs: https://snapshot.debian.org/archive/debian/%s\nSui
         "$BACKPORTS_SNAPSHOT" >/etc/apt/sources.list.d/backports.sources \
     && retry() { for wait in 10 20 40 80 0; do "$@" && return; sleep "$wait"; done; return 1; } \
     && retry apt-get -o APT::Update::Error-Mode=any update \
-    && apt-get install -y --no-install-recommends e2fsprogs iproute2 nftables zstd \
+    && apt-get install -y --no-install-recommends e2fsprogs iproute2 nftables \
     && retry apt-get install -y --no-install-recommends -t trixie-backports \
         "qemu-system-x86=${QEMU_VERSION}" "qemu-utils=${QEMU_VERSION}" \
     && rm -rf /etc/apt/sources.list.d/backports.sources /var/lib/apt/lists/* \

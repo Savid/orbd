@@ -1,4 +1,4 @@
-//! Placement: one recorded backend location per orb, for life.
+//! Placement: where each orb is, as one recorded fact.
 
 use super::identity::{
     AgentId, AllocationId, BackendId, BackendScopeId, OfferingId, OrbId, OrbIdentity,
@@ -7,10 +7,14 @@ use super::spec::{OrbSpec, SpecDigest};
 use super::state::VersionedObservation;
 use serde::{Deserialize, Serialize};
 
-/// Where an orb lives. Committed (with its resource reservation) before anything is
-/// created, and never changed automatically afterwards — not when the agent is
-/// offline, not when the first execution fails, not when a disk is missing. Only a move
-/// (`coordinator::moves`), which brings the orb's disk along, changes it.
+/// Where an orb is. Committed (with its resource reservation) before anything is created.
+/// Whether it runs, sleeps or is stopped there is its observation; what is sent to or from
+/// the store is a task: neither is a place.
+///
+/// An orb is on its host until a version of it is recorded in the store, and from then on
+/// stored until a start is sent to a host, which names that version. Nothing else changes
+/// it: not that the agent is offline, that the first execution fails, or that a disk is
+/// missing. A database that was wrong is set right (`coordinator::found`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Location {
@@ -26,12 +30,38 @@ pub enum Location {
         scope: BackendScopeId,
         allocation_id: AllocationId,
     },
+    /// At rest in the store of the backend's agents, as this version. Agents may have copies
+    /// of it; none of them has the orb.
+    Stored {
+        backend_id: BackendId,
+        version: OrbVersion,
+    },
+}
+
+/// Names one state of an orb at rest: its files, after its command of one number.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OrbVersion(pub String);
+
+impl std::fmt::Display for OrbVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 impl Location {
     pub fn backend_id(&self) -> &BackendId {
         match self {
-            Self::Fleet { backend_id, .. } | Self::External { backend_id, .. } => backend_id,
+            Self::Fleet { backend_id, .. }
+            | Self::External { backend_id, .. }
+            | Self::Stored { backend_id, .. } => backend_id,
+        }
+    }
+
+    pub fn stored(&self) -> Option<&OrbVersion> {
+        match self {
+            Self::Stored { version, .. } => Some(version),
+            _ => None,
         }
     }
 }

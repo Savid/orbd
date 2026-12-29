@@ -24,17 +24,16 @@ pub(crate) mod backup;
 pub(crate) mod capabilities;
 mod registry;
 mod server;
-mod transfer;
 
 use super::{
     Availability, BackendError, BackendEvent, BackendHandle, CancelRequest, CapabilityError,
-    CommandDelivery, CommandSecrets, ComputeBackend, LogChunk, OperationStatus, PlacementCandidate,
-    PlacementRequest, ReconcilePage, ReconcileQuery,
+    CommandDelivery, CommandSecrets, ComputeBackend, LogChunk, ObservedOrb, OperationStatus,
+    PlacementCandidate, PlacementRequest, ReconcilePage, ReconcileQuery,
 };
 use crate::config::coordinator::{CoordinatorConfig, FLEET_BACKEND};
 use crate::coordinator::db::Db;
 use crate::coordinator::epoch;
-use crate::coordinator::removal::{self, Abilities, Ties};
+use crate::coordinator::removal::{self, Abilities, Shown, Ties};
 use crate::model::wire;
 use crate::model::{
     AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
@@ -77,8 +76,6 @@ struct Inner {
     state: Mutex<State>,
     control_tx: mpsc::UnboundedSender<BackendEvent>,
     log_tx: mpsc::Sender<BackendEvent>,
-    /// Contents of orbs on their way between two agents.
-    transfers: transfer::Transfers,
     orb_types: Vec<OrbType>,
     /// There is a command that wakes agents for new orbs.
     wakes_agents: bool,
@@ -86,14 +83,31 @@ struct Inner {
     shutdown: CancellationToken,
 }
 
+/// How orbs of a runtime use the store on the agent that said `r`, if they do.
+fn store_host(r: &pb::RuntimeInfo) -> Option<super::StoreHost> {
+    let s = r.store.as_ref().filter(|s| s.refused.is_empty())?;
+    Some(super::StoreHost {
+        needs: crate::model::Needs {
+            arch: wire::arch(r.arch).ok()?,
+            runtime: wire::runtime_kind(r.kind).ok()?,
+            disks: s.disks.clone(),
+        },
+        memory: s.memory.clone(),
+    })
+}
+
 /// How long the core may take to say what agents have.
 const CORE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the store may take to show all orbs of which an agent has a copy, and if the agent is
+/// removed whatever it says.
+const SHOW: Duration = Duration::from_secs(120);
+const SHOW_FORCED: Duration = Duration::from_secs(15);
 
 /// Whether the agent at `at` was removed for good, by the database.
 pub(crate) fn is_removed(c: &rusqlite::Connection, at: &Location) -> anyhow::Result<bool> {
     match at {
         Location::Fleet { agent_id, .. } => registry::is_removed(c, agent_id.as_str()),
-        Location::External { .. } => Ok(false),
+        Location::External { .. } | Location::Stored { .. } => Ok(false),
     }
 }
 
@@ -129,14 +143,30 @@ struct AgentSlot {
     renewed: Option<Instant>,
 }
 
+impl AgentSlot {
+    /// Why none of its orbs use the store; empty if some do, or it has not said.
+    fn no_store(&self) -> String {
+        let runtimes = self.hello.as_ref().map_or(&[][..], |h| &h.runtimes);
+        if runtimes.iter().any(|r| store_host(r).is_some()) {
+            return String::new();
+        }
+        let mut why: Vec<&str> = runtimes
+            .iter()
+            .filter_map(|r| Some(r.store.as_ref()?.refused.as_str()))
+            .collect();
+        why.dedup();
+        why.join("; ")
+    }
+}
+
 struct Session {
     id: Uuid,
+    opened: Instant,
     /// Announced by heartbeat; a new session (agent restart) starts not draining.
     draining: bool,
     tx: mpsc::UnboundedSender<pb::CoordinatorEvent>,
     cancel: CancellationToken,
-    /// Answered with whether the agent was draining by then.
-    pending_reconcile: HashMap<String, oneshot::Sender<(pb::ReconcileResponse, bool)>>,
+    pending_reconcile: HashMap<String, oneshot::Sender<pb::ReconcileResponse>>,
 }
 
 impl AgentSlot {
@@ -272,7 +302,6 @@ impl FleetBackend {
             state: Mutex::new(state),
             control_tx,
             log_tx,
-            transfers: Default::default(),
             orb_types: OrbType::all(config)?,
             wakes_agents: config.wake.is_some(),
             backups,
@@ -393,6 +422,7 @@ impl Inner {
         });
         slot.session = Some(Session {
             id,
+            opened: Instant::now(),
             draining: false,
             tx,
             cancel: cancel.clone(),
@@ -467,6 +497,9 @@ impl Inner {
         let (id, at) = (agent.as_str().to_owned(), self.location(agent));
         let mut can = self.all_abilities(agent).await;
         can.forced = force;
+        can.shown = self
+            .show(agent, if force { SHOW_FORCED } else { SHOW })
+            .await?;
         let done = self
             .db
             .call(move |c| registry::remove(c, &id, &at, &can, force))
@@ -503,6 +536,29 @@ impl Inner {
         can
     }
 
+    /// Has the store show each orb of which `agent` has a copy: only then nothing is lost with
+    /// that.
+    async fn show(&self, agent: &AgentId, within: Duration) -> anyhow::Result<Vec<Shown>> {
+        let id = agent.as_str().to_owned();
+        let orbs = self.db.call(move |c| removal::with_copy(c, &id)).await?;
+        let until = tokio::time::Instant::now() + within;
+        let store = self.backups.as_ref();
+        let all = futures::stream::iter(orbs).map(|orb| async move {
+            let whole = async {
+                match store {
+                    None => anyhow::bail!("no store is configured"),
+                    Some(b) => b.prove(&self.db, &orb).await,
+                }
+            };
+            let whole = match tokio::time::timeout_at(until, whole).await {
+                Ok(r) => r.map_err(|e| format!("{e:#}")),
+                Err(_) => Err("the store did not answer in time".into()),
+            };
+            Shown { orb, whole }
+        });
+        Ok(all.buffer_unordered(8).collect().await)
+    }
+
     /// Closes `agent` to new orbs, and says what ties orbs to it, those included that were just
     /// placed there or on their way. None: there is no such agent.
     async fn close(
@@ -523,7 +579,8 @@ impl Inner {
             return Ok(None);
         };
         tracing::info!(%agent, "agent closed: it gets no new orbs");
-        let (can, at) = (self.all_abilities(agent).await, self.location(agent));
+        let (mut can, at) = (self.all_abilities(agent).await, self.location(agent));
+        can.shown = self.show(agent, SHOW).await?;
         let ties = self.db.call(move |c| removal::ties(c, &at, &can, false));
         let ties = ties.await?;
         Ok(Some((closed, ties)))
@@ -593,14 +650,20 @@ impl Inner {
             .and_then(|s| s.hello.as_ref())
             .map(|h| h.runtimes.as_slice())
             .unwrap_or_default();
+        let store = self.backups.is_some();
         Abilities {
             forced: false,
+            stays: match store {
+                true => "its agent does without the store",
+                false => "orbs move only through the store, and the coordinator has none",
+            },
             said: Vec::new(),
+            shown: Vec::new(),
             unknown: unknown.map(str::to_owned),
             connected: slot.is_some_and(|s| s.session.is_some()),
             moves: runtimes
                 .iter()
-                .filter(|r| r.moves.is_some())
+                .filter(|r| store && store_host(r).is_some())
                 .map(|r| r.kind)
                 .collect(),
         }
@@ -778,10 +841,38 @@ impl Inner {
                     _ => return Err(wire::WireError(format!("cancel status {}", c.status))),
                 }
             }
-            E::Move(r) => self.emit(BackendEvent::Move {
-                location: self.location(agent),
-                report: (&r).try_into()?,
-            }),
+            E::Saved(s) => {
+                let orb = |o: &pb::SavedOrb| Ok((wire::orb_id(&o.orb_id)?, o.generation));
+                self.emit(BackendEvent::Saved {
+                    location: self.location(agent),
+                    orbs: s
+                        .orbs
+                        .iter()
+                        .map(orb)
+                        .collect::<Result<_, wire::WireError>>()?,
+                });
+            }
+            E::Copies(c) => {
+                let copy = |p: &pb::Copy| {
+                    Ok((
+                        wire::orb_id(&p.orb_id)?,
+                        crate::model::OrbVersion(p.version.clone()),
+                    ))
+                };
+                self.emit(BackendEvent::Copies {
+                    location: self.location(agent),
+                    only: match c.orb_id.as_str() {
+                        "" => None,
+                        o => Some(wire::orb_id(o)?),
+                    },
+                    copies: c
+                        .copies
+                        .iter()
+                        .map(copy)
+                        .collect::<Result<_, wire::WireError>>()?,
+                    failure: c.failure.as_ref().map(TryInto::try_into).transpose()?,
+                });
+            }
             // Unsolicited: an orb the agent saw stop outside any command.
             E::Reconcile(r) if r.correlation_id.is_empty() => {
                 self.emit(BackendEvent::OrbsObserved {
@@ -795,13 +886,10 @@ impl Inner {
                     .agents
                     .get_mut(agent)
                     .and_then(|s| s.session.as_mut())
-                    .and_then(|s| {
-                        let w = s.pending_reconcile.remove(&r.correlation_id)?;
-                        Some((w, s.draining))
-                    });
+                    .and_then(|s| s.pending_reconcile.remove(&r.correlation_id));
                 match waiter {
-                    Some((w, draining)) => {
-                        let _ = w.send((r, draining));
+                    Some(w) => {
+                        let _ = w.send(r);
                     }
                     None => tracing::debug!(%agent, "reconcile response with no waiter"),
                 }
@@ -832,7 +920,8 @@ fn event_type(ev: &pb::agent_event::Event) -> &'static str {
         E::Completed(_) => "completed",
         E::CancelResult(_) => "cancel_result",
         E::Reconcile(_) => "reconcile",
-        E::Move(_) => "move",
+        E::Saved(_) => "saved",
+        E::Copies(_) => "copies",
     }
 }
 
@@ -955,6 +1044,7 @@ impl ComputeBackend for FleetBackend {
         };
         let msg = pb::CommandDelivery {
             orb_exists: delivery.orb_exists,
+            version: delivery.version.clone().unwrap_or_default(),
             command: Some((&delivery.command).into()),
             controller_epoch: delivery.controller_epoch,
             orb: Some((&delivery.orb).try_into().map_err(to_bytes_err)?),
@@ -1015,7 +1105,7 @@ impl ComputeBackend for FleetBackend {
                 .map_err(|_| BackendError::Unavailable(format!("agent {agent} session closed")))?;
             session.pending_reconcile.insert(correlation_id.clone(), tx);
         }
-        let (resp, draining) = match tokio::time::timeout(RECONCILE_TIMEOUT, rx).await {
+        let resp = match tokio::time::timeout(RECONCILE_TIMEOUT, rx).await {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => {
                 return Err(BackendError::Unavailable(format!(
@@ -1037,10 +1127,7 @@ impl ComputeBackend for FleetBackend {
                 )));
             }
         };
-        let mut page =
-            page_from_wire(resp).map_err(|e| BackendError::Other(format!("agent {agent}: {e}")))?;
-        page.draining = draining;
-        Ok(page)
+        page_from_wire(resp).map_err(|e| BackendError::Other(format!("agent {agent}: {e}")))
     }
 
     async fn acknowledge_completion(
@@ -1068,7 +1155,11 @@ impl ComputeBackend for FleetBackend {
     ) -> Option<HashMap<crate::model::OrbId, super::OrbDiskUse>> {
         let agent = self.inner.agent_of(location).ok()?;
         let st = self.inner.lock();
-        let (hb, _) = st.agents.get(&agent)?.heartbeat.as_ref()?;
+        let slot = st.agents.get(&agent)?;
+        let (hb, at) = slot.heartbeat.as_ref()?;
+        if slot.session.as_ref().is_some_and(|s| *at < s.opened) {
+            return None;
+        }
         Some(
             hb.orb_disk
                 .iter()
@@ -1079,7 +1170,6 @@ impl ComputeBackend for FleetBackend {
                         super::OrbDiskUse {
                             allocated_bytes: u.allocated_bytes,
                             checkpoint_bytes: u.checkpoint_bytes,
-                            archived: u.archived,
                         },
                     ))
                 })
@@ -1110,7 +1200,7 @@ impl ComputeBackend for FleetBackend {
         self.inner.lock().agents.get(&agent)?.pool()
     }
 
-    fn move_host(&self, location: &Location, target: &ExecutionTarget) -> Option<super::MoveHost> {
+    fn orb_host(&self, location: &Location, target: &ExecutionTarget) -> Option<super::OrbHost> {
         let ExecutionTarget::Fleet { runtime } = target else {
             return None;
         };
@@ -1120,72 +1210,91 @@ impl ComputeBackend for FleetBackend {
         let slot = st.agents.get(&agent)?;
         let hello = slot.hello.as_ref();
         let runtime = hello.and_then(|h| h.runtimes.iter().find(|r| r.kind == kind));
-        Some(super::MoveHost {
+        Some(super::OrbHost {
             removed: slot.removed,
             connected: slot.session.is_some(),
+            away: match (&slot.session, &slot.heartbeat) {
+                (None, Some((_, at))) => Some(at.elapsed()),
+                _ => None,
+            },
             runs: hello.map(|_| runtime.is_some()),
-            restores: runtime.is_some_and(|r| r.backs_up),
-            support: runtime
-                .and_then(|r| r.moves.as_ref())
-                .map(|m| crate::model::MoveSupport {
-                    format: m.format,
-                    restore_identity: m.restore_identity.clone(),
-                }),
+            store: runtime.and_then(store_host),
+            refused: runtime
+                .and_then(|r| r.store.as_ref())
+                .map_or_else(String::new, |s| s.refused.clone()),
             pool: slot.pool(),
         })
     }
 
-    fn move_hosts(&self, target: &ExecutionTarget) -> Vec<(Location, super::MoveHost)> {
+    fn orb_hosts(&self, target: &ExecutionTarget) -> Vec<(Location, super::OrbHost)> {
         let agents: Vec<AgentId> = self.inner.lock().agents.keys().cloned().collect();
         let at = |agent_id| Location::Fleet {
             backend_id: self.id().clone(),
             agent_id,
         };
         let all = agents.into_iter().map(at);
-        all.filter_map(|l| self.move_host(&l, target).map(|h| (l, h)))
+        all.filter_map(|l| self.orb_host(&l, target).map(|h| (l, h)))
             .collect()
     }
 
-    fn move_order(
+    fn disk(&self, location: &Location) -> Option<(crate::model::DiskReport, u64)> {
+        let agent = self.inner.agent_of(location).ok()?;
+        let st = self.inner.lock();
+        let slot = st.agents.get(&agent)?;
+        let capacity = slot.hello.as_ref()?.capacity.map(Resources::from)?;
+        let (hb, _) = slot.heartbeat.as_ref()?;
+        Some((disk_report(hb), capacity.disk_bytes))
+    }
+
+    fn copy_order(
         &self,
         location: &Location,
-        order: crate::model::MoveOrder,
+        orb: &crate::model::OrbDefinition,
+        generation: u64,
+        order: super::CopyOrder<'_>,
     ) -> Result<(), BackendError> {
         let agent = self.inner.agent_of(location)?;
-        let order =
-            wire::move_order_pb(&order, self.inner.controller_epoch).map_err(to_bytes_err)?;
+        let (version, fetch) = match order {
+            super::CopyOrder::Delete(v) => (v, None),
+            super::CopyOrder::Fetch(v, f) => (v, Some(f)),
+        };
+        let order = pb::CopyOrder {
+            controller_epoch: self.inner.controller_epoch,
+            orb: Some(orb.try_into().map_err(to_bytes_err)?),
+            generation,
+            version: version.0.clone(),
+            fetch: fetch.map(Into::into),
+        };
         self.inner.send_to(
             &agent,
             pb::CoordinatorEvent {
-                event: Some(pb::coordinator_event::Event::Move(order)),
+                event: Some(pb::coordinator_event::Event::Copy(order)),
             },
         )
     }
 
-    fn open_transfer(
+    fn answer_saved(
         &self,
-        id: crate::model::MoveId,
-        from: &Location,
-        to: &Location,
+        location: &Location,
+        orb: crate::model::OrbId,
+        generation: u64,
+        answer: Result<(), String>,
     ) -> Result<(), BackendError> {
-        let (from, to) = (self.inner.agent_of(from)?, self.inner.agent_of(to)?);
-        self.inner.transfers.open(id, from, to);
-        Ok(())
-    }
-
-    fn transfer_progress(&self, id: crate::model::MoveId) -> (u64, u64) {
-        let restore = self.inner.backups.as_ref().map(|b| b.restore_progress(id));
-        self.inner
-            .transfers
-            .progress(id)
-            .unwrap_or((0, restore.unwrap_or_default()))
-    }
-
-    fn close_transfer(&self, id: crate::model::MoveId) {
-        self.inner.transfers.close(id);
-        if let Some(b) = &self.inner.backups {
-            b.restore_over(id);
-        }
+        let agent = self.inner.agent_of(location)?;
+        let answer = pb::SavedOrbAnswer {
+            orb: Some(pb::SavedOrb {
+                orb_id: orb.to_string(),
+                generation,
+            }),
+            wake: answer.is_ok(),
+            reason: answer.err().unwrap_or_default(),
+        };
+        self.inner.send_to(
+            &agent,
+            pb::CoordinatorEvent {
+                event: Some(pb::coordinator_event::Event::Saved(answer)),
+            },
+        )
     }
 
     fn wake_releases(
@@ -1239,14 +1348,20 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
     }
     let mut orbs = Vec::with_capacity(resp.orbs.len());
     for o in &resp.orbs {
-        orbs.push((
-            wire::orb_id(&o.orb_id)?,
-            o.generation,
-            o.state
+        orbs.push(ObservedOrb {
+            id: wire::orb_id(&o.orb_id)?,
+            generation: o.generation,
+            state: o
+                .state
                 .as_ref()
                 .ok_or_else(|| bad("orb state"))?
                 .try_into()?,
-        ));
+            saved: o.saved,
+            copy: match o.copy.as_str() {
+                "" => None,
+                v => Some(crate::model::OrbVersion(v.into())),
+            },
+        });
     }
     // One that makes no sense only leaves its orb without.
     let definitions = resp.definitions.iter().filter_map(|d| d.try_into().ok());
@@ -1254,7 +1369,6 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
         operations,
         orbs,
         definitions: definitions.collect(),
-        draining: false,
         next_page_token: (!resp.next_page_token.is_empty()).then_some(resp.next_page_token),
     })
 }

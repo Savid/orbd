@@ -1,7 +1,7 @@
 //! The one who holds the store's credentials: signs requests (AWS Signature Version 4),
 //! lists objects, and tries out whether the store checks what it is sent.
 //!
-//! Only what S3-compatible stores have in common is used: PUT, GET and ListObjectsV2, with
+//! Only what S3-compatible stores have in common is used: PUT, GET, DELETE and ListObjectsV2, with
 //! the bucket in the path. Nothing relies on conditional requests or multipart uploads.
 
 use crate::remote::{Digests, Refused, Remote, Signed, Signer};
@@ -249,6 +249,10 @@ impl Bucket {
     pub fn sign_get(&self, name: &str) -> Signed {
         self.presigned(&When::now(), "GET", name, &[], &[])
     }
+
+    fn sign_delete(&self, name: &str) -> Signed {
+        self.presigned(&When::now(), "DELETE", name, &[], &[])
+    }
 }
 
 #[async_trait]
@@ -332,6 +336,34 @@ impl Remote<Bucket> {
         })
         .await
         .with_context(|| format!("reading {name}"))
+    }
+
+    /// One that is not there is no error.
+    pub async fn delete(&self, name: &str) -> Result<()> {
+        let r = self.retried(|| async {
+            let s = self.signer.sign_delete(name);
+            self.send(Method::DELETE, &s, None, None, 1 << 20).await
+        });
+        match r.await {
+            Ok(_) => Ok(()),
+            Err(e) if e.is::<crate::Damage>() => Ok(()),
+            Err(e) => Err(e.context(format!("deleting {name}"))),
+        }
+    }
+
+    /// Whether the credentials may delete, by trying; after [`check`](Self::check). The inner
+    /// error is the store's refusal.
+    pub async fn check_delete(&self) -> Result<Result<(), String>> {
+        match self.delete("check/md5").await {
+            Ok(()) => Ok(Ok(())),
+            Err(e)
+                if e.downcast_ref::<Refused>()
+                    .is_some_and(|r| r.status.is_client_error()) =>
+            {
+                Ok(Err(format!("{e:#}")))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Finds how uploads can be bound to their bytes, by trying: the store must keep the

@@ -8,24 +8,26 @@
 //! is recorded before each save; a save that does not complete clears it and records
 //! what is actually left (a cold-stopped disk, processes lost).
 //!
-//! Restart: after interrupted operations are requeued, orbs with a restore intent are
-//! restored from exactly that checkpoint, and the guest only gets its clock and network
-//! resynced (no credentials: Amp sent no spawn). An orb with its own unfinished
-//! operation, or a newer accepted command, is left to that command. Nothing here
-//! reports an Amp command result.
+//! Restart: once connected, the agent asks the coordinator about each orb with a restore
+//! intent, as the orb may live elsewhere by now ([`ask`]); until it is told, the orb sleeps
+//! and keeps its capacity. If it may run, it is restored from exactly that checkpoint, and the
+//! guest only gets its clock and network resynced (no credentials: Amp sent no spawn). If
+//! not, it stays asleep. An orb whose VMM still runs is adopted without a question. An orb
+//! with its own unfinished operation, or a newer accepted command, is left to that command.
+//! Nothing here reports an Amp command result.
 //!
 //! The same per-orb serialization runs [`super::checkpoint_age`]'s drops of memory
-//! checkpoints older than `ORBD_CHECKPOINT_MAX_AGE_HOURS`, [`super::hold`]'s writes
-//! of sleeps held in RAM (a drain writes every held sleep first) and
-//! [`super::archive`]'s archives of stopped orbs' disks.
+//! checkpoints older than `ORBD_CHECKPOINT_MAX_AGE_HOURS` and [`super::hold`]'s writes
+//! of sleeps held in RAM (a drain writes every held sleep first).
 
 use super::db::{self, RestoreIntent};
 use super::{Shared, executor};
 use crate::model::{
     OperationId, OrbDefinition, OrbId, OrbState, PausePolicy, SleepCheckpointRef, StableOrbState,
 };
-use crate::runtime::{LogStream, OpContext, Runtime, RuntimeObservation, StartSource};
-use std::collections::HashSet;
+use crate::runtime::{LogStream, OpContext, Runtime, RuntimeObservation, Sleep, StartSource};
+use orbd_proto::control::v1 as pb;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -58,8 +60,6 @@ pub(crate) enum Task {
     FlushHeld {
         reason: &'static str,
     },
-    /// Archive a stopped orb's disk (see [`super::archive`]).
-    Archive,
 }
 
 #[derive(Debug)]
@@ -73,8 +73,6 @@ pub(crate) enum Outcome {
     Recorded,
     /// A held sleep's checkpoint was written.
     Flushed,
-    /// The orb's disk was archived.
-    Archived,
     /// Nothing to do (not running, or already running; for a drop, not due).
     Unchanged,
     /// Could not save or restore; what is left was recorded.
@@ -189,15 +187,16 @@ pub(super) async fn drain(sh: &Arc<Shared>) {
     }
 }
 
-/// Startup: restores orbs the last drain checkpointed. Orbs in `busy` have unfinished
-/// operations of their own, which decide their fate instead.
-pub(super) async fn restore_all(sh: &Arc<Shared>, busy: &HashSet<OrbId>) -> anyhow::Result<()> {
+/// Startup: finds the orbs the last drain checkpointed, which wait for the coordinator's
+/// word, and settles those that still run or cannot be restored. Orbs in `busy` have
+/// unfinished operations of their own, which decide their fate instead.
+pub(super) async fn recover(sh: &Arc<Shared>, busy: &HashSet<OrbId>) -> anyhow::Result<()> {
     let intents = sh.db.call(|c| db::list_restore_intents(c)).await?;
     if intents.is_empty() {
         return Ok(());
     }
     let defs = sh.db.call(|c| db::list_orb_definitions(c)).await?;
-    let mut waits = Vec::new();
+    let (mut saved, mut settled) = (HashMap::new(), Vec::new());
     for (row, intent) in intents {
         let def = defs.iter().find(|d| d.id == row.orb_id);
         let superseded = busy.contains(&row.orb_id)
@@ -219,31 +218,119 @@ pub(super) async fn restore_all(sh: &Arc<Shared>, busy: &HashSet<OrbId>) -> anyh
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(def.id, def.spec.template.resources);
-        let (tx, rx) = oneshot::channel();
-        executor::enqueue_work(
-            sh,
-            def.id,
-            executor::Work::Maintenance(Box::new(def.clone()), Task::Restore { intent }, tx),
-        );
-        waits.push((def.id, rx));
-    }
-    let (mut restored, mut other) = (0, 0);
-    for (orb, rx) in waits {
-        match rx.await {
-            Ok(Outcome::Restored) => restored += 1,
-            Ok(o) => {
-                other += 1;
-                tracing::warn!(%orb, outcome = ?o, "orb was not restored after the restart");
-            }
-            Err(_) => other += 1,
+        let observed = match executor::runtime_for(sh, def) {
+            Some(rt) => rt.inspect(def.id).await.ok(),
+            None => None,
+        };
+        if let Some(RuntimeObservation::Stopped {
+            checkpoint: Some(cp),
+        }) = observed
+            && cp == intent.checkpoint
+        {
+            saved.insert(def.id, intent);
+            continue;
         }
+        settled.push((def.id, enqueue_restore(sh, def, intent)));
     }
-    tracing::info!(
-        restored,
-        not_restored = other,
-        "maintenance restore finished"
-    );
+    if !saved.is_empty() {
+        tracing::info!(
+            orbs = saved.len(),
+            "orbs that ran when the agent stopped wait for the coordinator's word"
+        );
+        *sh.saved.lock().unwrap_or_else(|e| e.into_inner()) = saved;
+    }
+    for (orb, rx) in settled {
+        restored(orb, rx).await;
+    }
     Ok(())
+}
+
+fn enqueue_restore(
+    sh: &Arc<Shared>,
+    orb: &OrbDefinition,
+    intent: RestoreIntent,
+) -> oneshot::Receiver<Outcome> {
+    let (tx, rx) = oneshot::channel();
+    let work = executor::Work::Maintenance(Box::new(orb.clone()), Task::Restore { intent }, tx);
+    executor::enqueue_work(sh, orb.id, work);
+    rx
+}
+
+async fn restored(orb: OrbId, rx: oneshot::Receiver<Outcome>) {
+    if let Ok(o) = rx.await
+        && !matches!(o, Outcome::Restored | Outcome::Unchanged)
+    {
+        tracing::warn!(%orb, outcome = ?o, "orb was not restored after the restart");
+    }
+}
+
+/// Asks the coordinator which of the orbs that ran when the agent stopped may run again.
+pub(super) fn ask(sh: &Shared) {
+    if sh.draining.is_cancelled() {
+        return;
+    }
+    let saved = sh.saved.lock().unwrap_or_else(|e| e.into_inner());
+    let orbs: Vec<_> = saved
+        .iter()
+        .map(|(id, intent)| pb::SavedOrb {
+            orb_id: id.to_string(),
+            generation: intent.generation,
+        })
+        .collect();
+    drop(saved);
+    if !orbs.is_empty() {
+        sh.send_control(super::session::saved_event(orbs));
+    }
+}
+
+/// The coordinator's word on one of them.
+pub(super) async fn answered(sh: &Arc<Shared>, a: pb::SavedOrbAnswer) -> anyhow::Result<()> {
+    let about = a.orb.unwrap_or_default();
+    let Ok(orb) = crate::model::wire::orb_id(&about.orb_id) else {
+        tracing::warn!("ignoring an answer about an orb with a malformed id");
+        return Ok(());
+    };
+    // Stopping again: the next start asks anew.
+    if sh.draining.is_cancelled() {
+        return Ok(());
+    }
+    let intent = {
+        let mut saved = sh.saved.lock().unwrap_or_else(|e| e.into_inner());
+        match saved.get(&orb) {
+            Some(i) if i.generation == about.generation => saved.remove(&orb),
+            _ => None, // answered before, or a command came first
+        }
+    };
+    let Some(intent) = intent else {
+        return Ok(());
+    };
+    let def = sh.db.call(move |c| db::get_orb_definition(c, orb)).await?;
+    if let (true, Some(def)) = (a.wake, def) {
+        let rx = enqueue_restore(sh, &def, intent);
+        let sh = sh.clone();
+        tokio::spawn(async move {
+            restored(orb, rx).await;
+            report(&sh, orb).await;
+        });
+        return Ok(());
+    }
+    let generation = intent.generation;
+    let stays = move |c: &mut _| db::drop_restore_intent(c, orb, generation);
+    if sh.db.call(stays).await? {
+        tracing::warn!(%orb, reason = %a.reason, "an orb that ran when the agent stopped stays asleep");
+        executor::release(sh, orb);
+        report(sh, orb).await;
+    }
+    Ok(())
+}
+
+/// Tells the coordinator what became of the orb.
+async fn report(sh: &Shared, orb: OrbId) {
+    match sh.db.call(move |c| db::get_orb(c, orb)).await {
+        Ok(Some(row)) => sh.send_control(super::session::orb_report_event(&row)),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(%orb, error = %e, "reading an orb to report it"),
+    }
 }
 
 /// Runs one maintenance task on the orb's actor.
@@ -261,7 +348,6 @@ pub(super) async fn run(sh: &Arc<Shared>, orb: &OrbDefinition, task: Task) -> Ou
         } => return super::checkpoint_age::run(sh, &*rt, orb.id, checkpoint, max_age).await,
         // Asleep and stopped orbs hold no reservation either.
         Task::FlushHeld { reason } => return super::hold::run(sh, &*rt, orb, reason).await,
-        Task::Archive => return super::archive::run(sh, &*rt, orb).await,
     };
     let running = matches!(rt.inspect(orb.id).await, Ok(RuntimeObservation::Running));
     let mut reserved = sh.reserved.lock().unwrap_or_else(|e| e.into_inner());
@@ -315,7 +401,7 @@ async fn checkpoint(
     } else {
         // Never held: the agent is stopping, and its orbs' memory with it.
         match rt
-            .checkpoint_and_stop(orb, intent.checkpoint.generation, false, &ctx)
+            .checkpoint_and_stop(orb, intent.checkpoint.generation, Sleep::Write, &ctx)
             .await
         {
             Ok(cp) => {
