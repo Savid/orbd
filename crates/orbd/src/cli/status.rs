@@ -542,6 +542,8 @@ pub const PROBLEM_KINDS_HELP: &str = "\
 Problem kinds (stable; `kind` in --json), worst first:
   agent_disconnected  an agent is gone (error; warning with no orbs; info for overflow agents)
   agent_refuses       an agent has seen a coordinator with a higher epoch and refuses this one
+  provider_down       `amp orb provider` does not keep running, so jobs from Amp do not arrive,
+                      e.g. because Amp rejects the provider's token
   agent_disk_full     an agent's free disk is within its reserve: nothing starts there
   orb_faulted         an orb is faulted
   orb_cannot_wake     an orb's wake was refused lately and still would be
@@ -621,6 +623,8 @@ pub struct OrbCounts {
     pub stopped: u32,
     pub deleting: u32,
     pub faulted: u32,
+    /// Their agent was removed.
+    pub lost: u32,
     pub other: u32,
 }
 
@@ -1136,6 +1140,7 @@ fn counts(orbs: &[OrbJson]) -> OrbCounts {
     for o in orbs {
         c.total += 1;
         match o.state.as_str() {
+            "lost" => c.lost += 1,
             _ if o.faulted => c.faulted += 1,
             "running" => c.running += 1,
             "asleep" => c.asleep += 1,
@@ -1167,6 +1172,24 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         .map(|o| OrbJson::from_pb(o, now))
         .collect();
     let mut problems = problems(agents, &orbs, t, now);
+    for p in &listed.providers_down {
+        let id = &p.provider_id;
+        problems.push(
+            Problem::new(
+                Severity::Error,
+                "provider_down",
+                format!(
+                    "no jobs from Amp arrive for {id}: `amp orb provider` stopped: {}",
+                    p.why
+                ),
+            )
+            .hint(format!(
+                "if Amp rejects the token, put the provider's current one into {} (tried again \
+                 within a minute); else see the coordinator's log",
+                p.token_file
+            )),
+        );
+    }
     if !listed.threads_error.is_empty() {
         problems.push(
             Problem::new(
@@ -1304,13 +1327,14 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
         }
     };
     out.push_str(&format!(
-        "\n{} orbs: {} running, {} asleep{}{}{}{}\n",
+        "\n{} orbs: {} running, {} asleep{}{}{}{}{}\n",
         c.total,
         c.running,
         c.asleep,
         extra(c.stopped, "stopped"),
         extra(c.deleting, "deleting"),
         extra(c.faulted, "faulted"),
+        extra(c.lost, "lost with a removed agent"),
         extra(c.other, "other"),
     ));
     if problems.is_empty() {

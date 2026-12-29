@@ -257,7 +257,7 @@ offerings:
             .unwrap()
     }
 
-    fn coordinator_config(&self) -> String {
+    pub fn coordinator_config(&self) -> String {
         self.root().join("coordinator.yaml").display().to_string()
     }
 

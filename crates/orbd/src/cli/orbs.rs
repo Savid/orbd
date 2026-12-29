@@ -20,7 +20,7 @@ pub struct OrbJson {
     /// Internal id: the orb's directory on its agent (`<state_dir>/orbs/<orb_id>`).
     pub orb_id: String,
     /// running, asleep, stopped, uncreated, deleting (a delete started and has not
-    /// finished), or faulted (<last known state>).
+    /// finished), lost (its agent was removed), or faulted (<last known state>).
     pub state: String,
     /// The last known state without the fault: running, asleep, stopped, ...
     pub stable_state: String,
@@ -331,6 +331,9 @@ impl OrbJson {
         }
         if self.delete_failed() {
             n.push("delete failed".into());
+        }
+        if self.state == "lost" {
+            n.push("its agent was removed".into());
         }
         if self.failures_since_success > 0 {
             let last = &self.failures[0];
@@ -765,6 +768,12 @@ pub fn hints(o: &OrbJson, now: u64) -> Vec<String> {
     let mut h = Vec::new();
     let id = &o.amp_orb_id;
     let host = o.host();
+    if o.state == "lost" {
+        h.push(format!(
+            "its agent {host} was removed, and no other agent has said that it has a copy. One that is away now may have one (`orbd agent list`), and says so once it is back; without a copy, the thread cannot go on"
+        ));
+        return h;
+    }
     if o.blocked_by("backend_unavailable") {
         h.push(format!(
             "its agent {host} is down, and its disk is there: it wakes once the agent is back (`orbd agent list`)"

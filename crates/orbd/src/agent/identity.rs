@@ -24,6 +24,11 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity as TlsIdentity};
 
 const RENEW_RETRY: Duration = Duration::from_secs(600);
+/// The same once the certificate has expired, so that no session can be had.
+const RENEW_SOON: Duration = Duration::from_secs(10);
+/// How often to look whether it is time: sleeping does not count time that the host was
+/// suspended, nor a clock that is set.
+const RENEW_CHECK: Duration = Duration::from_secs(300);
 
 #[derive(Serialize, Deserialize)]
 struct Enrollment {
@@ -227,24 +232,34 @@ impl Identity {
         self.channel(Some((cert, key))).await
     }
 
-    /// Two thirds into the certificate's life, ± 1/18 of it (about day 60 ± 5 of 90).
-    fn renew_at_ms(&self) -> Result<u64> {
+    /// When to renew: two thirds into the certificate's life, ± 1/18 of it (about day 60 ± 5 of
+    /// 90), or None: at once, as it has expired.
+    /// `spot` in 0..1 is where in that spread.
+    fn renew_at_ms(&self, spot: f64) -> Result<Option<u64>> {
         let pem = std::fs::read_to_string(self.path("agent.pem"))?;
         let der = pki::pem_body(&pem)?;
         let info = pki::cert_info(&der)?;
+        let now = crate::model::unix_ms_now();
+        if now >= info.not_after_ms {
+            return Ok(None);
+        }
         let life = info.not_after_ms.saturating_sub(info.not_before_ms);
         let spread = life / 9;
-        let jitter = rand::random::<u64>() % (spread + 1);
-        Ok(info.not_before_ms + life * 2 / 3 - spread / 2 + jitter)
+        let jitter = (spread as f64 * spot) as u64;
+        Ok(Some(
+            info.not_before_ms + life * 2 / 3 - spread / 2 + jitter,
+        ))
     }
 
+    /// Without the certificate, which may have expired: the request proves the key.
     async fn renew(&self) -> Result<()> {
         let key = std::fs::read_to_string(self.path("agent.key"))?;
         let csr = pki::agent_csr(&key, self.agent_id.as_str())?;
-        let mut client = AgentControlClient::new(self.mtls_channel().await?);
+        let mut client = AgentControlClient::new(self.channel(None).await?);
         let chain = client
             .renew(pb::RenewRequest {
                 csr_der: csr.clone(),
+                agent_id: self.agent_id.to_string(),
             })
             .await?
             .into_inner()
@@ -253,8 +268,9 @@ impl Identity {
     }
 }
 
-/// Renews the certificate around day 60, then drops the session so it reconnects with
-/// the new one. Failures are retried every [`RENEW_RETRY`].
+/// Renews the certificate around day 60, or at once if it has expired, then drops the session so
+/// it reconnects with the new one. Failures are retried every [`RENEW_RETRY`], or
+/// [`RENEW_SOON`] while no session can be had.
 pub(crate) async fn renew_loop(sh: Arc<Shared>) {
     let id = &sh.identity;
     let sleep = |d: Duration| {
@@ -266,8 +282,13 @@ pub(crate) async fn renew_loop(sh: Arc<Shared>) {
             }
         }
     };
+    // `agent::renew_check_ms=return(<ms>)`, for tests.
+    let check = fail::eval("agent::renew_check_ms", |ms| ms?.parse().ok())
+        .flatten()
+        .map_or(RENEW_CHECK, Duration::from_millis);
+    let spot = rand::random();
     loop {
-        let at = match id.renew_at_ms() {
+        let at = match id.renew_at_ms(spot) {
             Ok(at) => at,
             Err(e) => {
                 tracing::error!(error = %format!("{e:#}"), "reading agent certificate");
@@ -277,9 +298,17 @@ pub(crate) async fn renew_loop(sh: Arc<Shared>) {
                 continue;
             }
         };
-        let wait = Duration::from_millis(at.saturating_sub(crate::model::unix_ms_now()));
-        if !sleep(wait).await {
-            return;
+        let retry = match at {
+            Some(_) => RENEW_RETRY,
+            None => RENEW_SOON,
+        };
+        let now = crate::model::unix_ms_now();
+        let wait = Duration::from_millis(at.unwrap_or_default().saturating_sub(now));
+        if !wait.is_zero() {
+            if !sleep(wait.min(check)).await {
+                return;
+            }
+            continue;
         }
         match id.renew().await {
             Ok(()) => {
@@ -292,10 +321,14 @@ pub(crate) async fn renew_loop(sh: Arc<Shared>) {
                 {
                     s.kill.cancel();
                 }
+                // By a clock that is far ahead, the new one is due as well.
+                if !sleep(RENEW_RETRY).await {
+                    return;
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "certificate renewal failed; retrying");
-                if !sleep(RENEW_RETRY).await {
+                if !sleep(retry).await {
                     return;
                 }
             }

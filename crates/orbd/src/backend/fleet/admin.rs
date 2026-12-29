@@ -291,6 +291,9 @@ pub async fn cli_take_over(socket: &std::path::Path) -> anyhow::Result<String> {
     Ok(out)
 }
 
+/// How long `orbd join-token` waits for a coordinator that is just starting.
+const STARTING: Duration = Duration::from_secs(10);
+
 /// Creates a join token; returns it as one line.
 pub async fn cli_join_token(
     socket: &std::path::Path,
@@ -298,8 +301,21 @@ pub async fn cli_join_token(
     ttl: Duration,
     url: Option<&str>,
 ) -> anyhow::Result<String> {
-    let r = client(socket)
-        .await?
+    let until = tokio::time::Instant::now() + STARTING;
+    let mut waits = false;
+    let mut client = loop {
+        match client(socket).await {
+            Err(_) if tokio::time::Instant::now() < until => {
+                if !waits {
+                    eprintln!("the coordinator does not answer yet: waiting up to {STARTING:?}");
+                    waits = true;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            done => break done?,
+        }
+    };
+    let r = client
         .create_join_token(pb::CreateJoinTokenRequest {
             agent_id: agent_id.to_owned(),
             ttl_secs: ttl.as_secs().max(1),

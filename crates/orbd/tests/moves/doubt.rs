@@ -131,6 +131,9 @@ fn what_removing_an_agent_does_is_said() {
             return;
         }
         assert!(j.stderr.contains("--cancel --old-copy"), "{}", j.stderr);
+        let show = c.admin(&["orb", "show", "amp-1"]).stdout;
+        assert_ne!(c.orb_rows()[0].1, "lost");
+        assert!(!show.contains("cannot go on"), "{show}");
         let j = c.dispatch("spawn", "amp-1", &[]);
         assert_ne!(j.code, 0);
         for part in ["agent-b was removed", "--cancel --old-copy"] {

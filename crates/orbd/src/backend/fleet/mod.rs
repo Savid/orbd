@@ -3,7 +3,8 @@
 //! The gRPC protocol is this backend's private transport.
 //!
 //! Identity: the coordinator's built-in CA ([`crate::pki`]) issues every agent
-//! certificate. Agents enroll once with a single-use join token and renew over mTLS.
+//! certificate. Agents enroll once with a single-use join token, and renew with a request
+//! that their key signs.
 //! The registry in the coordinator database decides who may connect: a session needs a
 //! certificate from the CA naming an active agent *and* the key recorded at enrollment.
 //! `orbd agent remove` revokes for good; the agent's orbs stay recorded on it.
@@ -121,6 +122,8 @@ struct AgentSlot {
     missing_start: bool,
     /// Project snapshot keys the agent holds: from its Hello, plus later publications.
     snapshots: HashSet<String>,
+    /// When it last renewed its certificate.
+    renewed: Option<Instant>,
 }
 
 struct Session {
@@ -148,6 +151,7 @@ impl AgentSlot {
             refused: None,
             missing_start: false,
             snapshots: HashSet::new(),
+            renewed: None,
         }
     }
 
@@ -449,7 +453,8 @@ impl Inner {
     /// Revokes `agent` (durably first) and ends its live session.
     async fn remove(&self, agent: &AgentId, force: bool) -> anyhow::Result<registry::Removal> {
         let (id, at) = (agent.as_str().to_owned(), self.location(agent));
-        let can = self.all_abilities(agent).await;
+        let mut can = self.all_abilities(agent).await;
+        can.forced = force;
         let done = self
             .db
             .call(move |c| registry::remove(c, &id, &at, &can, force))
@@ -577,6 +582,7 @@ impl Inner {
             .map(|h| h.runtimes.as_slice())
             .unwrap_or_default();
         Abilities {
+            forced: false,
             said: Vec::new(),
             unknown: unknown.map(str::to_owned),
             connected: slot.is_some_and(|s| s.session.is_some()),

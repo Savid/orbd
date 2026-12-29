@@ -383,10 +383,11 @@ service AgentControl {
   // One long-lived session per agent process. (Named Session, not Connect, to avoid
   // clashing with the generated client constructor.)
   rpc Session(stream AgentEvent) returns (stream CoordinatorEvent);
-  // Redeems a single-use join token for this agent's first certificate. The only call
-  // accepted without a client certificate.
+  // Redeems a single-use join token for this agent's first certificate. Like Renew, taken
+  // without a client certificate; no other call is.
   rpc Enroll(EnrollRequest) returns (EnrollResponse);
-  // Issues a fresh certificate for the calling agent's (unchanged) key.
+  // Issues a fresh certificate for an agent's (unchanged) key. The request, signed with that key,
+  // is what proves who asks, so that an agent whose certificate has expired can ask too.
   rpc Renew(RenewRequest) returns (RenewResponse);
   // Carry the contents of an orb being moved between two agents (see MoveOrder): the
   // source sends, the coordinator passes the parts on to the target as it takes them,
@@ -425,6 +426,7 @@ message EnrollResponse {
 
 message RenewRequest {
   bytes csr_der = 1;
+  string agent_id = 2;
 }
 
 message RenewResponse {
@@ -930,7 +932,7 @@ message OrbInfo {
   // Empty for orbs outside the agent fleet (see backend_id).
   string agent_id = 3;
   // running, asleep, stopped, uncreated, deleting (a delete was started and has not
-  // finished), or faulted (<last known state>).
+  // finished), lost (its agent was removed), or faulted (<last known state>).
   string state = 4;
   // When the coordinator last learned the state (for an asleep orb, when it went to
   // sleep). An agent restart that restores a running orb renews it.
@@ -1066,6 +1068,14 @@ message ListOrbsResponse {
   // Connected agents that keep room to wake orbs asleep on them from new orbs
   // (`wake_room_orbs`).
   repeated AgentWakeRoom wake_rooms = 5;
+  // Providers whose `amp orb provider` does not keep running, so that Amp's jobs do not arrive.
+  repeated ProviderDown providers_down = 6;
+}
+message ProviderDown {
+  string provider_id = 1;
+  string token_file = 2;
+  // The last that it said, or why it did not start.
+  string why = 3;
 }
 message AgentWakeRoom {
   string agent_id = 1;

@@ -622,7 +622,9 @@ fn main() -> anyhow::Result<()> {
             ..
         } => rt.block_on(async {
             let socket = admin_socket(&coordinator)?;
-            for l in admin::cli_remove(&socket, &agent_id, force).await? {
+            let lines = admin::cli_remove(&socket, &agent_id, force).await?;
+            println!("{agent_id} is removed");
+            for l in lines {
                 eprintln!("{l}");
             }
             Ok(())

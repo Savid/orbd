@@ -1213,3 +1213,264 @@ fn a_refusal_does_not_move_an_orb_onto_an_overflow_agent() {
         "nothing on the overflow agent"
     );
 }
+
+/// Gives the agent a certificate as it had one, for its own key, that expired ten days ago.
+/// Returns it and the key.
+fn expire_certificate(c: &Cluster, agent: &str) -> (String, String) {
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+    let pki = c.root().join("coordinator/pki");
+    let identity = c.root().join(format!("agents/{agent}/state/identity"));
+    let ca_key = rcgen::KeyPair::from_pem(&read(&pki.join("ca.key"))).unwrap();
+    let ca = rcgen::Issuer::from_ca_cert_pem(&read(&pki.join("ca.pem")), ca_key).unwrap();
+    let key = read(&identity.join("agent.key"));
+    let mut p = rcgen::CertificateParams::new(vec![agent.to_owned()]).unwrap();
+    p.distinguished_name = rcgen::DistinguishedName::new();
+    p.distinguished_name
+        .push(rcgen::DnType::CommonName, agent.to_owned());
+    p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let now = time::OffsetDateTime::now_utc();
+    p.not_before = now - time::Duration::days(100);
+    p.not_after = now - time::Duration::days(10);
+    let cert = p
+        .signed_by(&rcgen::KeyPair::from_pem(&key).unwrap(), &ca)
+        .unwrap()
+        .pem();
+    std::fs::write(identity.join("agent.pem"), &cert).unwrap();
+    (cert, key)
+}
+
+/// An agent that was off until its certificate had expired renews it and has its orbs again,
+/// also if the coordinator is not there yet when it starts.
+#[test]
+fn an_agent_whose_certificate_expired_comes_back() {
+    let mut c = Cluster::new(&["agent-a"], 1);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    c.terminate_agent("agent-a", Duration::from_secs(30));
+    c.wait_connected(0);
+    expire_certificate(&c, "agent-a");
+    c.kill_coordinator();
+    c.start_agent("agent-a", "");
+    wait_until(Duration::from_secs(20), "it tries", || {
+        c.logs().contains("certificate renewal failed")
+    });
+    c.start_coordinator("");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "its orb wakes");
+    assert!(c.logs().contains("agent certificate renewed"));
+}
+
+/// So does one whose certificate expires while it waits, as by its host's suspension.
+#[test]
+fn an_agent_notices_that_its_certificate_expired_meanwhile() {
+    let mut c = Cluster::new(&["agent-a"], 1);
+    c.start_coordinator("");
+    c.start_agent("agent-a", "agent::renew_check_ms=return(500)");
+    c.wait_connected(1);
+    let (old, _) = expire_certificate(&c, "agent-a");
+    let file = c.root().join("agents/agent-a/state/identity/agent.pem");
+    wait_until(Duration::from_secs(15), "a new certificate", || {
+        std::fs::read_to_string(&file).unwrap() != old
+    });
+    c.wait_connected(1);
+}
+
+/// An expired certificate opens nothing by itself, and only the key that the agent is
+/// registered with renews it, until the agent is removed.
+#[test]
+fn an_expired_certificate_can_only_be_renewed_and_only_with_its_key() {
+    use orbd_proto::control::v1::{self as pb, agent_control_client::AgentControlClient};
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
+    let mut c = Cluster::new(&["agent-a", "agent-b"], 1);
+    c.start_all();
+    c.terminate_agent("agent-a", Duration::from_secs(30));
+    c.wait_connected(1);
+    let (cert, key) = expire_certificate(&c, "agent-a");
+    let ca = std::fs::read(c.root().join("coordinator/pki/ca.pem")).unwrap();
+    let url = format!("https://localhost:{}", c.control_port());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let client = |with: Option<Identity>| {
+        let mut tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(&ca))
+            .domain_name("localhost");
+        if let Some(identity) = with {
+            tls = tls.identity(identity);
+        }
+        let to = Endpoint::from_shared(url.clone()).unwrap();
+        let channel = to.tls_config(tls).unwrap().connect_lazy();
+        AgentControlClient::new(channel)
+    };
+    let fetch = |with: Option<Identity>| {
+        rt.block_on(async {
+            let move_id = String::new();
+            let mut to = client(with);
+            let got = to.fetch_orb(pb::FetchOrbRequest { move_id }).await;
+            got.expect_err("refused").code()
+        })
+    };
+    let renew = |agent: &str, key: &str| {
+        let csr_der = orbd::pki::agent_csr(key, agent).unwrap();
+        let agent_id = agent.to_owned();
+        rt.block_on(async {
+            client(None)
+                .renew(pb::RenewRequest { csr_der, agent_id })
+                .await
+        })
+        .map(|r| r.into_inner().certificate_chain)
+        .map_err(|s| s.code())
+    };
+    let identity = |cert: &str| Some(Identity::from_pem(cert, &key));
+    use tonic::Code::{InvalidArgument, PermissionDenied, ResourceExhausted, Unauthenticated};
+    assert_eq!(fetch(None), Unauthenticated);
+    let refused = fetch(identity(&cert));
+    assert!(
+        ![InvalidArgument, Unauthenticated].contains(&refused),
+        "{refused}"
+    );
+
+    let (other, _) = orbd::pki::new_agent_key("agent-a").unwrap();
+    assert_eq!(renew("agent-a", &other), Err(PermissionDenied), "a key");
+    assert_eq!(renew("agent-b", &key), Err(PermissionDenied), "an agent");
+    assert_eq!(renew("agent-c", &key), Err(PermissionDenied), "no agent");
+    // As often as they ask, others neither use up the agent's renewals nor fill the log.
+    for _ in 0..100 {
+        assert_eq!(renew("agent-a", &other), Err(PermissionDenied));
+        assert_eq!(renew("agent-c", &other), Err(PermissionDenied));
+    }
+    let b = c.root().join("agents/agent-b/state/identity");
+    let read = |f: &str| std::fs::read(b.join(f)).unwrap();
+    let b = Identity::from_pem(read("agent.pem"), read("agent.key"));
+    let old = rt.block_on(async { client(Some(b)).renew(pb::RenewRequest::default()).await });
+    assert!(old.unwrap_err().message().contains("version is too old"));
+    let new = renew("agent-a", &key).unwrap();
+    assert_eq!(renew("agent-a", &key), Err(ResourceExhausted), "again");
+    let logged = |what: &str| c.logs().matches(what).count();
+    assert_eq!(logged("not the key that the agent has"), 2, "a and b");
+    assert_eq!(logged("no such agent"), 1);
+    assert_eq!(logged("version is too old"), 1);
+    let new = orbd::pki::der_to_pem("CERTIFICATE", &new[0]);
+    let taken = fetch(identity(&new));
+    assert_ne!(taken, Unauthenticated, "it is let in with the new one");
+    assert_ne!(taken, refused, "it is let in with the new one");
+
+    assert_ok(&c.admin(&["agent", "remove", "agent-a"]), "remove");
+    assert_eq!(renew("agent-a", &key), Err(PermissionDenied), "removed");
+}
+
+/// `orbd join-token` waits for a coordinator that is just starting.
+#[test]
+fn a_join_token_can_be_had_while_the_coordinator_starts() {
+    let mut c = Cluster::new(&["agent-a"], 1);
+    let config = c.coordinator_config();
+    let asked = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
+        .args(["join-token", "agent-b", "--config", &config])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    c.start_coordinator("");
+    let out = asked.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("does not answer yet"), "{said}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1);
+}
+
+/// Removing an agent says so. What it had is lost, and is not called running any more.
+#[test]
+fn orbs_of_an_agent_removed_by_force_are_lost() {
+    let mut c = Cluster::new(&["agent-a"], 1);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    c.kill_agent("agent-a");
+    c.wait_connected(0);
+    let j = c.admin(&["agent", "remove", "agent-a", "--force"]);
+    assert_ok(&j, "remove");
+    assert_eq!(j.stdout, "agent-a is removed");
+    assert!(
+        j.stderr.contains("amp-1: lost with this agent (running"),
+        "{}",
+        j.stderr
+    );
+    assert!(!j.stderr.contains("start that first"), "{}", j.stderr);
+    assert_eq!(c.orb_rows()[0].1, "lost");
+    let status = c.admin(&["status"]).stdout;
+    let counted = "1 orbs: 0 running, 0 asleep, 1 lost with a removed agent";
+    assert!(status.contains(counted), "{status}");
+    let show = c.admin(&["orb", "show", "amp-1"]).stdout;
+    assert!(
+        show.contains("no other agent has said that it has a copy"),
+        "{show}"
+    );
+}
+
+/// A provider whose `amp` is this shell script, with one agent.
+fn with_amp(script: &str) -> Cluster {
+    use std::os::unix::fs::PermissionsExt;
+    let mut c = Cluster::new(&["agent-a"], 1);
+    c.serve_orb_types("");
+    let amp = c.root().join("amp");
+    let head = "#!/bin/sh\ncase \"$*\" in *--version*) echo 1; exit;; esac\ncd \"${0%/*}\"\n";
+    std::fs::write(&amp, format!("{head}{script}")).unwrap();
+    std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = c.coordinator_config();
+    let yaml = std::fs::read_to_string(&config).unwrap();
+    let yaml = yaml.replace("/nonexistent/amp", &amp.display().to_string());
+    std::fs::write(&config, yaml).unwrap();
+    c.start_all();
+    c
+}
+
+/// `orbd status` names a provider whose token Amp rejects, until it takes one.
+#[test]
+fn status_names_a_provider_whose_token_amp_rejects() {
+    // As the real one does, and more in it than an operator should see.
+    let c = with_amp(
+        "[ \"$AMP_ORB_PROVIDER_TOKEN\" = good ] && exec sleep 1000\n\
+         printf '\\033[31mError: Amp rejected the orb provider token\\033[0m %s\\n' \
+         \"$AMP_ORB_PROVIDER_TOKEN\" >&2\nexit 1\n",
+    );
+    let said = || c.admin(&["status", "--check"]);
+    let rejected = "stopped: Error: Amp rejected the orb provider token [token redacted] (";
+    wait_until(Duration::from_secs(20), "it is named", || {
+        said().stdout.contains(rejected)
+    });
+    let j = said();
+    assert_eq!(j.code, 6, "{}", j.stdout);
+    let file = c.root().join("homelab-token");
+    assert!(
+        j.stdout.contains(&file.display().to_string()),
+        "{}",
+        j.stdout
+    );
+    std::fs::write(&file, "good\n").unwrap();
+    wait_until(Duration::from_secs(60), "no longer", || {
+        !said().stdout.contains("no jobs from Amp")
+    });
+}
+
+/// A provider that ends once, without an error, is only started again. One that goes on so is
+/// named.
+#[test]
+fn status_names_a_provider_that_keeps_exiting_not_one_that_did_once() {
+    let c = with_amp(
+        "echo run >> runs\necho 'unrelated' >&2\nsleep 1\n\
+         [ $(wc -l < runs) -gt 1 ] && exec sleep 1000\nexit 0\n",
+    );
+    let runs = || std::fs::read_to_string(c.root().join("runs")).unwrap_or_default();
+    let named = || c.admin(&["status"]).stdout.contains("no jobs from Amp");
+    wait_until(Duration::from_secs(20), "a second one", || {
+        assert!(!named());
+        runs().lines().count() == 2
+    });
+    assert!(!named());
+
+    let c = with_amp("echo 'unrelated' >&2\nexit 0\n");
+    wait_until(Duration::from_secs(20), "it is named", || {
+        let status = c.admin(&["status"]).stdout;
+        assert!(!status.contains("unrelated"), "{status}");
+        status.contains("stopped: it keeps exiting, without an error")
+    });
+}

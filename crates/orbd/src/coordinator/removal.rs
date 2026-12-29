@@ -20,6 +20,8 @@ pub(crate) struct Abilities {
     pub said: Vec<(String, String)>,
     /// Why there may be more on it than is known.
     pub unknown: Option<String>,
+    /// It is removed whatever is lost by that.
+    pub forced: bool,
 }
 
 /// One line for each orb, naming it.
@@ -91,6 +93,10 @@ fn stands(c: &Connection, orb: &OrbRecord, deleting: bool, can: &Abilities) -> R
     let open = store::open_command(c, orb.id)?.map(|cmd| cmd.action);
     if deleting && open == Some(Action::Delete) {
         return Ok("being deleted: nothing of it is needed any more".into());
+    }
+    if can.forced && !never_started(orb) {
+        let state = state_label(&orb.observation.state);
+        return Ok(format!("lost with this agent ({state} when last heard of)"));
     }
     if deleting {
         let failed = store::failed_delete(c, orb.id)?;
@@ -203,6 +209,8 @@ fn moving(m: &MoveRow, at: &Location, id: &str, lost: bool, removing: bool) -> O
         Phase::Releasing if target => format!(
             "it is on this agent; {from} may still have a copy from before the move, or have deleted it already. If the orb was not used, {from} not told to delete the copy, and the coordinator not restarted since, it goes back to that by itself; else `orbd orb move <id> --cancel --old-copy` does, if the copy is still there"
         ),
-        Phase::Releasing => format!("it is on {to}; the old copy here is left behind"),
+        Phase::Releasing => {
+            format!("it is on {to}; this agent may still have an old copy")
+        }
     })
 }

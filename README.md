@@ -321,7 +321,7 @@ being moved, or agents say that it has one; also while it is not known what it h
 has not connected since the coordinator started or the database is from a backup. It lists
 them, and which of them `orbd orb move <orb> --to <agent>` (below) can still move off it (both
 agents must be connected for that). An agent that is dead for good is removed with `--force`:
-its orbs stay recorded on it, and no job for them works any more, a delete neither. Either way
+its orbs stay recorded on it as `lost`, and no job for them works any more, a delete neither. Either way
 it says what becomes of unfinished moves. `orbd agent list` shows
 each agent's orbs, its reservations against its capacity, and its disk: free, allocated
 by orbd, reserved and limit (also exported as `orbd_agent_disk_*_bytes` and

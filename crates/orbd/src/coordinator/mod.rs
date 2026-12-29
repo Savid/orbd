@@ -219,7 +219,9 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     };
     let core_task = tokio::spawn(core.run(core_rx, shutdown.clone()));
     let socket = config.dispatch_socket();
+    let down = crate::amp::provider::Down::default();
     let orbs = orbd_proto::control::v1::orbs_server::OrbsServer::new(orbs::OrbsService {
+        providers_down: down.clone(),
         core: core_tx.clone(),
         db: db_for_admin,
         backends: backends_for_admin,
@@ -257,7 +259,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     tracing::info!(socket = %socket.display(), "dispatch socket ready");
 
     // Providers poll Amp only after recovery and with the socket accepting.
-    let providers = crate::amp::provider::spawn_all(&config, &socket, shutdown.clone())?;
+    let providers = crate::amp::provider::spawn_all(&config, &socket, down, shutdown.clone())?;
 
     shutdown.cancelled().await;
     let _ = dispatch.await;

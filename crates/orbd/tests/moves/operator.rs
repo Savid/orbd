@@ -61,7 +61,10 @@ fn an_agent_with_orbs_is_not_removed() {
             "agent::move::releasing=1*sleep(4000)",
             "",
             "",
-            ("it is on this agent", "the old copy here is left behind"),
+            (
+                "it is on this agent",
+                "this agent may still have an old copy",
+            ),
         ),
     ];
     each(&cases, |(phase, at_a, at_b, source, target)| {
@@ -125,7 +128,11 @@ fn an_agent_that_is_dead_is_removed_by_force() {
     kept(&c, A, "cannot be moved while its agent is not connected");
     let j = remove(&c, A, &["--force"]);
     assert_ok(&j, "by force");
-    assert!(j.stderr.contains("amp-1: asleep"), "{}", j.stderr);
+    assert!(
+        j.stderr.contains("amp-1: lost with this agent (asleep"),
+        "{}",
+        j.stderr
+    );
     assert_ok(&remove(&c, A, &[]), "again");
     // An id with a token only.
     c.join_token("agent-x");

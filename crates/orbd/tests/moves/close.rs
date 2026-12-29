@@ -379,7 +379,7 @@ fn an_old_copy_is_listed() {
     assert_ok(&job.join().unwrap(), "move");
     wait_phase(&c, "releasing");
     let (from, to) = (close(&c, A), close(&c, B));
-    let old = "amp-1: it is on agent-b; the old copy here is left behind";
+    let old = "amp-1: it is on agent-b; this agent may still have an old copy";
     assert!(from.contains(old), "{from}");
     let new = "amp-1: it is on this agent; agent-a may still have a copy";
     assert!(to.contains("not empty") && to.contains(new), "{to}");
@@ -390,6 +390,10 @@ fn an_old_copy_is_listed() {
     std::fs::remove_dir_all(state_dir(&c, B)).unwrap();
     c.wait_connected(0);
     assert_ok(&c.admin(&["agent", "remove", B, "--force"]), "remove");
+    // The old copy is on an agent that is away: the orb is not lost.
+    let show = c.admin(&["orb", "show", "amp-1"]).stdout;
+    assert_ne!(c.orb_rows()[0].1, "lost");
+    assert!(!show.contains("cannot go on"), "{show}");
     c.start_agent(A, "");
     c.wait_connected(1);
     let said = close(&c, A);

@@ -280,6 +280,15 @@ pub fn csr_key_sha256(der: &[u8]) -> Result<String> {
     Ok(key_sha256(parse_csr(der)?.public_key.der_bytes()))
 }
 
+/// Whether a CSR is for the key `key_sha256`. Its signature is not verified: that is what costs.
+pub fn csr_names_key(der: &[u8], key_sha256: &str) -> bool {
+    use x509_parser::{certification_request::X509CertificationRequest, prelude::FromDer};
+    X509CertificationRequest::from_der(der).is_ok_and(|(_, csr)| {
+        let info = &csr.certification_request_info;
+        self::key_sha256(&info.subject_pki.subject_public_key.data) == key_sha256
+    })
+}
+
 /// The DER body of the first PEM block in `pem`.
 pub fn pem_body(pem: &str) -> Result<Vec<u8>> {
     let body: String = pem

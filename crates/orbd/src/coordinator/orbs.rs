@@ -20,7 +20,7 @@ use crate::model::{
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::dispatch_event::Event;
 use orbd_proto::control::v1::orbs_server::Orbs;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -35,6 +35,7 @@ pub struct OrbsService {
     /// Which threads are archived, when the coordinator asks Amp.
     pub(super) threads: Option<crate::amp::threads::Threads>,
     pub(super) moves: super::moves::Views,
+    pub(super) providers_down: crate::amp::provider::Down,
 }
 
 /// Commands read per orb for its failures and its open command.
@@ -69,6 +70,8 @@ struct Snapshot {
     failed_deletes: HashMap<OrbId, DeleteLeft>,
     /// Where orbs being moved are going.
     moving_to: HashMap<OrbId, String>,
+    /// Started, and on an agent that was removed.
+    lost: HashSet<OrbId>,
 }
 
 #[tonic::async_trait]
@@ -83,6 +86,11 @@ impl Orbs for OrbsService {
         Ok(Response::new(pb::ListOrbsResponse {
             orbs,
             wake_rooms: self.wake_rooms(&snap).await.map_err(internal)?,
+            providers_down: {
+                let down = self.providers_down.lock();
+                let down = down.unwrap_or_else(|e| e.into_inner());
+                down.values().cloned().collect()
+            },
             checks_threads: self.threads.is_some(),
             threads_error: self
                 .threads
@@ -426,6 +434,10 @@ impl OrbsService {
     /// Reads what `infos` needs for `orbs`: per orb, with its indexes.
     async fn snapshot(&self, orbs: &[Live], commands: u32) -> Result<Snapshot, Status> {
         let ids: Vec<(OrbId, bool)> = orbs.iter().map(|(o, _, tomb)| (o.id, *tomb)).collect();
+        let used = orbs
+            .iter()
+            .filter(|(o, _, tomb)| !tomb && !store::never_started(o));
+        let used: Vec<_> = used.map(|(o, ..)| (o.id, o.location.clone())).collect();
         let backends: Vec<String> = self.backends.keys().map(|b| b.to_string()).collect();
         self.db
             .call(move |c| {
@@ -444,7 +456,14 @@ impl OrbsService {
                     let cmds = store::orb_commands(c, id, commands)?;
                     activity.insert(id, (cmds, store::last_active(c, id)?));
                 }
+                let mut lost = HashSet::new();
+                for (id, at) in used {
+                    if crate::backend::fleet::is_removed(c, &at)? {
+                        lost.insert(id);
+                    }
+                }
                 Ok(Snapshot {
+                    lost,
                     activity,
                     requests: store::all_requests(c)?,
                     pools,
@@ -569,6 +588,8 @@ impl OrbsService {
             if let Some(v) = views.get(&orb.id).filter(|v| doubt(v)) {
                 wake_blockers.push(blocker(FailureCode::BackendUnavailable, v.problem.clone()));
             }
+            // With a move that is not over, or a copy elsewhere, there may be one to go back to.
+            let lost = snap.lost.contains(&orb.id) && !views.contains_key(&orb.id);
             drop(views);
             let mut failures = failing(&outcomes(orb, *created, commands, &snap.requests));
             let failures_since_success = failures.len() as u32;
@@ -599,6 +620,8 @@ impl OrbsService {
                 agent_id,
                 state: if *tombstoned {
                     "deleting".into()
+                } else if lost {
+                    "lost".into()
                 } else {
                     state_label(state)
                 },
