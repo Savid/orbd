@@ -26,18 +26,19 @@ creates and stops them. The obvious version, a container per orb, falls short:
 - Spreading orbs across several machines means writing placement, locking and retries
   yourself, because Amp can deliver the same job twice.
 
-orbd runs each orb in a VM that sleeps to disk: a sleeping orb uses no host RAM, wakes in
-about 0.3 s with its processes intact, and has `/dev/kvm`. One coordinator serves many
-hosts, and hosted [Boat](#boat) sandboxes.
+orbd runs each orb in a VM of its own. A sleeping orb gives its RAM back, after 20 minutes or
+as soon as another orb needs it, and wakes in under a second with its processes intact. Orb
+types can have `/dev/kvm`, on hosts that allow it. One coordinator serves many hosts, and
+hosted [Boat](#boat) sandboxes.
 
 ## How it works
 
 A coordinator runs `amp orb provider` for an Amp orb provider whose orb types say what
 an orb gets (e.g. `4vcpu-8gb`, `kvm-4vcpu-8gb`) and places each orb on an agent or
 Boat. Agents run on your own x86_64 hosts (or [Apple Silicon Macs](#macos-agents)),
-dial the coordinator over mutual-TLS gRPC, and run orbs in QEMU, Firecracker or Docker.
-Coordinator and agent are the same static `orbd` binary; the coordinator also runs on
-aarch64.
+dial the coordinator over mutual-TLS gRPC, and run orbs in Firecracker, or in QEMU if
+their type has `kvm` and on Macs. Coordinator and agent are the same static `orbd` binary;
+the coordinator also runs on aarch64.
 
 > **Early.** Configuration and on-disk formats may still change.
 
@@ -61,13 +62,12 @@ aarch64.
 
 Measured on a Ryzen 9 7940HS with a 2 vCPU / 4 GiB orb on Amp's orb image.
 
-|                         | QEMU           | Firecracker | Docker      |
-| ----------------------- | -------------- | ----------- | ----------- |
-| Wake                    | ~0.3 s         | ~0.05 s     | ~0.5 s      |
-| Processes kept on sleep | ✅             | ✅          | ❌          |
-| No host RAM while asleep | ✅            | ✅          | ✅          |
-| `/dev/kvm` in the orb   | opt-in (amd64) | ❌          | ❌          |
-| Status                  | ✅ works       | ✅ works    | ✅ works    |
+|                          | Firecracker (most orbs) | QEMU (`kvm` types, Macs) |
+| ------------------------ | ----------------------- | ------------------------ |
+| Wake                     | ~0.05 s                 | ~0.3 s                   |
+| Processes kept on sleep  | ✅                      | ✅                       |
+| Host RAM free on sleep   | after 20 min, or sooner if needed (`ORBD_SLEEP_HOLD_MINUTES`) | at once |
+| `/dev/kvm` in the orb    | ❌                      | `kvm` types, on agents with `ORBD_NESTED_KVM=true` |
 
 ## Build
 
@@ -117,20 +117,27 @@ Static binaries for x86_64 and aarch64 are attached to each release.
    turned into the same offerings when it is loaded.
 
    ```sh
-   docker run -d --name orbd -p 7443:7443 -v orbd:/var/lib/orbd \
-     -v ./orbd.yaml:/etc/orbd/orbd.yaml -v ./tokens:/etc/orbd/tokens:ro \
-     ghcr.io/samcm/orbd coordinator
+   docker run -d --name orbd --restart unless-stopped -p 7443:7443 \
+     -v orbd:/var/lib/orbd -v ./orbd.yaml:/etc/orbd/orbd.yaml:ro \
+     -v ./tokens:/etc/orbd/tokens:ro ghcr.io/samcm/orbd coordinator
    docker exec orbd orbd join-token host-1   # single use, valid for an hour
    ```
+
+   If the last command says that it cannot connect, the coordinator is still starting: run it
+   again after a few seconds.
 
 3. **Agents** (x86_64), one token each:
 
    ```sh
-   docker run -d --stop-timeout 300 \
+   docker run -d --name orbd-agent --restart unless-stopped --stop-timeout 300 \
      --cap-add SYS_ADMIN --cap-add NET_ADMIN --device /dev/kvm --device /dev/net/tun \
      --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
      -v orbd-agent:/var/lib/orbd -e ORBD_JOIN=<token> ghcr.io/samcm/orbd agent
    ```
+
+   To run it on the coordinator's own host, put both on one Docker network (`docker network
+   create orbd`, then `--network orbd` for each) and set `public_url: https://orbd:7443`. Other
+   hosts can join later through `extra_urls` (below).
 
    Agents run only VM orbs and give no orb `/dev/kvm` unless told to: add
    `-e ORBD_NESTED_KVM=true` on the agents meant for `kvm` orb types. Set
@@ -170,7 +177,22 @@ Static binaries for x86_64 and aarch64 are attached to each release.
    the agent itself stays root-equivalent on the host (`CAP_SYS_ADMIN` with a writable
    `/proc/sys`).
 
-Threads you create on that provider in Amp then run on your hosts.
+4. **Check it:**
+
+   ```sh
+   docker logs orbd 2>&1 | grep -i reject    # nothing: Amp takes the provider token
+   docker exec orbd orbd status              # each agent is `connected`
+   docker exec orbd-agent orbd doctor        # on the agent's host: every line says ok
+   docker logs orbd-agent 2>&1 | grep "image ready"
+   ```
+
+   An agent first downloads and unpacks Amp's image, several GB. Until its log says `image
+   ready`, new orbs fail there with `image not ready`. `orbd status` does not notice a wrong
+   provider token.
+
+Threads you create on that provider in Amp then run on your hosts; `docker exec orbd orbd orb
+list` shows their orbs. See also [When something is down](#when-something-is-down), [Updating
+orbd](#updating-orbd) and [What to back up](#what-to-back-up).
 
 Agents that cannot dial `public_url` (another network, or one reached over a VPN such as
 Tailscale) can use another address of the same listener: list it in `extra_urls`
@@ -182,8 +204,9 @@ enrolled URL is not changed), without enrolling again.
 The coordinator creates its CA and keys in its volume on first start; keep that volume.
 Agents detect their runtime and capacity (override with `ORBD_CAPACITY_VCPUS`,
 `ORBD_CAPACITY_MEMORY_MIB`, `ORBD_CAPACITY_DISK_GIB`); orbs use DNS `1.1.1.1` and `9.9.9.9`
-(`ORBD_DNS`). Each VM orb has its own private network, `10.0.2.0/24` (the orb is `.15`,
-its gateway `.2`); if workloads in orbs use that subnet, e.g. Docker Compose networks,
+(`ORBD_DNS`). An agent keeps max(4 GiB, 10%) of its host's memory free
+(`ORBD_MEMORY_RESERVE_GIB`), so a host with 8 GB has no room for a 4 GiB orb. Each VM orb
+has its own private network, `10.0.2.0/24` (the orb is `.15`, its gateway `.2`); if workloads in orbs use that subnet, e.g. Docker Compose networks,
 set another with `ORBD_GUEST_NETWORK` (e.g. `10.200.0.0/24`). It applies to orbs created
 afterwards; existing orbs keep theirs.
 
@@ -755,8 +778,9 @@ checks). Orb types without
 `kvm` run only in Firecracker, so an agent without it takes none of them, and with nested
 KVM off (the default) no orbs at all; it warns when it starts. VM orbs run in their own
 network namespace behind NAT and cannot reach the agent itself, each other or private
-networks (see above). A sleeping orb wakes only on the VMM build and CPU it slept on, so
-after an upgrade it cold-boots once; the agent deletes such memory checkpoints when it
+networks (see above). A sleeping orb wakes with its processes only on the VMM build and CPU it
+slept on, a QEMU orb also only with the same guest kernel. After an update that changes one of
+them it boots once from its disk; the agent deletes such memory checkpoints when it
 starts, as it deletes every checkpoint that was restored or superseded.
 
 ### Pools
@@ -945,6 +969,85 @@ own question is answered, it warns that a firewall drops forwarded orb traffic, 
 these fixes; if neither is, it says the check was inconclusive. `orbd doctor` runs the
 same check where the agent runs (as root; `docker exec <agent> orbd doctor` for one in a
 container).
+
+### When something is down
+
+Start with `docker exec orbd orbd status`: it lists what is wrong, worst first, each with a
+command to look further. Then `docker logs orbd` and, on the host, `docker logs orbd-agent`.
+
+**A host is down.** Its orbs can't wake, pause or be deleted until it is back; new orbs go to the
+other hosts. Nothing else needs doing: bring it back, and the agent starts with Docker and
+connects by itself. Orbs keep their files. Those that ran go on where they were if the agent had
+time to save them (Docker's own stop time counts too, see `TimeoutStopSec` above). After a crash
+or a power cut they boot from their disks, without their processes and without what was not yet
+written to disk. Do not leave a host off for more than a month: an agent's certificate lasts 90
+days and is renewed from day 60 while it runs, `orbd agent list` shows what is left, and an
+agent whose certificate has expired is refused for good.
+
+**A host is gone for good.** Its orbs are gone with its disk. If the disk still works, put it
+into another machine and start the agent there with the same state directory. If not, `orbd agent
+remove <id> --force` takes the agent off the list. Threads whose orb was there can't go on; start
+new ones. A new or reinstalled host needs a new name in `orbd join-token`.
+
+**The coordinator is down.** Running orbs go on, and agents connect again by themselves once it is
+back. Until then no orb starts, wakes or sleeps. If its host is lost, start it elsewhere from
+your copy of its state ([below](#what-to-back-up)), at the same `public_url`.
+
+### Updating orbd
+
+The state is in the volumes, so replace the containers: the coordinator first, then one agent
+after the other.
+
+```sh
+docker pull ghcr.io/samcm/orbd
+docker stop orbd && docker rm orbd              # then the coordinator's `docker run` again
+docker stop orbd-agent && docker rm orbd-agent  # then the agent's, without ORBD_JOIN
+```
+
+- **Use `docker stop` for an agent**, not `docker rm -f` or `docker kill`: it saves its running
+  orbs, and the new agent starts them again. Killed, they lose their processes. Never remove
+  its volume: the orbs are in it.
+- Copy the coordinator's state first ([below](#what-to-back-up)).
+- `latest` is the newest release. To choose one yourself, use its tag, e.g.
+  `ghcr.io/samcm/orbd:v0.6.0`. Its [release notes](https://github.com/samcm/orbd/releases) say
+  what changed.
+- If the new version has another Firecracker or QEMU, or for QEMU orbs another guest kernel,
+  sleeping and running orbs boot once from their disks and lose their processes.
+
+### What to back up
+
+**The coordinator's state:** its volume holds the keys that agents trust and the record of which
+orb is where. A new coordinator without it knows neither, and the orbs on your hosts can't be
+used any more. Copy it after adding an agent and before each update, and keep `orbd.yaml` and the
+tokens with it. The coordinator stands still for the copy, for a few seconds:
+
+```sh
+docker stop orbd
+docker run --rm --entrypoint sh -v orbd:/state:ro -v "$PWD:/backup" ghcr.io/samcm/orbd \
+  -c 'umask 077; tar czf /backup/orbd-state.tgz -C /state .'
+docker start orbd
+```
+
+The file holds secret keys. To use it, unpack it into an empty volume before the coordinator's
+first start there:
+
+```sh
+docker run --rm --entrypoint tar -v orbd:/state -v "$PWD:/backup:ro" ghcr.io/samcm/orbd \
+  xzf /backup/orbd-state.tgz -C /state
+```
+
+Never run two coordinators from one copy. An old copy does not know what happened since: read
+"Restored backups" above, and connect all agents before you do anything else.
+
+**The orbs themselves are not backed up:** each is only on its host. Push work that matters. Do
+not put an old copy of an agent's volume back either, it loses what its orbs did since.
+
+### Metrics
+
+Both parts can serve Prometheus metrics at `/metrics`, without a password, off by default. For the
+coordinator set `metrics_listen: 0.0.0.0:9464` in `orbd.yaml`, for an agent
+`ORBD_METRICS_LISTEN=0.0.0.0:9465`, and publish the port only where your Prometheus can reach it,
+e.g. `-p 127.0.0.1:9464:9464`.
 
 ### Upgrading to 0.4
 

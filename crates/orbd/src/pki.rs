@@ -172,8 +172,9 @@ impl Ca {
         if !dir.exists() {
             if !first_init {
                 bail!(
-                    "{} is missing but coordinator state exists; refusing to create a new CA \
-                     (restore it, or delete the state directory to start over)",
+                    "{} is missing but coordinator state exists; refusing to create a new CA, \
+                     which no enrolled agent would trust. Put it back from a copy of the state \
+                     directory. Keep that directory: it is the record of the agents and orbs",
                     dir.display()
                 );
             }
