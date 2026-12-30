@@ -256,8 +256,8 @@ pub enum BackendEvent {
         location: Location,
         only: Option<crate::model::OrbId>,
         copies: Vec<(crate::model::OrbId, crate::model::OrbVersion)>,
-        /// Why it could not fetch `only`.
-        failure: Option<crate::model::CommandFailure>,
+        /// Why it could not fetch `only`, and by which fetch, if it says so.
+        failure: Option<(Option<crate::model::FetchId>, crate::model::CommandFailure)>,
     },
     /// Orb states observed outside any command (a VM that exited on its own). One that runs
     /// counts only with `asked_ms`: when its host was asked.

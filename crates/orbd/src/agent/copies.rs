@@ -11,7 +11,8 @@
 use super::arrivals::{failed, make_dir, remove_dir, runtime_failure, track, would_take};
 use super::{Shared, db, executor, maintenance};
 use crate::model::{
-    CommandFailure, FailureCode, Fetch, OrbDefinition, OrbId, OrbState, StableOrbState, wire,
+    CommandFailure, FailureCode, Fetch, FetchId, OrbDefinition, OrbId, OrbState, StableOrbState,
+    wire,
 };
 use anyhow::{Context, Result, ensure};
 use orbd_proto::control::v1 as pb;
@@ -32,8 +33,8 @@ pub(crate) struct Order {
     fetch: Option<(Fetch, CancellationToken)>,
 }
 
-/// By orb: which version, and what ends it.
-pub(crate) type Fetching = Mutex<HashMap<OrbId, (String, CancellationToken)>>;
+/// By orb: which version, by which fetch, and what ends it.
+pub(crate) type Fetching = Mutex<HashMap<OrbId, (String, FetchId, CancellationToken)>>;
 
 /// The files a wake of the orb would read, as they are now: names, sizes and times of change.
 async fn stamp(sh: &Shared, orb: &OrbDefinition) -> Result<String> {
@@ -105,7 +106,12 @@ pub(super) async fn report(sh: &Shared, orb: Option<OrbId>) -> Result<()> {
     report_with(sh, orb, None).await
 }
 
-async fn report_with(sh: &Shared, orb: Option<OrbId>, not: Option<CommandFailure>) -> Result<()> {
+/// `not`: why that fetch did not bring it.
+async fn report_with(
+    sh: &Shared,
+    orb: Option<OrbId>,
+    not: Option<(FetchId, CommandFailure)>,
+) -> Result<()> {
     let copies = sh.db.call(move |c| db::copies(c, orb)).await?;
     let ev = pb::agent_event::Event::Copies(pb::Copies {
         orb_id: orb.map(|o| o.to_string()).unwrap_or_default(),
@@ -113,7 +119,8 @@ async fn report_with(sh: &Shared, orb: Option<OrbId>, not: Option<CommandFailure
             .into_iter()
             .map(|(orb_id, version)| pb::Copy { orb_id, version })
             .collect(),
-        failure: not.as_ref().map(Into::into),
+        failure: not.as_ref().map(|(_, f)| f.into()),
+        failed_fetch_id: not.map(|(id, _)| id.to_string()).unwrap_or_default(),
     });
     sh.send_control_wait(pb::AgentEvent { event: Some(ev) })
         .await;
@@ -142,17 +149,19 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::CopyOrder) -> Result<()> {
     let (id, generation, version) = (orb.id, o.generation, o.version);
     let fetch = {
         let mut now = sh.fetching.lock().unwrap_or_else(|e| e.into_inner());
-        if fetch.is_some() && now.get(&id).is_some_and(|(v, _)| *v == version) {
+        if let (Some(f), Some((_, of, _))) = (&fetch, now.get(&id))
+            && *of == f.id
+        {
             return Ok(()); // said again
         }
         // To delete an older copy says nothing of the version that is just arriving.
-        let ends = fetch.is_some() || now.get(&id).is_some_and(|(v, _)| *v == version);
-        if ends && let Some((_, cancel)) = now.remove(&id) {
+        let ends = fetch.is_some() || now.get(&id).is_some_and(|(v, ..)| *v == version);
+        if ends && let Some((.., cancel)) = now.remove(&id) {
             cancel.cancel();
         }
         fetch.map(|f| {
             let cancel = sh.draining.child_token();
-            now.insert(id, (version.clone(), cancel.clone()));
+            now.insert(id, (version.clone(), f.id, cancel.clone()));
             (f, cancel)
         })
     };
@@ -200,7 +209,8 @@ pub(super) async fn run(sh: &Arc<Shared>, o: &Order) {
     // First what is free now: a wake that waited for this is placed by it.
     super::measure_disk(sh).await;
     sh.send_control_wait(super::session::heartbeat(sh)).await;
-    if let Err(e) = report_with(sh, Some(id), r.err()).await {
+    let fetch = o.fetch.as_ref().map(|(f, _)| f.id);
+    if let Err(e) = report_with(sh, Some(id), fetch.zip(r.err())).await {
         tracing::warn!(orb = %id, error = %format!("{e:#}"), "reading which copies are here");
     }
 }

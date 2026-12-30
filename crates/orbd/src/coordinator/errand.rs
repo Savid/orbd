@@ -16,6 +16,7 @@ use super::pull::Latest;
 use super::store;
 use super::types::*;
 use crate::backend::OrbHost;
+use crate::backend::fleet::backup::Handle;
 use crate::model::*;
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
@@ -455,6 +456,11 @@ impl Core {
         let OrbHost {
             connected, store, ..
         } = self.orb_host(&e.to, orb);
+        // One that is still being opened gets a while for it.
+        let unusable = |s: &Handle| match self.settling() {
+            true => s.hurry(orb),
+            false => s.hurry(orb).or_else(|| s.problem()),
+        };
         let last = last.unwrap_or_else(|| "for a reason that is not known any more".into());
         let Some(v) = orb.location.stored() else {
             let at = name(&orb.location);
@@ -473,7 +479,7 @@ impl Core {
                 Next::Pause
             } else if !at_rest(orb) {
                 Next::Failed(format!("it is {}", state_label(&orb.observation.state)))
-            } else if let Some(why) = self.backups.as_ref().and_then(|s| s.hurry(orb)) {
+            } else if let Some(why) = self.backups.as_ref().and_then(unusable) {
                 Next::Failed(format!("it could not be stored: {why}"))
             } else {
                 Next::Wait("being stored")
@@ -485,13 +491,18 @@ impl Core {
             Latest::No(r) => return Ok(Next::Failed(r.message)),
         }
         if self.copies_of(orb, v).await?.contains(&e.to) {
+            let Some(store) = store else {
+                return Ok(Next::Failed(match connected {
+                    true => format!("{its} has it, and does without the store now"),
+                    false => format!("{its} has it, and is not connected"),
+                }));
+            };
             let asleep = asleep(orb);
             let memory = match &self.backups {
                 Some(s) => s.stored(orb.id, v).await.ok().and_then(|s| s.memory),
                 None => None,
             };
-            let keeps =
-                asleep && memory.is_some_and(|m| store.is_some_and(|s| s.memory == m.needs));
+            let keeps = asleep && memory.is_some_and(|m| store.memory == m.needs);
             return Ok(match (e.ran && keeps, e.woken) {
                 (true, false) => Next::Wake,
                 (true, true) => Next::Failed(format!("{its} has it, and did not wake it: {last}")),

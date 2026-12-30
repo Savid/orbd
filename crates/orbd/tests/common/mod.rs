@@ -8,7 +8,7 @@ use orbd::model::OrbId;
 use orbd::runtime::fake::{FakeOrbState, load_orb_state};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -38,7 +38,11 @@ fn free_port() -> (u16, UdpSocket) {
         let Ok(held) = UdpSocket::bind(("127.0.0.1", port)) else {
             continue;
         };
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        // Not by listening there: macOS marks a socket close-on-exec only after it made it. A
+        // child that another test starts in between has the listener too, and with it the port,
+        // for as long as it lives.
+        let free = TcpStream::connect(("127.0.0.1", port));
+        if free.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) {
             return (port, held);
         }
     }

@@ -749,6 +749,8 @@ message Copies {
   repeated Copy copies = 2;
   // Of one orb: why it could not be fetched (CopyOrder.fetch).
   optional CommandFailure failure = 3;
+  // Which fetch that was (Fetch.id). Empty: the agent is older, and does not say.
+  string failed_fetch_id = 4;
 }
 
 message Copy {

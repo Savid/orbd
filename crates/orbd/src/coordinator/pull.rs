@@ -812,7 +812,7 @@ impl Core {
         at: &Location,
         only: Option<OrbId>,
         copies: &[(OrbId, OrbVersion)],
-        failure: Option<CommandFailure>,
+        failure: Option<(Option<FetchId>, CommandFailure)>,
     ) -> Result<()> {
         let there = |(orb, t): (&OrbId, &Trip)| {
             let has = copies.iter().any(|(o, v)| o == orb && *v == t.version);
@@ -831,8 +831,11 @@ impl Core {
             self.pulls.failed.remove(&orb);
             self.end_trip(orb, None).await?;
         }
-        if let (Some(orb), Some(f)) = (only, failure)
-            && self.pulls.trips.get(&orb).is_some_and(|t| t.at == *at)
+        // That of an earlier trip says nothing of this one.
+        if let (Some(orb), Some((id, f))) = (only, failure)
+            && let Some(t) = self.pulls.trips.get(&orb)
+            && t.at == *at
+            && id.is_none_or(|id| id == t.id)
         {
             self.end_trip(orb, Some(f.message)).await?;
         }

@@ -841,6 +841,8 @@ impl Inner {
                 });
             }
             E::Copies(c) => {
+                let fetch = crate::model::FetchId::parse(&c.failed_fetch_id).ok();
+                let failure = c.failure.as_ref().map(TryInto::try_into).transpose()?;
                 let copy = |p: &pb::Copy| {
                     Ok((
                         wire::orb_id(&p.orb_id)?,
@@ -858,7 +860,7 @@ impl Inner {
                         .iter()
                         .map(copy)
                         .collect::<Result<_, wire::WireError>>()?,
-                    failure: c.failure.as_ref().map(TryInto::try_into).transpose()?,
+                    failure: failure.map(|f| (fetch, f)),
                 });
             }
             // Unsolicited: an orb the agent saw stop outside any command.

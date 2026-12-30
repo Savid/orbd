@@ -186,7 +186,7 @@ impl Core {
         at: Location,
         only: Option<OrbId>,
         copies: Vec<(OrbId, OrbVersion)>,
-        failure: Option<CommandFailure>,
+        failure: Option<(Option<FetchId>, CommandFailure)>,
     ) -> Result<()> {
         let (l, v) = (at.clone(), copies.clone());
         self.db.call(move |c| replace(c, &l, only, &v)).await?;

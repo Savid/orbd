@@ -372,7 +372,7 @@ struct Backoff {
 
 #[derive(Default)]
 struct Now {
-    /// Why there are no backups. None: there are.
+    /// Why there are no backups. None: there are, or the store is being opened for the first time.
     problem: Option<String>,
     /// Under way, of an orb each.
     tasks: Vec<Task>,
@@ -416,6 +416,14 @@ struct Now {
     hurried: HashSet<OrbId>,
     /// What agents may read for each trip under way.
     trips: HashMap<FetchId, Arc<HashSet<String>>>,
+}
+
+impl Now {
+    /// Why the store cannot be used now, if so.
+    fn unusable(&self) -> Option<String> {
+        let unopened = || (!self.open).then(|| "the store has not been opened yet".to_owned());
+        self.problem.clone().or_else(unopened)
+    }
 }
 
 pub struct Backups {
@@ -1114,10 +1122,6 @@ impl Backups {
             }
             None => String::new(),
         };
-        let now = Now {
-            problem: Some("the store has not been opened yet".into()),
-            ..Now::default()
-        };
         Ok(Self {
             remote: Remote::new(bucket, 0, PATIENCE, &ca)?,
             key_file: c
@@ -1131,7 +1135,7 @@ impl Backups {
             ca,
             upload: c.upload_mbit.saturating_mul(1_000_000 / 8),
             download: c.download_mbit.saturating_mul(1_000_000 / 8),
-            now: Mutex::new(now),
+            now: Mutex::default(),
             saving: Default::default(),
             wake: Notify::new(),
         })
@@ -1724,7 +1728,7 @@ impl Backups {
     fn status(&self) -> pb::BackupStatus {
         let now = self.now();
         pb::BackupStatus {
-            problem: now.problem.clone().unwrap_or_default(),
+            problem: now.unusable().unwrap_or_default(),
             unreadable: now.unreadable.clone(),
             stored_bytes: now.sizes.values().sum(),
             warn_bytes: self.warn,
@@ -2827,9 +2831,10 @@ impl Handle {
     }
     /// Why the store cannot be used, if so.
     pub fn problem(&self) -> Option<String> {
-        self.get()?.now().problem.clone()
+        self.get()?.now().unusable()
     }
-    /// `orb`, at rest on its agent, is to be stored now. Why it cannot be, if so.
+    /// `orb`, at rest on its agent, is to be stored now, or once the store is open. Why it cannot
+    /// be, if so.
     pub fn hurry(&self, orb: &OrbRecord) -> Option<String> {
         let b = self.get()?;
         if let Some(why) = obstacle(&self.0.lock(), orb) {
@@ -2856,7 +2861,7 @@ impl Handle {
     pub async fn stored(&self, orb: OrbId, v: &OrbVersion) -> Result<Stored> {
         let b = self.get().context("no backup store is configured")?;
         if b.master.get().is_none() {
-            let why = b.now().problem.clone().unwrap_or_default();
+            let why = b.now().unusable().unwrap_or_default();
             bail!("it is not open: {why}");
         }
         b.stored(&self.0.db, orb, v).await
@@ -2967,7 +2972,7 @@ impl Handle {
             .get()
             .ok_or_else(|| Status::failed_precondition("no backup store is configured"))?;
         if !b.is_open() {
-            let why = b.now().problem.clone().unwrap_or_default();
+            let why = b.now().unusable().unwrap_or_default();
             return Err(Status::unavailable(format!("the store is not open: {why}")));
         }
         Ok(b)

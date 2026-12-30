@@ -2733,18 +2733,23 @@ fn a_fetch_goes_on_once_the_store_is_read() {
 }
 
 /// If the store cannot be read after a restart, a fetch ends as its job does, and no room is held
-/// for it.
+/// for it. The agent still tries; that does not count against the next fetch, once the store is
+/// back.
 #[test]
 fn a_fetch_ends_with_its_job() {
     let store = Store::new("");
     let mut c = asleep_in(Cluster::new(&[A, B], 1), &store, &[A, B], 2, "");
     wait_backup(&c);
     c.kill_agent(A);
-    restart(&mut c, "coordinator::pull::begun=return", 1);
-    let job = c.dispatch_bg("spawn", "amp-1", &[]);
-    c.wait_coordinator_crash(LONG);
     let s = store.fake.as_ref().unwrap();
-    s.with(|s| s.fail = Some(503));
+    s.with(|s| s.hold = Some("/data/".into()));
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    wait_until(LONG, "the agent to fetch it", || {
+        std::fs::read_dir(state_dir(&c, B).join("arriving")).is_ok_and(|d| d.count() > 0)
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    c.kill_coordinator();
+    s.with(|s| (s.fail, s.hold) = (Some(503), None));
     c.start_coordinator("");
     c.wait_connected(1);
     refused(&c.dispatch("spawn", "amp-2", &[]), "");
@@ -2752,6 +2757,10 @@ fn a_fetch_ends_with_its_job() {
     wait_until(LONG / 4, "its room", || {
         c.dispatch("spawn", "amp-2", &[]).code == 0
     });
+    assert_ok(&c.dispatch("delete", "amp-2", &[]), "delete");
+    s.with(|s| s.fail = None);
+    store_open(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
 }
 
 /// A move goes on after a restart of the coordinator, and the orb runs there: what has not been
@@ -2759,7 +2768,7 @@ fn a_fetch_ends_with_its_job() {
 #[test]
 fn a_move_goes_on_after_a_restart() {
     std::thread::scope(|s| {
-        for at in ["stored", "fetched", "arrived"] {
+        for at in ["stored", "unread", "fetched", "arrived"] {
             s.spawn(move || move_and_restart(at));
         }
     });
@@ -2776,7 +2785,7 @@ fn move_and_restart(at: &str) {
     }
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     let s = store.fake.as_ref().unwrap();
-    if at == "stored" {
+    if at == "stored" || at == "unread" {
         s.with(|s| s.slow_put = Duration::from_secs(3));
     }
     let mut mover = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
@@ -2796,6 +2805,11 @@ fn move_and_restart(at: &str) {
         c.wait_connected(1);
         std::thread::sleep(Duration::from_secs(3));
         c.start_agent(B, "");
+    } else if at == "unread" {
+        wait_until(LONG, "it to be asleep", || info(&c)["state"] == "asleep");
+        assert_eq!(info(&c)["stored"], false);
+        c.kill_coordinator();
+        start_unread(&mut c, &store, 2);
     } else {
         c.wait_coordinator_crash(LONG);
         start_unread(&mut c, &store, 2);
@@ -2807,6 +2821,53 @@ fn move_and_restart(at: &str) {
     assert_eq!(info(&c)["agent_id"], B, "[{at}]");
     let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
     assert!(!log.contains("an orb was not moved"), "[{at}] {log}");
+}
+
+/// The store accepts requests after a restart, and never answers: an orb that has yet to be stored
+/// does not wait for it for long.
+#[test]
+fn a_move_and_a_silent_store() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 6);
+    stored_on(&c, A);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.slow_put = LONG * 10);
+    let mut mover = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
+        .args(["orb", "move", "amp-1", "--to", B, "--config"])
+        .arg(c.root().join("coordinator.yaml"))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until(LONG, "it to be asleep", || info(&c)["state"] == "asleep");
+    assert_eq!(info(&c)["stored"], false);
+    s.with(|s| s.hold = Some(String::new()));
+    c.kill_coordinator();
+    let _ = mover.wait();
+    c.start_coordinator("");
+    wait_until(LONG * 3 / 2, "it to run again", || {
+        info(&c)["state"] == "running"
+    });
+    assert_eq!(info(&c)["agent_id"], A);
+}
+
+/// The agent that has it by then does not come back: the orb is woken elsewhere, and nobody is
+/// told that it was moved.
+#[test]
+fn a_move_to_an_agent_that_stays_away() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 6);
+    stored_on(&c, A);
+    restart(&mut c, "coordinator::pull::ended=return", 2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ne!(move_to_b(&c, &[]).code, 0);
+    c.wait_coordinator_crash(LONG);
+    c.kill_agent(B);
+    c.start_coordinator("");
+    wait_until(LONG * 2, "it to run", || info(&c)["state"] == "running");
+    assert_eq!(info(&c)["agent_id"], A);
+    let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
+    assert!(!log.contains("moved an orb"), "{log}");
 }
 
 /// No other host may have what is not in the store: the orb waits for its own.
