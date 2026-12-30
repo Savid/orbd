@@ -27,7 +27,7 @@ use crate::model::{
     PausePolicy, PoolId, Resources, RuntimeKind, SnapshotRequirement, SpecTemplate,
 };
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -96,12 +96,24 @@ pub struct CoordinatorConfig {
     pub backup: Option<BackupConfig>,
     /// Commands that start and stop the agents' hosts.
     pub wake: Option<WakeConfig>,
+    /// What there is to say of pools, by name.
+    #[serde(default)]
+    pub pools: BTreeMap<PoolId, PoolConfig>,
     /// The Amp orb provider serving every orb type. Without it the coordinator takes no jobs
     /// from Amp, as while a lost one is set up anew.
     pub provider: Option<ProviderConfig>,
     /// What threads can ask for, named as orb types in Amp; the first is used when a spawn
     /// has none.
     pub orb_types: Vec<OrbTypeConfig>,
+}
+
+/// One of `pools:`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolConfig {
+    /// Orbs of the orb types of this pool, new ones and those that wake from the store, go to
+    /// the agents of that one when none of this pool can take them.
+    pub overflow: PoolId,
 }
 
 /// `backup:`: where orbs at rest are backed up to (see `backend::fleet::backup`).
@@ -124,11 +136,6 @@ pub struct BackupConfig {
     /// PEM: the authorities that sign the certificate of an `https` store, and no others.
     /// Agents get it from the coordinator. Default: those each host trusts.
     pub ca_file: Option<PathBuf>,
-    /// The most one backup sends and one restore receives, in Mbit/s; 0: no limit.
-    #[serde(default)]
-    pub upload_mbit: u64,
-    #[serde(default)]
-    pub download_mbit: u64,
     /// How long an orb has been at rest before it is backed up.
     #[serde(default = "default_backup_after")]
     pub after_secs: u64,
@@ -198,8 +205,8 @@ pub struct OrbTypeConfig {
     /// never on Boat. See [`crate::model::egress`].
     #[serde(default)]
     pub egress: Option<crate::model::EgressPolicy>,
-    /// New orbs of this type go only to agents of this pool (`ORBD_POOL`), and last to Boat if
-    /// it is in it (`boat.pool`). Without it they go to the pool `default`, in which agents and
+    /// New orbs of this type go only to agents of this pool (`ORBD_POOL`), then to those of the
+    /// pool that it overflows into (`pools`), and last to Boat if it is in it (`boat.pool`). Without it they go to the pool `default`, in which agents and
     /// Boat are that name none.
     #[serde(default)]
     pub pool: Option<PoolId>,
@@ -358,11 +365,17 @@ impl OrbTypeConfig {
         }
     }
 
-    /// Where its new orbs go, in order: the agents, for each of its `arch`, then Boat, if that
-    /// is in its pool and can run it. The first has the type's id, and the others spill from
-    /// it: `<id>@arm64`, `<id>@boat`.
-    pub fn places(&self, boat: Option<&BoatConfig>) -> Result<Vec<Offering>, ConfigError> {
-        let pool = self.pool.clone().unwrap_or_default();
+    fn pool(&self) -> PoolId {
+        self.pool.clone().unwrap_or_default()
+    }
+
+    /// See [`CoordinatorConfig::places`].
+    fn places(
+        &self,
+        overflow: Option<&PoolId>,
+        boat: Option<&BoatConfig>,
+    ) -> Result<Vec<Offering>, ConfigError> {
+        let pool = self.pool();
         let too_big = || ConfigError::Invalid(format!("orb type {}: its size overflows", self.id));
         let resources = Resources {
             vcpus: self.vcpus,
@@ -388,6 +401,7 @@ impl OrbTypeConfig {
                     backend_id: BackendId::new(backend),
                     spill_to: vec![],
                     pool: pool.clone(),
+                    overflow: overflow.cloned(),
                     spec: SpecTemplate {
                         target,
                         resources,
@@ -415,6 +429,13 @@ impl OrbTypeConfig {
             place(FLEET_BACKEND, name, target, arch, keeps_memory)
         });
         let mut places: Vec<_> = on_agents.collect();
+        if let Some(to) = overflow {
+            let there = places.clone().into_iter().map(|(name, o)| {
+                let pool = to.clone();
+                (format!("{to}/{name}"), Offering { pool, ..o })
+            });
+            places.extend(there);
+        }
         if boat.is_some_and(|b| b.pool == pool)
             && self.arch.contains(&Arch::Amd64)
             && let Some(size) = crate::backend::boat::size_for(
@@ -457,9 +478,47 @@ fn private_url(url: &str) -> bool {
 
 impl CoordinatorConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let cfg: Self = load_yaml(path)?;
+        let cfg: Self = load_yaml(path).map_err(|e| {
+            let m = e.to_string();
+            let gone = ["upload_mbit", "download_mbit"];
+            match gone
+                .iter()
+                .any(|k| m.contains(&format!("unknown field `{k}`")))
+            {
+                true => ConfigError::Invalid(format!(
+                    "{m}. `backup.upload_mbit` and `backup.download_mbit` are gone, also as 0: \
+                     remove them. Each agent has its own limit now, ORBD_STORE_UPLOAD_MBIT and \
+                     ORBD_STORE_DOWNLOAD_MBIT; without one there is none"
+                )),
+                false => e,
+            }
+        })?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Where new orbs of type `t` go, in order: the agents of its pool, for each of its `arch`,
+    /// those of the pool that this overflows into, then Boat, if that is in its pool and can run
+    /// it. The first has the type's id, and the others spill from it: `<id>@arm64`,
+    /// `<id>@desktop/arm64`, `<id>@boat`.
+    pub fn places(&self, t: &OrbTypeConfig) -> Result<Vec<Offering>, ConfigError> {
+        let overflow = self.pools.get(&t.pool()).map(|p| &p.overflow);
+        t.places(overflow, self.boat.as_ref())
+    }
+
+    fn check_pools(&self) -> Result<(), ConfigError> {
+        for (name, PoolConfig { overflow: to }) in &self.pools {
+            check_pool(name, "pools")?;
+            check_pool(to, &format!("pools: overflow of {name}"))?;
+            // Itself included.
+            if self.pools.contains_key(to) {
+                return Err(ConfigError::Invalid(format!(
+                    "pools: {name} cannot overflow into {to}, which overflows too: orbs go one \
+                     step only"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The places of every orb type. An orb records the type it was created as, wherever it
@@ -467,7 +526,7 @@ impl CoordinatorConfig {
     pub fn offerings(&self) -> Result<Vec<Offering>, ConfigError> {
         let mut all = Vec::new();
         for t in &self.orb_types {
-            all.extend(t.places(self.boat.as_ref())?);
+            all.extend(self.places(t)?);
         }
         Ok(all)
     }
@@ -520,12 +579,13 @@ impl CoordinatorConfig {
         let mut ids = HashSet::new();
         for t in &self.orb_types {
             t.check()?;
-            for o in t.places(self.boat.as_ref())? {
+            for o in self.places(t)? {
                 if let Some(twice) = ids.replace(o.id) {
                     return inv(format!("orb type {twice} is there twice"));
                 }
             }
         }
+        self.check_pools()?;
         if let Some(b) = &self.boat {
             check_pool(&b.pool, "boat")?;
             if b.capacity.vcpus == 0 || b.capacity.memory_mib == 0 {
@@ -533,11 +593,13 @@ impl CoordinatorConfig {
             }
         }
         if let Some(w) = &self.wake {
-            if let Some(t) = self.orb_types.iter().find(|t| named(&t.pool).is_some()) {
+            let typed = self.orb_types.iter().find(|t| named(&t.pool).is_some());
+            let has = typed.map(|t| format!("{} has one", t.id));
+            let there = (!self.pools.is_empty()).then(|| "`pools`".to_owned());
+            if let Some(what) = has.or(there) {
                 return inv(format!(
-                    "wake cannot be used with pools ({} has one): its command is for all agents, \
-                     whatever pool a new orb needs",
-                    t.id
+                    "wake cannot be used with pools ({what}): its command is for all agents, \
+                     whatever pool a new orb needs"
                 ));
             }
             if w.command.is_empty() {
@@ -663,6 +725,17 @@ mod tests {
         assert!(load_str(&yaml("7", "\"two\"", "true")).is_err());
     }
 
+    #[test]
+    fn the_limits_that_moved_to_the_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("orbd.yaml");
+        for gone in ["upload_mbit", "download_mbit"] {
+            std::fs::write(&file, format!("backup:\n  {gone}: 0\n")).unwrap();
+            let e = CoordinatorConfig::load(&file).unwrap_err().to_string();
+            assert!(e.contains("ORBD_STORE_UPLOAD_MBIT"), "{e}");
+        }
+    }
+
     /// Id, runtime on the agents or Boat's size, architecture and what it spills to.
     fn places(c: &CoordinatorConfig) -> Vec<String> {
         let all = c.offerings().unwrap().into_iter().map(|o| {
@@ -771,6 +844,43 @@ mod tests {
                 "{V2}orb_types:\n  - {{ id: a, vcpus: 2, memory_mib: 4096, disk_gib: 20, arch: {bad} }}\n"
             );
             assert!(load_str(&yaml).is_err(), "{bad}");
+        }
+    }
+
+    /// A pool overflows one step into another: its types get places there, before Boat;
+    /// other pools and those of the other one do not.
+    #[test]
+    fn pools_overflow() {
+        let of = |id: &str, more: &str| {
+            format!("  - {{ id: {id}, vcpus: 2, memory_mib: 4096, disk_gib: 20{more} }}\n")
+        };
+        let load = |pools: &str| {
+            let types = of("a", ", arch: [amd64, arm64]") + &of("d", ", pool: desk");
+            load_str(&format!("{V2}pools: {pools}\norb_types:\n{types}"))
+        };
+        let c = load("{ default: { overflow: desk } }").unwrap();
+        let all = c.offerings().unwrap().into_iter();
+        let all: Vec<_> = all.map(|o| format!("{} {}", o.id, o.pool)).collect();
+        let places = [
+            "a default",
+            "a@arm64 default",
+            "a@desk/firecracker desk",
+            "a@desk/arm64 desk",
+            "a@boat default",
+            "d desk",
+        ];
+        assert_eq!(all, places);
+        for (bad, why) in [
+            ("{ desk: { overflow: desk } }", "one step only"),
+            (
+                "{ default: { overflow: desk }, desk: { overflow: spot } }",
+                "one step only",
+            ),
+            ("{ default: { overflow: Desk } }", "invalid pool"),
+            ("{ default: { spill: desk } }", "spill"),
+        ] {
+            let e = load(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
         }
     }
 

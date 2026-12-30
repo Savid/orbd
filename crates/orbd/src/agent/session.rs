@@ -166,7 +166,6 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
             .collect(),
         capacity: Some(sh.capacity.into()),
         project_snapshot_keys,
-        overflow: sh.config.agent.overflow,
         highest_epoch,
         pool: sh.config.agent.pool.to_string(),
     })))
@@ -181,6 +180,7 @@ pub(super) fn heartbeat(sh: &Shared) -> pb::AgentEvent {
         true => sh.memory_held(),
         false => 0,
     };
+    let load = sh.host_load();
     ev(pb::agent_event::Event::Heartbeat(pb::Heartbeat {
         capacity: Some(sh.capacity.into()),
         reserved: Some(sh.reserved_total().into()),
@@ -196,6 +196,8 @@ pub(super) fn heartbeat(sh: &Shared) -> pb::AgentEvent {
         // Sleeps held in RAM give their memory up as soon as an orb needs it.
         memory_available_bytes: sh.memory_available().map_or(0, |a| a.saturating_add(held)),
         memory_reserve_bytes: sh.memory_reserve,
+        cpu_threads: load.map_or(0, |l| l.threads),
+        cpu_busy_percent: load.map_or(0, |l| l.busy_percent),
         orb_disk: sh.orb_disk.lock().unwrap().clone(),
         wake_releases: wake_releases(sh),
         // Sent once: a session that ends before the coordinator saw it starts with a

@@ -91,10 +91,10 @@ pub struct PlacementCandidate {
     pub disk: Option<crate::model::DiskReport>,
     /// The location's memory as last reported; None when it does not report it.
     pub memory: Option<crate::model::MemoryReport>,
+    /// How busy the location is as last reported; None if that is not known.
+    pub load: Option<crate::model::LoadReport>,
     /// True when the location already holds the requested project snapshot.
     pub has_project_snapshot: bool,
-    /// The location takes new orbs only when no other location of its pool fits them.
-    pub overflow: bool,
     /// The pool it is in; None if that is not known.
     pub pool: Option<PoolId>,
 }
@@ -324,7 +324,9 @@ pub struct OrbHost {
     /// Removed for good: it will never answer, or run, anything again.
     pub removed: bool,
     pub connected: bool,
-    /// Since when it is not, if it was since this process started.
+    /// Since when it stops, if it is connected and does: it takes nothing any more.
+    pub draining: Option<std::time::Duration>,
+    /// Since when it is not connected, if it was since this process started.
     pub away: Option<std::time::Duration>,
     /// Whether it has the runtime asked about, as it said when it last connected; None if it
     /// has not since this process started.

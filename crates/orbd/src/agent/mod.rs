@@ -45,6 +45,7 @@ mod executor;
 mod gc;
 mod hold;
 mod identity;
+mod load;
 mod logs;
 mod maintenance;
 mod objects;
@@ -108,6 +109,7 @@ pub(crate) struct Shared {
     /// Memory of orbs admitted lately, whose guests have not yet touched it: the host's
     /// available memory does not show it yet.
     pub recent_admits: Mutex<Vec<(std::time::Instant, u64, OrbId)>>,
+    pub load: Mutex<load::Load>,
     /// Writes of held sleeps that failed, by orb: the hold's expiry is not retried
     /// before then (see [`hold`]).
     pub flush_backoff: Mutex<HashMap<OrbId, std::time::Instant>>,
@@ -124,6 +126,7 @@ pub(crate) struct Shared {
     pub images: Option<crate::image::ImageStore>,
     /// What is being fetched from the store writes.
     pub arrivals: arrivals::Arrivals,
+    pub store_pace: objects::HostPace,
     /// Copies being fetched.
     pub fetching: copies::Fetching,
     /// Signalled after an orb was deleted: its base may now be unused.
@@ -194,6 +197,14 @@ impl Shared {
             return None;
         }
         detect::mem_available()
+    }
+
+    /// How busy the host is; None if that is not known (yet).
+    pub(crate) fn host_load(&self) -> Option<crate::model::LoadReport> {
+        match &self.config.runtime.fake {
+            Some(fake) => fake.load,
+            None => self.load.lock().unwrap_or_else(|e| e.into_inner()).read(),
+        }
     }
 
     /// Memory held by sleeps in RAM: available to new orbs once their checkpoints are
@@ -658,6 +669,7 @@ pub async fn run(
     }
 
     let shared = Arc::new(Shared {
+        store_pace: objects::HostPace::new(&config.agent),
         config,
         identity,
         db,
@@ -681,6 +693,7 @@ pub async fn run(
         disk_reserve,
         memory_reserve,
         recent_admits: Mutex::default(),
+        load: Mutex::default(),
         tokens: Mutex::default(),
         actors: Mutex::default(),
         session: Mutex::default(),

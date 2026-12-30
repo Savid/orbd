@@ -85,15 +85,9 @@ impl World {
             "" => self.c.pools.remove(AGENTS[i]),
             p => self.c.pools.insert(AGENTS[i].into(), p.into()),
         };
-        let overflow = if AGENTS[i] == "spare" {
-            "true"
-        } else {
-            "false"
-        };
         let env = [
             ("ORBD_CAPACITY_VCPUS", "10"),
             ("ORBD_CAPACITY_MEMORY_MIB", "10240"),
-            ("ORBD_OVERFLOW", overflow),
         ];
         self.c.agent_env = env.map(|(k, v)| (k.into(), v.into())).into();
         self.c.start_agent(AGENTS[i], points);

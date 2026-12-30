@@ -244,7 +244,8 @@ enum OrbCommand {
         /// lost, and it boots from its disk on its next wake.
         #[arg(long)]
         lose_processes: bool,
-        /// Also move it to an agent of another pool, which the orb then belongs to.
+        /// Also move it to an agent of another pool. The orb then belongs to that one, unless its
+        /// own overflows into it.
         #[arg(long)]
         change_pool: bool,
         /// Give the orb's unfinished move up: it stays where it is, and is woken if it ran.
@@ -431,6 +432,13 @@ struct AgentArgs {
     /// Off, they sleep and wake here only, and none is sent to the store or fetched.
     #[arg(long, env = "ORBD_STORE", value_enum, default_value_t)]
     store: orbd::config::agent::StoreUse,
+    /// The most this host sends to the store, in Mbit/s, all orbs together, e.g. to leave some of
+    /// a Wi-Fi to others [default: no limit].
+    #[arg(long, env = "ORBD_STORE_UPLOAD_MBIT")]
+    store_upload_mbit: Option<std::num::NonZeroU64>,
+    /// The same for what it fetches from there.
+    #[arg(long, env = "ORBD_STORE_DOWNLOAD_MBIT")]
+    store_download_mbit: Option<std::num::NonZeroU64>,
     /// The memory of orbs that went to sleep on other agents: `accept` or `refuse` it. Refused,
     /// such an orb can only boot here from its disk, without its programs.
     #[arg(long, env = "ORBD_FOREIGN_MEMORY", value_enum, default_value_t)]
@@ -451,10 +459,6 @@ struct AgentArgs {
     /// Prometheus listener, e.g. `127.0.0.1:9465`.
     #[arg(long, env = "ORBD_METRICS_LISTEN")]
     metrics_listen: Option<std::net::SocketAddr>,
-    /// Take new orbs only when no other agent of its pool fits them, e.g. on a laptop or workstation
-    /// that is not always on (an orb stays on its agent until an operator moves it).
-    #[arg(long, env = "ORBD_OVERFLOW")]
-    overflow: bool,
     /// Take only new orbs whose orb type has this `pool` in the coordinator's
     /// configuration: any name of lowercase letters, digits, `-` and `.`. Orb types without
     /// one use the pool `default`.
@@ -836,6 +840,12 @@ fn main() -> anyhow::Result<()> {
                 Some(Err(e)) => anyhow::bail!(e),
                 None => {}
             }
+            anyhow::ensure!(
+                std::env::var_os("ORBD_OVERFLOW").is_none(),
+                "ORBD_OVERFLOW is no longer a setting: remove it. An agent takes the overflow of \
+                 another pool if the coordinator's configuration says so of its own (ORBD_POOL): \
+                 `pools: {{ default: {{ overflow: <its pool> }} }}`"
+            );
             let mut config = match &a.config {
                 Some(p) => orbd::config::agent::AgentConfig::load(p)?,
                 None => Default::default(),
@@ -853,7 +863,6 @@ fn main() -> anyhow::Result<()> {
             };
             s.metrics_listen = a.metrics_listen;
             s.coordinator_url = a.coordinator_url;
-            s.overflow = a.overflow;
             s.pool = a.pool;
             s.refuse_nested_kvm = !a.nested_kvm;
             s.allow_unfenced_egress = a.allow_unfenced_egress;
@@ -866,6 +875,8 @@ fn main() -> anyhow::Result<()> {
             let by_launchd = cfg!(target_os = "macos") && std::os::unix::process::parent_id() == 1;
             s.stop_time = orbd::config::agent::AgentSection::stop_secs(a.stop_secs, by_launchd);
             s.store = a.store;
+            s.store_upload_mbit = a.store_upload_mbit;
+            s.store_download_mbit = a.store_download_mbit;
             s.foreign_memory = a.foreign_memory;
             s.orb_limits = orbd::config::agent::OrbLimits::new(
                 a.orb_max_connections,

@@ -102,24 +102,117 @@ fn new_orbs_go_only_to_their_pool() {
     assert_eq!(places(&c), all);
 }
 
-/// Overflow agents are the last choice among those of the pool, and no choice for another.
-#[test]
-fn overflow_applies_within_a_pool() {
-    let mut c = cluster(&[("spot-1", "spot", 4)]);
-    let overflow = [("ORBD_OVERFLOW", "true")];
-    start(&mut c, "base-spare", "", 64, &overflow);
-    start(&mut c, "spot-spare", "spot", 4, &overflow);
-    c.wait_connected(3);
-    for orb in ["amp-1", "amp-2"] {
-        assert_ok(&c.dispatch("spawn", orb, &SPOT), orb);
+/// The same, but orbs of the default pool overflow into `spot`.
+fn overflowing(agents: &[(&str, &str, u64)], spot: &str) -> Cluster {
+    let mut c = Cluster::new(&[], 1);
+    c.patient();
+    c.serve_orb_types(spot);
+    c.overflow_into("spot");
+    c.start_coordinator("");
+    for (id, pool, vcpus) in agents {
+        start(&mut c, id, pool, *vcpus, &[]);
     }
-    assert_eq!(
-        places(&c),
-        [on("amp-1", "spot-1"), on("amp-2", "spot-spare")]
+    c.wait_connected(agents.len());
+    c
+}
+
+/// New orbs go to the other pool only when their own is full, and are told so; orbs of its own
+/// types never leave it.
+#[test]
+fn a_full_pool_overflows_into_another() {
+    let c = overflowing(&[("base", "", 2), ("desk", "spot", 8)], "    pool: spot\n");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
+    let j = c.dispatch("spawn", "amp-2", &[]);
+    assert_ok(&j, "amp-2");
+    for why in [
+        "the orb goes to desk of pool spot, as no agent of its own pool takes it: ",
+        "no host in pool default has capacity",
+    ] {
+        assert!(j.stderr.contains(why), "{why}: {}", j.stderr);
+    }
+    let show = c.admin(&["orb", "show", "amp-2"]).stdout;
+    assert!(show.contains("desk (overflow)"), "{show}");
+
+    // Room at home: the next one goes there, and amp-2 stays where it is.
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "wake");
+    assert_ok(&c.dispatch("spawn", "amp-4", &SPOT), "amp-4");
+    refused(&c, "amp-5", &SPOT, "no host in pool spot has capacity");
+    assert_eq!(places(&c), [on("amp-2", "desk"), on("amp-4", "desk")]);
+    let j = c.dispatch("spawn", "amp-3", &[]);
+    assert_ok(&j, "amp-3");
+    assert!(!j.stderr.contains("of pool spot"), "{}", j.stderr);
+    assert!(places(&c).contains(&on("amp-3", "base")));
+
+    // With the agent of its own closed the type still has one.
+    assert_ok(&c.admin(&["agent", "close", "base"]), "close");
+    assert_eq!(pool_problems(&c), []);
+    assert_ok(&c.dispatch("spawn", "amp-6", &[]), "amp-6");
+    assert!(places(&c).contains(&on("amp-6", "desk")));
+    refused(
+        &c,
+        "amp-7",
+        &[],
+        "; spill: fake-2vcpu-2gb@spot/fake: no host",
     );
-    refused(&c, "amp-3", &SPOT, "no host in pool spot has capacity");
-    assert_ok(&c.dispatch("spawn", "amp-4", &[]), "amp-4");
-    assert_eq!(places(&c)[2], on("amp-4", "base-spare"));
+}
+
+/// An overflow leaves room to wake an orb of the pool's own, which sleeps there; not to wake all.
+#[test]
+fn an_overflow_leaves_room_for_an_orb_of_the_pool() {
+    let c = overflowing(&[("base", "", 2), ("desk", "spot", 6)], "    pool: spot\n");
+    assert_ok(&c.dispatch("spawn", "own", &SPOT), "own");
+    assert_ok(&c.dispatch("pause", "own", &[]), "pause");
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    assert!(places(&c).contains(&on("amp-2", "desk")));
+    let kept = "with room kept to wake an orb of its own pool, ";
+    refused(&c, "amp-3", &[], kept);
+    assert_ok(&c.dispatch("spawn", "own", &SPOT), "own");
+}
+
+/// The coordinator restarts, and the overflow pool is back first: new orbs wait for their own.
+#[test]
+fn new_orbs_do_not_overflow_while_agents_reconnect() {
+    let mut c = overflowing(&[("base", "", 2), ("desk", "spot", 8)], "    pool: spot\n");
+    c.kill_agent("base");
+    c.kill_agent("desk");
+    c.kill_coordinator();
+    // They wait 10 s for it.
+    c.waits = 1;
+    c.start_coordinator("");
+    c.start_agent("desk", "");
+    c.wait_connected(1);
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    std::thread::sleep(Duration::from_millis(500));
+    c.start_agent("base", "");
+    assert_ok(&job.join().unwrap(), "amp-1");
+    assert_eq!(places(&c), [on("amp-1", "base")]);
+}
+
+/// An orb goes nowhere it cannot run, and one that never started there is where it belongs.
+#[test]
+fn overflow_needs_an_agent_that_can_run_the_orb() {
+    let mut c = overflowing(&[("base", "", 2)], "    arch: arm64\n    pool: spot\n");
+    c.set_agent_yaml("mac", "runtime:\n  fake:\n    arch: arm64\n");
+    start(&mut c, "mac", "spot", 64, &[]);
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
+    refused(&c, "amp-2", &[], "arm64 hosts cannot run amd64 orbs");
+    let once = [("FAILPOINTS", "agent::admit=1*return")];
+    start(&mut c, "desk", "spot", 8, &once);
+    c.wait_connected(3);
+    assert_ne!(c.dispatch("spawn", "amp-2", &[]).code, 0);
+    let id = c.orb_id("amp-2");
+    let shown = json(&c, &["orb", "show", "amp-2", "--json"]);
+    assert!(shown["placed_anew"].is_null(), "{shown}");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2");
+    assert_eq!(
+        (c.orb_id("amp-2"), &places(&c)[1]),
+        (id, &on("amp-2", "desk"))
+    );
 }
 
 fn problem(severity: &str, what: &str) -> (String, String) {
@@ -349,21 +442,21 @@ fn a_snapshot_in_another_pool_is_not_used() {
     assert!(m.contains(elsewhere), "{m}");
 }
 
+/// Nor does one with the setting that `pools` replaced, as if it had none.
 #[test]
 fn an_agent_with_an_invalid_pool_does_not_start() {
     let c = Cluster::new(&[], 1);
-    for bad in ["Spot", "a b", "-a", "a,b"] {
+    let gone = ("ORBD_OVERFLOW", "false", "no longer a setting");
+    let bad = ["Spot", "a b", "-a", "a,b"].map(|p| ("ORBD_POOL", p, "invalid pool"));
+    for (key, bad, why) in bad.into_iter().chain([gone]) {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
             .args(["agent", "--state-dir"])
             .arg(c.root().join("bad"))
-            .env("ORBD_POOL", bad)
+            .env(key, bad)
             .output()
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success() && err.contains("invalid pool"),
-            "{bad}: {err}"
-        );
+        assert!(!out.status.success() && err.contains(why), "{bad}: {err}");
     }
 }
 

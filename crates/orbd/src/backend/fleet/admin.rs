@@ -109,6 +109,8 @@ impl Admin for AdminService {
                         .heartbeat
                         .as_ref()
                         .map_or(0, |(hb, _)| hb.memory_available_bytes),
+                    cpu_threads: s.load().map_or(0, |l| l.threads),
+                    cpu_busy_percent: s.load().map_or(0, |l| l.busy_percent),
                     memory_reserve_bytes: s
                         .heartbeat
                         .as_ref()
@@ -116,7 +118,6 @@ impl Admin for AdminService {
                     reserved: Some(used.held.into()),
                     orbs: used.orbs,
                     running_orbs: used.running,
-                    overflow: s.hello.as_ref().is_some_and(|h| h.overflow),
                     refused_epoch: s.refused.unwrap_or_default(),
                     heard: s.heard(),
                     missing_start: s.missing_start,

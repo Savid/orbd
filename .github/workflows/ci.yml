@@ -312,7 +312,6 @@ jobs:
           mv "orbd-guest-$tag-x86_64-unknown-linux-musl" orbd-guest
           chmod 755 orbd orbd-guest
           echo "upgrade gate from $tag: $(./orbd --version)"
-          echo "$tag" > tag
       - if: matrix.suite != 'container'
         name: Run the gates in the image
         # procps provides the `kill` the test harness runs; QEMU is the image's own.
@@ -325,10 +324,6 @@ jobs:
           previous=
           if [ "${{ matrix.part }}" = rest ]; then
             previous="-e ORBD_KVM_PREVIOUS_AGENT=$PWD/previous/orbd -e ORBD_KVM_PREVIOUS_GUEST=$PWD/previous/orbd-guest"
-            # Skipped only from releases before v0.7.0: their database is refused, on purpose.
-            if [ "$(printf '%s\n' "$(cat previous/tag)" v0.7.0 | sort -V | head -n 1)" != v0.7.0 ]; then
-              GATES="$GATES --skip upgrade_from_the_previous_release_keeps_every_orb"
-            fi
           fi
           docker run --rm --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add SYS_PTRACE \
             --device /dev/kvm --device /dev/net/tun \

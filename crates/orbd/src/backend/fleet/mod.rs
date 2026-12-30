@@ -36,8 +36,8 @@ use crate::coordinator::epoch;
 use crate::coordinator::removal::{self, Abilities, Shown, Ties};
 use crate::model::wire;
 use crate::model::{
-    AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, Location, OperationId,
-    PoolId, Resources, SpecTemplate, unix_ms_now,
+    AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, LOAD_WINDOW, LoadReport,
+    Location, OperationId, PoolId, Resources, SpecTemplate, unix_ms_now,
 };
 use crate::pki::Ca;
 use anyhow::Context;
@@ -102,6 +102,8 @@ const CORE_TIMEOUT: Duration = Duration::from_secs(10);
 /// removed whatever it says.
 const SHOW: Duration = Duration::from_secs(120);
 const SHOW_FORCED: Duration = Duration::from_secs(15);
+/// From here on a host's load is logged.
+const BUSY_PERCENT: u32 = 80;
 
 /// Whether the agent at `at` was removed for good, by the database.
 pub(crate) fn is_removed(c: &rusqlite::Connection, at: &Location) -> anyhow::Result<bool> {
@@ -120,6 +122,30 @@ struct State {
     op_keys: HashMap<OperationId, CommandKey>,
     /// When the database was found to be an old one, until every agent has connected since.
     restored: Option<u64>,
+    /// When the hosts' load was last logged.
+    load_logged: Option<Instant>,
+}
+
+impl State {
+    /// While a host is busy, logs how busy each one is and what its orbs have booked, every
+    /// [`LOAD_WINDOW`]: over time, whether moving orbs that run would help.
+    fn log_load(&mut self) {
+        let known = self.agents.iter().filter_map(|(id, s)| {
+            let booked = s.heartbeat.as_ref()?.0.reserved.unwrap_or_default();
+            Some((id, s.load()?.busy_percent, booked))
+        });
+        let known: Vec<_> = known.collect();
+        let due = self.load_logged.is_none_or(|t| t.elapsed() >= LOAD_WINDOW);
+        if !due || known.iter().all(|(_, busy, _)| *busy < BUSY_PERCENT) {
+            return;
+        }
+        let said = known.iter().map(|(id, busy, r)| {
+            let gib = r.memory_bytes / crate::model::GIB;
+            format!("{id} {busy}% ({} vCPUs, {gib} GiB booked)", r.vcpus)
+        });
+        tracing::info!(hosts = %said.collect::<Vec<_>>().join(", "), "a host is busy");
+        self.load_logged = Some(Instant::now());
+    }
 }
 
 struct AgentSlot {
@@ -162,8 +188,8 @@ impl AgentSlot {
 struct Session {
     id: Uuid,
     opened: Instant,
-    /// Announced by heartbeat; a new session (agent restart) starts not draining.
-    draining: bool,
+    /// Since when it stops. Announced by heartbeat; a new session (agent restart) does not.
+    draining: Option<Instant>,
     tx: mpsc::UnboundedSender<pb::CoordinatorEvent>,
     cancel: CancellationToken,
     pending_reconcile: HashMap<String, oneshot::Sender<pb::ReconcileResponse>>,
@@ -188,6 +214,15 @@ impl AgentSlot {
         }
     }
 
+    /// None: it did not say, or not lately.
+    fn load(&self) -> Option<LoadReport> {
+        let (hb, at) = self.heartbeat.as_ref()?;
+        (hb.cpu_threads > 0 && at.elapsed() < LOAD_WINDOW).then_some(LoadReport {
+            threads: hb.cpu_threads,
+            busy_percent: hb.cpu_busy_percent,
+        })
+    }
+
     /// It has said what it holds since the coordinator started.
     fn heard(&self) -> bool {
         self.hello.is_some() && self.refused.is_none()
@@ -204,6 +239,7 @@ impl AgentSlot {
 struct OrbType {
     id: String,
     pool: PoolId,
+    overflow: Option<PoolId>,
     /// It, and what it spills to, on agents.
     places: Vec<SpecTemplate>,
     /// It also has a place off the agents, for which their pools do not matter.
@@ -214,14 +250,16 @@ impl OrbType {
     /// Those of `config`.
     fn all(config: &CoordinatorConfig) -> anyhow::Result<Vec<Self>> {
         let all = config.orb_types.iter().map(|t| {
-            let (places, others): (Vec<_>, Vec<_>) = t
-                .places(config.boat.as_ref())?
+            let all = config.places(t)?;
+            let (pool, overflow) = (all[0].pool.clone(), all[0].overflow.clone());
+            let (places, others): (Vec<_>, Vec<_>) = all
                 .into_iter()
                 .map(|o| o.spec)
                 .partition(|s| matches!(s.target, ExecutionTarget::Fleet { .. }));
             Ok(Self {
                 id: t.id.to_string(),
-                pool: t.pool.clone().unwrap_or_default(),
+                pool,
+                overflow,
                 places,
                 elsewhere: !others.is_empty(),
             })
@@ -244,6 +282,10 @@ impl OrbType {
         pb::OrbTypePool {
             orb_type: self.id.clone(),
             pool: self.pool.to_string(),
+            overflow: self
+                .overflow
+                .as_ref()
+                .map_or(String::new(), |p| p.to_string()),
             off_agents: self.elsewhere,
             able_agents: able.map(|(id, _)| id.to_string()).collect(),
         }
@@ -411,7 +453,7 @@ impl Inner {
         slot.session = Some(Session {
             id,
             opened: Instant::now(),
-            draining: false,
+            draining: None,
             tx,
             cancel: cancel.clone(),
             pending_reconcile: HashMap::new(),
@@ -729,9 +771,9 @@ impl Inner {
                 if let Some(slot) = st.agents.get_mut(agent) {
                     if let Some(s) = slot.session.as_mut()
                         && hb.draining
-                        && !s.draining
+                        && s.draining.is_none()
                     {
-                        s.draining = true;
+                        s.draining = Some(Instant::now());
                         tracing::info!(%agent, "agent is draining");
                         self.emit(BackendEvent::AvailabilityChanged {
                             location: self.location(agent),
@@ -751,6 +793,7 @@ impl Inner {
                     }
                     slot.heartbeat = Some((hb, Instant::now()));
                 }
+                st.log_load();
             }
             E::Accepted(a) => {
                 let key = key_of(&a.key)?;
@@ -976,7 +1019,7 @@ impl ComputeBackend for FleetBackend {
                     reason: "agent removed".into(),
                 }
             } else if let Some(s) = slot.session.as_ref() {
-                if s.draining {
+                if s.draining.is_some() {
                     Availability::Draining
                 } else {
                     Availability::Available
@@ -1006,11 +1049,11 @@ impl ComputeBackend for FleetBackend {
                         available_bytes: hb.memory_available_bytes,
                         reserve_bytes: hb.memory_reserve_bytes,
                     }),
+                load: slot.load(),
                 has_project_snapshot: request
                     .project_snapshot
                     .as_ref()
                     .is_some_and(|k| slot.snapshots.contains(k.as_str())),
-                overflow: slot.hello.as_ref().is_some_and(|h| h.overflow),
                 pool: slot.pool(),
             });
         }
@@ -1203,6 +1246,9 @@ impl ComputeBackend for FleetBackend {
         Some(super::OrbHost {
             removed: slot.removed,
             connected: slot.session.is_some(),
+            draining: (slot.session.as_ref())
+                .and_then(|s| s.draining)
+                .map(|t| t.elapsed()),
             away: match (&slot.session, &slot.heartbeat) {
                 (None, Some((_, at))) => Some(at.elapsed()),
                 _ => None,
@@ -1361,4 +1407,31 @@ fn page_from_wire(resp: pb::ReconcileResponse) -> Result<ReconcilePage, wire::Wi
         definitions: definitions.collect(),
         next_page_token: (!resp.next_page_token.is_empty()).then_some(resp.next_page_token),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_load_that_is_old_is_not_known() {
+        let db = crate::coordinator::db::test_connection();
+        db.execute(
+            "INSERT INTO agents(id, key_sha256, cert_not_after_ms, enrolled_ms)
+             VALUES ('agent-a', '', 0, 0)",
+            [],
+        )
+        .unwrap();
+        let mut slot = AgentSlot::new(registry::load(&db).unwrap().remove(0));
+        let mut load = |age| {
+            let hb = pb::Heartbeat {
+                cpu_threads: 4,
+                ..Default::default()
+            };
+            slot.heartbeat = Some((hb, Instant::now() - age));
+            slot.load().is_some()
+        };
+        assert!(load(Duration::ZERO));
+        assert!(!load(LOAD_WINDOW));
+    }
 }

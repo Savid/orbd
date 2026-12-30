@@ -27,8 +27,6 @@ pub struct StoreAccess {
     pub key: orbd_store::crypto::Key,
     /// [`orbd_store::remote::client`].
     pub ca: String,
-    /// The most it sends or receives; 0: no limit.
-    pub bytes_per_sec: u64,
 }
 
 /// A backup, for the agent that is to have the orb.

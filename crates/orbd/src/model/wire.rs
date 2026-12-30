@@ -655,7 +655,6 @@ impl From<&StoreAccess> for pb::StoreAccess {
             scope: a.scope.clone(),
             key: a.key.to_vec(),
             ca: a.ca.clone(),
-            bytes_per_sec: a.bytes_per_sec,
         }
     }
 }
@@ -667,7 +666,6 @@ pub fn store_access(k: Option<&pb::StoreAccess>) -> Result<StoreAccess, WireErro
         scope: k.scope.clone(),
         key: store_key(&k.key)?,
         ca: k.ca.clone(),
-        bytes_per_sec: k.bytes_per_sec,
     })
 }
 

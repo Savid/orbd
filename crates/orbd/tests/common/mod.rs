@@ -100,6 +100,14 @@ pub fn fake_type(id: &str, vcpus: u32, memory_mib: u64, more: &str) -> String {
     )
 }
 
+/// A config file for an agent whose host reports this load.
+pub fn with_load(threads: u32, busy_percent: u32) -> String {
+    format!(
+        "runtime:\n  fake:\n    disk: {{ free_gib: 1000, total_gib: 2000 }}\n    \
+         load: {{ threads: {threads}, busy_percent: {busy_percent} }}\n"
+    )
+}
+
 impl Cluster {
     /// Writes configs for a coordinator and the given agents, each agent with room for
     /// `agent_orbs` orbs of the test offering.
@@ -225,6 +233,15 @@ orb_types:
         let (head, _) = yaml.split_once("orb_types:\n").unwrap();
         let types = orb_types.concat();
         write(&path, format!("{head}{sections}orb_types:\n{types}"));
+    }
+
+    /// Orbs of pool `default` go to `to` when its own agents are full (before the coordinator
+    /// starts).
+    pub fn overflow_into(&self, to: &str) {
+        let path = self.root().join("coordinator.yaml");
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        let pools = format!("pools: {{ default: {{ overflow: {to} }} }}\n");
+        write(&path, pools + &yaml);
     }
 
     /// Agents may be silent for 15 s, not 3, before their session ends: on a busy machine a

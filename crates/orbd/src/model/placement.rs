@@ -88,6 +88,18 @@ pub struct MemoryReport {
     pub reserve_bytes: u64,
 }
 
+/// Over how long hosts average their load.
+pub const LOAD_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How busy a host's CPUs are, as its agent last reported it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadReport {
+    pub threads: u32,
+    /// Of all threads, averaged over [`LOAD_WINDOW`]. On Linux, not what runs at low priority.
+    pub busy_percent: u32,
+}
+
 /// The default disk reserve of a host: max(10 GiB, 5% of the filesystem). Admission
 /// never hands out a host's reserve; below it every new or waking orb is refused.
 pub fn disk_reserve(total_bytes: u64) -> u64 {

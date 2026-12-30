@@ -8,8 +8,7 @@
 //!
 //! [`BackendEvent::Copies`]: crate::backend::BackendEvent::Copies
 
-use super::core::{Core, PlacementReport, Refusal, refuse};
-use super::pull::{self, Able};
+use super::core::{Core, Refusal, refuse};
 use super::store;
 use super::types::*;
 use crate::backend::PlacementCandidate;
@@ -138,9 +137,18 @@ fn as_stored(c: &Connection, sql: &str) -> Result<HashMap<OrbId, Vec<String>>> {
 }
 
 impl Core {
-    /// The pool that `orb`, stored as `v`, wakes in: that of its last agent, or of its type if
-    /// that is not known. None: any.
+    /// The pool that `orb`, stored as `v`, wakes in: that of its last agent, as [`Self::belongs`]
+    /// has it. None: any.
     pub(super) async fn home_pool(
+        &self,
+        orb: &OrbRecord,
+        v: &OrbVersion,
+    ) -> Result<Option<PoolId>> {
+        Ok(self.belongs(orb, self.last_pool(orb, v).await?))
+    }
+
+    /// The pool of the agent that stored `orb` as `v`, if that is known.
+    pub(super) async fn last_pool(
         &self,
         orb: &OrbRecord,
         v: &OrbVersion,
@@ -152,16 +160,22 @@ impl Core {
             Ok(c.query_row(sql, params![id.to_string(), version.0], get)
                 .optional()?)
         });
-        if let Some(p) = was.await?.flatten() {
-            return Ok(Some(PoolId::new(p)));
-        }
-        Ok(self.pool_of_type(orb))
+        Ok(was.await?.flatten().map(PoolId::new))
     }
 
-    /// The pool that new orbs of its type go to.
-    pub(super) fn pool_of_type(&self, orb: &OrbRecord) -> Option<PoolId> {
-        let offering = self.offerings.get(&orb.offering_id)?;
-        Some(offering.pool.clone())
+    /// The pool of `orb`, whose last agent is in `last`: that one, or its type's if that is not
+    /// known, or is only where its type's overflows into.
+    pub(super) fn belongs(&self, orb: &OrbRecord, last: Option<PoolId>) -> Option<PoolId> {
+        match self.offerings.get(&orb.offering_id) {
+            Some(t) if last.is_none() || last == t.overflow => Some(t.pool.clone()),
+            _ => last,
+        }
+    }
+
+    /// The pool that `orb`, which belongs to `pool`, goes to if nobody there takes it.
+    pub(super) fn overflow_of(&self, orb: &OrbRecord, pool: Option<&PoolId>) -> Option<PoolId> {
+        let t = self.offerings.get(&orb.offering_id)?;
+        t.overflow.clone().filter(|_| pool == Some(&t.pool))
     }
 
     /// The agent that an operator sent it to, and whether also at the price of its programs.
@@ -178,6 +192,15 @@ impl Core {
             Ok(c.query_row(sql, params![id.to_string(), version.0], get)
                 .optional()?)
         };
+        self.db.call(get).await
+    }
+
+    /// Whether the copy at `at` was fetched there, and the orb not used since.
+    pub(super) async fn was_fetched(&self, orb: OrbId, at: &Location) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM copies
+                   WHERE orb_id = ?1 AND agent = ?2 AND fetched = 1)";
+        let ids = [orb.to_string(), super::hosts::name(at)];
+        let get = move |c: &mut Connection| Ok(c.query_row(sql, ids, |r| r.get(0))?);
         self.db.call(get).await
     }
 
@@ -208,90 +231,22 @@ impl Core {
             .collect())
     }
 
-    /// A host with a copy of `orb`, stored as `v`, that can run a command for it; one that
-    /// `starts` it needs room, and to be in the orb's pool. One that is closed, or does without
-    /// the store, is asked only if no other host can take the orb. One that cannot restore its
-    /// memory does not count while any other host can ([`Able`]), with a copy or without.
-    pub(super) async fn room_at_a_copy(
+    /// A host with a copy of `orb`, stored as `v`, that can run a command for it that does not
+    /// start it.
+    pub(super) async fn at_a_copy(
         &self,
         orb: &OrbRecord,
         v: &OrbVersion,
-        starts: bool,
-        report: &mut PlacementReport,
     ) -> Result<std::result::Result<PlacementCandidate, Refusal>> {
-        let mut no = None;
-        let pool = self.home_pool(orb, v).await?;
-        let s = match (&self.backups, starts) {
-            (Some(s), true) => s.stored(orb.id, v).await.ok(),
-            _ => None,
-        };
-        let s = s.filter(|s| s.memory.is_some());
-        let keeps = match &s {
-            Some(s) => {
-                let able = self.hosts_for(orb, s, self.settling()).await?.able;
-                !matches!(able, Able::Nowhere)
-            }
-            None => false,
-        };
-        let mut hosts = Vec::new();
-        let errand = self.errands.get(&orb.id).map(|e| &e.to);
-        let prefer = match errand {
-            Some(_) => None,
-            None => self.preferred(orb, v).await?,
-        };
+        let mut found = Err(refuse(
+            FailureCode::BackendUnavailable,
+            "the orb is in the store, and no host has a copy of it",
+        ));
         for at in self.copies_of(orb, v).await? {
-            if starts && errand.is_some_and(|to| *to != at) {
-                continue;
-            }
-            let (host, its) = (self.orb_host(&at, orb), super::hosts::name(&at));
-            let away = |m| Some(refuse(FailureCode::BackendUnavailable, m));
-            if let (Some(p), Some(pool)) = (&host.pool, &pool)
-                && p != pool
-                && errand.is_none()
-            {
-                no = away(format!("{its} is in pool {p}, and the orb in {pool}"));
-                continue;
-            }
-            let passed_over = match (self.closed(&at), &host.store) {
-                (Some(c), _) => Some(c.refusal(&its)),
-                // Its orbs stay on it: that it has a copy is from before.
-                (None, None) => Some(format!("{its} does without the store")),
-                (None, Some(_)) => None,
-            };
-            if let Some(m) = passed_over.filter(|_| starts && !report.last_resort) {
-                no = away(m);
-                continue;
-            }
-            let named = prefer.as_ref().filter(|(a, _)| *a == its);
-            let loses = s.as_ref().filter(|s| {
-                let needs = s.memory.as_ref().map(|m| &m.needs);
-                host.store
-                    .as_ref()
-                    .is_some_and(|h| Some(&h.memory) != needs)
-            });
-            let told = errand.is_some() || named.is_some_and(|(_, loses)| *loses);
-            if loses.is_some() && keeps && !told {
-                no = away(format!("{its} has the orb, but cannot restore its memory"));
-                continue;
-            }
-            hosts.push((named.is_none(), at, loses.map(pull::boots_from_disk)));
-        }
-        // The one first that an operator named.
-        hosts.sort_by_key(|(last, ..)| *last);
-        for (_, at, loses) in hosts {
-            match self.room_at(orb, &at, starts).await? {
-                Ok(c) => {
-                    report.loses = loses;
-                    return Ok(Ok(c));
-                }
-                Err(r) => no = Some(r),
+            if found.is_err() {
+                found = self.room_at(orb, &at, false).await?;
             }
         }
-        Ok(Err(no.unwrap_or_else(|| {
-            refuse(
-                FailureCode::BackendUnavailable,
-                "the orb is in the store, and no host has a copy of it",
-            )
-        })))
+        Ok(found)
     }
 }

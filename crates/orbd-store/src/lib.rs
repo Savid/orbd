@@ -88,6 +88,12 @@ pub struct Pace {
     bytes_per_sec: AtomicU64,
     next: std::sync::Mutex<Instant>,
 }
+impl Default for Pace {
+    /// No limit.
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
 impl Pace {
     pub fn new(bytes_per_sec: u64) -> Self {
         Self {

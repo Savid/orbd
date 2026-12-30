@@ -153,7 +153,7 @@ impl Store {
             panic!("five settings");
         };
         let b = Bucket::new(url, bucket, region, id, secret.clone().into()).unwrap();
-        Remote::new(b, 0, LONG, "").unwrap()
+        Remote::new(b, Default::default(), LONG, "").unwrap()
     }
 
     /// Opens every record, as a new coordinator would: each names only objects that are
@@ -1349,32 +1349,24 @@ fn a_private_ca() {
     has_it(&c, B, &was);
 }
 
-/// The limit of what is sent to the store holds.
+/// The limit of what a host sends to the store holds: without one this takes a second.
 #[test]
 fn limits() {
     let store = Store::new("");
-    let mut c = asleep_with(&store, &[A], 40, "  upload_mbit: 80\n");
-    c.start_agent(B, "");
-    c.wait_connected(2);
+    let mut c = Cluster::new(&[A], 4);
+    let limit = ("ORBD_STORE_UPLOAD_MBIT".into(), "24".into());
+    c.agent_env.push(limit);
+    let c = asleep_in(c, &store, &[A], 20, "");
     wait_backup(&c);
     let mut secs = None;
     wait_until(LONG, "how long it took, in the log", || {
         let log = std::fs::read_to_string(c.root().join("agent-agent-a.log")).unwrap();
         let line = log.split("orb backed up").nth(1);
-        secs = line.and_then(|l| Some(l.split("secs=").nth(1)?.to_owned()));
+        let its = line.and_then(|l| l.split("secs=").nth(1)?.split_whitespace().next());
+        secs = its.map(|s| s.parse::<u64>().unwrap());
         secs.is_some()
     });
-    let secs: u64 = secs
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(secs >= 3, "40 MiB at 10 MB/s took {secs} s");
-    let t = Instant::now();
-    assert_ok(&move_to_b(&c, &[]), "move");
-    assert!(t.elapsed() < Duration::from_secs(35), "{:?}", t.elapsed());
+    assert!(secs >= Some(6), "20 MiB at 3 MB/s took {secs:?} s");
 }
 
 fn db_files(c: &Cluster) -> [PathBuf; 3] {
@@ -2850,7 +2842,7 @@ fn an_orb_that_is_not_stored_stays() {
     c.wait_connected(1);
     refused(
         &c.dispatch("spawn", "amp-1", &[]),
-        "the orb's host is unavailable",
+        "the orb's host agent-a is unavailable",
     );
     assert!(!has_orb(&c, B, id));
     c.start_agent(A, "");
@@ -2959,17 +2951,22 @@ fn a_host_that_restarts_is_waited_for() {
     assert_eq!(info(&c)["agent_id"], A);
 }
 
-/// An agent takes a wake, runs the orb, and is cut off. The job's deadline passes, and an operator
-/// removes the agent: what the orb did there is given up only on the operator's word.
+/// A wake that would not be through before its job ends is not begun. An agent takes the next one,
+/// runs the orb, and is cut off. The job's deadline passes, and an operator removes the agent: what
+/// the orb did there is given up only on the operator's word.
 #[test]
 fn a_wake_that_was_taken_is_not_undone() {
     let store = Store::new("");
     let mut c = asleep(&store, &[A, B], 2);
     stored_on(&c, A);
+    // It has 3 s, and needs 4.
+    let j = c.dispatch("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "11000")]);
+    refused(&j, "the orb is on agent-a now, but this job has only");
+    assert!(!c.fake_orb(A, "amp-1").running);
     c.kill_agent(A);
     c.start_agent(A, "agent::spawn::after_start=return");
     c.wait_connected(2);
-    let job = c.dispatch_bg("spawn", "amp-1", &SOON);
+    let job = c.dispatch_bg("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "16000")]);
     c.wait_agent_crash(A, LONG);
     assert!(c.fake_orb(A, "amp-1").running, "it ran there");
     assert_ne!(job.join().unwrap().code, 0);
@@ -3313,6 +3310,27 @@ fn files_go_for_what_the_store_has() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
 }
 
+/// It has to be fetched wherever it goes, so it goes where it runs best; at home it need not be.
+#[test]
+fn a_stored_orb_wakes_on_the_less_busy_of_other_hosts() {
+    let store = Store::new("");
+    let all = [A, B, "agent-c"];
+    let mut c = Cluster::new(&all, 4);
+    for (id, busy) in all.into_iter().zip([95, 90, 10]) {
+        c.set_agent_yaml(id, &with_load(16, busy));
+    }
+    let mut c = asleep_in(c, &store, &all, 6, "");
+    wait_backup(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn at home");
+    assert_eq!(info(&c)["agent_id"], A);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    wait_backup(&c);
+    c.kill_agent(A);
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn elsewhere");
+    assert_eq!(info(&c)["agent_id"], "agent-c");
+}
+
 /// Copies count as free space: a new orb that needs it gets it, if the store shows that it has all
 /// of theirs; else the orb is refused, and no copy goes. Needs util-linux's `fallocate`.
 #[test]
@@ -3428,7 +3446,7 @@ fn an_agent_without_the_store() {
     c.wait_connected(1);
     refused(
         &c.dispatch("spawn", "amp-1", &[]),
-        "the orb's host is unavailable",
+        "the orb's host agent-b is unavailable",
     );
 
     make_disk(&disk(&c, B), 2);
@@ -3520,6 +3538,315 @@ fn a_stored_orb_heeds_pools_and_closed_agents() {
     assert_ok(&c.admin(&["agent", "open", A]), "open");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     assert_eq!(on(&c), A);
+}
+
+/// A stored orb whose own pool is full wakes in the pool that this overflows into: with its
+/// programs if they can be restored there, else from its files. After its next sleep it wakes in
+/// its own again. If the agent that it slept on is away, it does not wait for it there if the other
+/// pool keeps its programs.
+#[test]
+fn a_stored_orb_overflows_into_another_pool_and_comes_back() {
+    for same_cpu in [true, false] {
+        let store = Store::new("");
+        let mut c = Cluster::new(&[A, B], 2);
+        c.overflow_into("spot");
+        c.pools.insert(B.into(), "spot".into());
+        if !same_cpu {
+            c.set_agent_yaml(B, OTHER_CPU);
+        }
+        let mut c = asleep_in(c, &store, &[A, B], 2, "");
+        stored_on(&c, A);
+        let restores = "the orb woke from memory, with its programs";
+        let wake = |c: &Cluster, at: &str, with_programs: bool| {
+            // Its work ends after 12 s: an agent that is away is waited for longer.
+            let j = c.dispatch("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "20000")]);
+            assert_ok(&j, at);
+            let i = info_of(c, "amp-1");
+            assert_eq!(
+                (&i["agent_id"], &i["overflow_agent"]),
+                (&at.into(), &(at == B).into())
+            );
+            assert_eq!(said(&j).contains(restores), with_programs, "{}", said(&j));
+            assert_eq!(said(&j).contains("boots from its disk"), !with_programs);
+            said(&j)
+        };
+        let sleep = |c: &Cluster| {
+            assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+            wait_until(LONG, "stored", || info_of(c, "amp-1")["stored"] == true);
+        };
+        if !same_cpu {
+            // Better a closed agent that has it than to lose its programs.
+            assert_ok(&c.admin(&["agent", "close", A]), "close");
+            wake(&c, A, true);
+            sleep(&c);
+            assert_ok(&c.admin(&["agent", "open", A]), "open");
+        }
+        assert_ok(&c.admin(&["agent", "close", B]), "close");
+        for orb in ["amp-2", "amp-3"] {
+            assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        }
+        assert_ne!(info_of(&c, "amp-1")["wake_blockers"], serde_json::json!([]));
+        assert_ok(&c.admin(&["agent", "open", B]), "open");
+        assert_eq!(info_of(&c, "amp-1")["wake_blockers"], serde_json::json!([]));
+        let why = wake(&c, B, same_cpu);
+        assert!(
+            why.contains("the orb goes to agent-b of pool spot, as no agent of"),
+            "{why}"
+        );
+        sleep(&c);
+        // Its own pool is still full: where it slept, and nothing is fetched.
+        wake(&c, B, true);
+        sleep(&c);
+        assert_ok(&c.dispatch("delete", "amp-2", &[]), "delete");
+        wake(&c, A, same_cpu);
+        if same_cpu {
+            sleep(&c);
+            stored_on(&c, A);
+            c.kill_agent(A);
+            wake(&c, B, true);
+        }
+    }
+}
+
+/// Of pool `spot` an agent keeps room to wake the largest orb of its own, asleep there or in the
+/// store, when it is to fetch one from another pool. One that slept there may wake, and one that
+/// an operator sends may come.
+#[test]
+fn an_overflow_leaves_room_for_the_pools_own_orbs() {
+    const SPOT: [(&str, &str); 1] = [("ORB_TYPE", "fake-4vcpu-4gb")];
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A, B], 4);
+    c.serve_orb_types("    pool: spot\n");
+    c.overflow_into("spot");
+    c.pools.insert(B.into(), "spot".into());
+    let c = asleep_in(c, &store, &[A, B], 2, "");
+    stored_on(&c, A);
+    assert_ok(&c.admin(&["agent", "close", A]), "close");
+    let at = |orb: &str| info_of(&c, orb)["agent_id"].clone();
+    // B has room for 8 vCPUs: 4 of `own` and 2 of `more`, and none for amp-1 besides `own`.
+    for orb in ["own", "more"] {
+        assert_ok(&c.dispatch("spawn", orb, &SPOT), orb);
+    }
+    assert_ok(&c.dispatch("pause", "own", &[]), "pause");
+    let kept = "with room kept to wake an orb of its own pool";
+    assert_ok(&c.admin(&["agent", "open", A]), "open");
+    let full = |n: u32| {
+        for i in 0..n {
+            let orb = format!("amp-{}", i + 2);
+            assert_ok(&c.dispatch("spawn", &orb, &[]), &orb);
+            assert_eq!(at(&orb), A);
+        }
+    };
+    full(4);
+    refused(&c.dispatch("spawn", "amp-1", &[]), kept);
+    assert_ok(&c.dispatch("pause", "more", &[]), "pause");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "one of them may wake");
+    assert_eq!(at("amp-1"), B);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    wait_until(LONG, "stored", || info_of(&c, "amp-1")["stored"] == true);
+    assert_ok(&c.dispatch("spawn", "own", &SPOT), "own");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "again");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    wait_until(LONG, "stored", || info_of(&c, "amp-1")["stored"] == true);
+    refused(&c.dispatch("spawn", "amp-6", &[]), kept);
+    make_disk(&payload_file(&state_dir(&c, A), c.orb_id("amp-2")), 2);
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
+    wait_until(LONG, "stored", || info_of(&c, "amp-2")["stored"] == true);
+    let to_b = ["orb", "move", "amp-2", "--to", B, "--change-pool"];
+    assert_ok(&c.admin(&to_b), "move");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "sent there");
+    assert_eq!(at("amp-2"), B);
+}
+
+/// The agent that fetches an orb dies. A closed one has it, with its programs: it wakes there, as
+/// it would have if the other had never been.
+#[test]
+fn a_closed_copy_does_for_a_fetch_that_died() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A, B], 4);
+    c.waits = 10;
+    let mut c = asleep_in(c, &store, &[A, B], 2, "");
+    stored_on(&c, A);
+    assert_ok(&c.admin(&["agent", "close", A]), "close");
+    c.kill_agent(B);
+    c.start_agent(B, "agent::copy::fetched=return");
+    c.wait_connected(2);
+    let t = Instant::now();
+    woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), A);
+    // 15 s for the other to come back; after 90 s it is given up in any case.
+    assert!(t.elapsed() < Duration::from_secs(70), "{:?}", t.elapsed());
+}
+
+/// amp-1 ran on A, of the pool that its own overflows into. Its own has C, which cannot restore
+/// what slept there: A may always wake it.
+fn on_overflow(agents: &[&str]) -> Cluster {
+    let mut c = Cluster::new(agents, 4);
+    c.overflow_into("spot");
+    for a in [A, B] {
+        c.pools.insert(a.into(), "spot".into());
+    }
+    c.set_agent_yaml(C, OTHER_CPU);
+    c
+}
+
+/// Its move within that pool, which is no change of pool, fails: it goes on where it was.
+#[test]
+fn a_failed_move_in_the_overflow_pool() {
+    let store = Store::new("");
+    let mut c = asleep_in(on_overflow(&[A, B, C]), &store, &[A, B, C], 2, "");
+    stored_on(&c, A);
+    for agent in [B, C] {
+        assert_ok(&c.admin(&["agent", "close", agent]), "close");
+    }
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(info(&c)["agent_id"], A);
+    for agent in [B, C] {
+        assert_ok(&c.admin(&["agent", "open", agent]), "open");
+    }
+    c.kill_agent(B);
+    c.start_agent(B, "agent::copy::fetched=return");
+    c.wait_connected(3);
+    let to_b = c.admin_bg(&["orb", "move", "amp-1", "--to", B]);
+    c.wait_agent_crash(B, LONG);
+    assert_ne!(to_b.join().unwrap().code, 0);
+    wait_until(LONG, "it to run", || info(&c)["state"] == "running");
+    assert_eq!(info(&c)["agent_id"], A);
+}
+
+/// Agents of pool `default`, and C, which it overflows into and which cannot restore their orbs'
+/// memory. The coordinator has yet to start.
+fn with_another_cpu_beside(agents: &[&str], orbs: u64) -> Cluster {
+    let mut c = Cluster::new(agents, orbs);
+    c.overflow_into("spot");
+    c.pools.insert(C.into(), "spot".into());
+    c.set_agent_yaml(C, OTHER_CPU);
+    c
+}
+const C: &str = "agent-c";
+
+#[track_caller]
+fn woke_with_its_programs(c: &Cluster, j: &Job, at: &str) {
+    assert_ok(j, "wake");
+    assert_eq!(info_of(c, "amp-1")["agent_id"], at, "{}", said(j));
+    let how = "the orb woke from memory, with its programs";
+    assert!(said(j).contains(how), "{}", said(j));
+}
+
+/// The other agent of its own pool is full, and its own restarts, or stops for that: it is waited
+/// for.
+#[test]
+fn an_orb_waits_for_its_programs_rather_than_overflow() {
+    let store = Store::new("");
+    let agents = [A, B, C];
+    let c = with_another_cpu_beside(&agents, 2);
+    let mut c = asleep_in(c, &store, &agents, 2, "");
+    stored_on(&c, A);
+    assert_ok(&c.admin(&["agent", "close", A]), "close");
+    for orb in ["amp-2", "amp-3"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    assert_ok(&c.admin(&["agent", "open", A]), "open");
+
+    // Also if it is closed, as it has the orb. Not back in time, the job says what it waited for.
+    assert_ok(&c.admin(&["agent", "close", A]), "close");
+    c.kill_agent(A);
+    c.wait_connected(2);
+    let why =
+        "deadline exceeded: the orb waited for agent-a, which can restore its memory and is away";
+    refused(&c.dispatch("spawn", "amp-1", &SOON), why);
+    c.start_agent(A, "fake::checkpoint_and_stop::delay=return(6000)");
+    c.wait_connected(3);
+    woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), A);
+    assert_ok(&c.admin(&["agent", "open", A]), "open");
+
+    // It stops, is away, and comes back.
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    stored_on(&c, A);
+    assert_ok(&c.dispatch("spawn", "amp-4", &[]), "amp-4");
+    assert_eq!(info_of(&c, "amp-4")["agent_id"], A);
+    c.signal_agent(A, "TERM");
+    std::thread::sleep(Duration::from_secs(2));
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(c.agent_runs(A), "it saves amp-4");
+    wait_until(LONG, "the agent to stop", || !c.agent_runs(A));
+    std::thread::sleep(Duration::from_secs(1));
+    c.start_agent(A, "");
+    woke_with_its_programs(&c, &job.join().unwrap(), A);
+}
+
+/// The network of the agent that fetches an orb drops out for longer than another would wait:
+/// it stays that agent's. No other takes the orb, without its programs.
+#[test]
+fn a_fetch_outlives_a_network_that_drops_out() {
+    let store = Store::new("");
+    let c = with_another_cpu_beside(&[A, C], 2);
+    let mut c = asleep_in(c, &store, &[A, C], 20, "");
+    stored_on(&c, A);
+    // About 2 MiB/s: 10 s.
+    c.start_agent_with(B, "", &[("ORBD_STORE_DOWNLOAD_MBIT", "17")]);
+    c.wait_connected(3);
+    lose(&mut c, A);
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    let arriving = state_dir(&c, B).join("arriving");
+    wait_until(LONG, "the fetch to begin", || {
+        std::fs::read_dir(&arriving).is_ok_and(|d| d.count() > 0)
+    });
+    c.signal_agent(B, "STOP");
+    // In its first 12 s the coordinator waits for everyone.
+    std::thread::sleep(Duration::from_secs(16));
+    c.signal_agent(B, "CONT");
+    woke_with_its_programs(&c, &job.join().unwrap(), B);
+    let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
+    let begun = log
+        .matches("an agent fetches an orb from the store")
+        .count();
+    assert_eq!(begun, 1, "{log}");
+}
+
+/// The overflow pool fetched an orb to start it without its programs, too late for the job. The
+/// next one starts it in its own pool, which has room by now.
+#[test]
+fn a_copy_in_the_overflow_pool_is_no_reason_to_lose_programs() {
+    let store = Store::new("");
+    let c = with_another_cpu_beside(&[A], 1);
+    let mut c = asleep_in(c, &store, &[A], 20, "  keep_copy_secs: 0\n");
+    wait_until(LONG, "no copy to be left", || {
+        let i = info(&c);
+        i["stored"] == true && i["copies_on"] == serde_json::json!([])
+    });
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2");
+    c.start_agent_with(C, "", &[("ORBD_STORE_DOWNLOAD_MBIT", "17")]);
+    c.wait_connected(2);
+    // The fetch takes 10 s.
+    let why = "deadline exceeded: agent-c still fetches the orb from the store";
+    refused(&c.dispatch("spawn", "amp-1", &SOON), why);
+    wait_until(LONG, "the fetch to end, which goes on", || {
+        info_of(&c, "amp-1")["copies_on"] == serde_json::json!([C])
+    });
+    assert_ok(&c.dispatch("delete", "amp-2", &[]), "delete");
+    woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), A);
+}
+
+/// An agent without the store takes new orbs that overflow, and none from the store.
+#[test]
+fn an_overflow_pool_without_the_store_takes_only_new_orbs() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A], 1);
+    c.overflow_into("spot");
+    c.pools.insert(B.into(), "spot".into());
+    let mut c = asleep_in(c, &store, &[A], 2, "");
+    stored_on(&c, A);
+    c.start_agent_with(
+        B,
+        "",
+        &[("ORBD_STORE", "off"), ("ORBD_CAPACITY_VCPUS", "8")],
+    );
+    c.wait_connected(2);
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2");
+    assert_ne!(info_of(&c, "amp-1")["wake_blockers"], serde_json::json!([]));
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "amp-3");
+    assert_eq!(info_of(&c, "amp-3")["agent_id"], B);
 }
 
 /// The store's data is all there, only not for an agent that cannot get at it. Two wakes went there;

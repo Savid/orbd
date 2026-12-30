@@ -15,6 +15,7 @@ use orbd_store::manifest::{Manifest, Ref};
 use orbd_store::put::{Job, PutOptions, PutReport, Recorder};
 use orbd_store::remote::{Digests, Final, Remote, Signed, Signer};
 use orbd_store::{Cancel, Cancelled, Pace, get, put};
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -117,6 +118,24 @@ impl Signer for Signs {
     }
 }
 
+/// What all transfers of this host keep to together.
+pub(crate) struct HostPace {
+    upload: Arc<Pace>,
+    download: Arc<Pace>,
+}
+impl HostPace {
+    pub fn new(c: &crate::config::agent::AgentSection) -> Self {
+        let of = |mbit: Option<NonZeroU64>| {
+            let mbit = mbit.map_or(0, NonZeroU64::get);
+            Arc::new(Pace::new(mbit.saturating_mul(1_000_000 / 8)))
+        };
+        Self {
+            upload: of(c.store_upload_mbit),
+            download: of(c.store_download_mbit),
+        }
+    }
+}
+
 pub(super) async fn client(sh: &Shared) -> Result<AgentControlClient<Channel>> {
     Ok(AgentControlClient::new(sh.identity.mtls_channel().await?))
 }
@@ -132,7 +151,8 @@ pub(super) async fn upload(
     rec: &dyn Recorder,
 ) -> Result<PutReport> {
     let signs = Signs::new(sh, id).await?;
-    let store = Remote::new(signs, access.bytes_per_sec, PATIENCE, &access.ca)?;
+    let pace = sh.store_pace.upload.clone();
+    let store = Remote::new(signs, pace, PATIENCE, &access.ca)?;
     let options = PutOptions {
         read: Arc::new(Pace::new(READ)),
         on_thread: crate::runtime::vm::idle_thread,
@@ -160,7 +180,8 @@ impl Version {
         token: &CancellationToken,
     ) -> Result<Self> {
         let signs = Signs::new(sh, id).await?;
-        let store = Remote::new(signs, access.bytes_per_sec, PATIENCE, &access.ca)?;
+        let pace = sh.store_pace.download.clone();
+        let store = Remote::new(signs, pace, PATIENCE, &access.ca)?;
         let (access, scope) = (access.clone(), &access.scope);
         let keys = ScopeKeys::new(scope, &access.key);
         let manifest = tokio::select! {

@@ -515,15 +515,15 @@ message MemoryTask {
   bytes key = 2;
 }
 
-// Where in the store an orb's backups are, the key they are encrypted with, and how this one
-// transfer goes there.
+// Where in the store an orb's backups are, the key they are encrypted with, and whom to trust as
+// the store.
 message StoreAccess {
   string scope = 1;
   bytes key = 2;
   // PEM: the authorities whose certificates count for the store; empty: the host's own.
   string ca = 3;
-  // The most it sends or receives; 0: no limit.
-  uint64 bytes_per_sec = 4;
+  reserved 4;
+  reserved "bytes_per_sec";
 }
 
 message EnrollRequest {
@@ -586,9 +586,8 @@ message Hello {
   reserved 6;
   reserved "last_controller_epoch";
   repeated string project_snapshot_keys = 7; // project snapshots published on this host
-  // Overflow agent (e.g. a laptop or workstation): a new orb goes here only when no other
-  // agent fits it.
-  bool overflow = 8;
+  reserved 8;
+  reserved "overflow";
   // The highest controller epoch the agent has accepted (0: none). It
   // refuses a coordinator with a lower one.
   uint64 highest_epoch = 9;
@@ -631,6 +630,10 @@ message Heartbeat {
   // (Firecracker). Held sleeps are current as of this heartbeat; checkpoints on disk
   // as of the last measurement. An orb not listed frees nothing known.
   repeated WakeRelease wake_releases = 13;
+  // The host's CPU threads, and how busy they are, averaged over two minutes (on Linux
+  // without what runs at low priority). 0 threads: not known (just started, or an older agent).
+  uint32 cpu_threads = 14;
+  uint32 cpu_busy_percent = 15;
 }
 
 message WakeRelease {
@@ -928,7 +931,8 @@ message AgentInfo {
   // The host's available memory and the agent's memory reserve (0 = not reported).
   uint64 memory_available_bytes = 15;
   uint64 memory_reserve_bytes = 16;
-  bool overflow = 17; // as in Hello
+  reserved 17;
+  reserved "overflow";
   // Set while it refuses this coordinator: the higher epoch it has seen.
   uint64 refused_epoch = 18;
   // It has connected since this coordinator started, and does not refuse it.
@@ -943,6 +947,9 @@ message AgentInfo {
   string no_store = 21;
   // Orbs it has files of and no record.
   repeated OrbDiskUsage no_record = 23;
+  // As in its latest heartbeat.
+  uint32 cpu_threads = 25;
+  uint32 cpu_busy_percent = 26;
 }
 
 message ListAgentsResponse {
@@ -964,6 +971,8 @@ message OrbTypePool {
   // The agents that can run it, connected or not and of whichever pool, as they said since the
   // coordinator started.
   repeated string able_agents = 4;
+  // The pool that its own overflows into; empty: none.
+  string overflow = 5;
 }
 
 message TakeOverRequest {}
@@ -1070,7 +1079,7 @@ message OrbInfo {
   string fault = 18;
   // The orb's backend when it is not the agent fleet (e.g. boat).
   string backend_id = 19;
-  // The orb's agent is an overflow agent.
+  // The orb's agent is in the pool that its type's pool overflows into.
   bool overflow_agent = 20;
   // Whether the orb's thread is archived in Amp. Unset when that is not known: the
   // coordinator has no Amp API token, Amp has not answered lately, the token may not

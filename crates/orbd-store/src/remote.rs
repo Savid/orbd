@@ -167,12 +167,12 @@ pub struct Remote<S> {
 }
 
 impl<S: Signer> Remote<S> {
-    /// `bytes_per_sec`: the most it sends and receives, 0: no limit. `ca`: see [`client`].
-    pub fn new(signer: S, bytes_per_sec: u64, patience: Duration, ca: &str) -> Result<Self> {
+    /// `pace`: what it keeps to, with everyone else who has the same. `ca`: see [`client`].
+    pub fn new(signer: S, pace: Arc<Pace>, patience: Duration, ca: &str) -> Result<Self> {
         Ok(Self {
             signer,
             http: client(ca)?,
-            pace: Arc::new(Pace::new(bytes_per_sec)),
+            pace,
             patience,
             stall: STALL,
             last_success: Mutex::new(Instant::now()),

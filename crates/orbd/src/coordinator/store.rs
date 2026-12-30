@@ -687,7 +687,8 @@ pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {
 /// orb, less what `releases` reports its wake frees, for the checkpoint generation it
 /// sleeps on). Computed here, not from each orb's record. Only orbs that may wake: known
 /// asleep or stopped (not faulted) since `since_ms` or later, not retired, and no
-/// delete begun.
+/// delete begun. `only`: orbs of these types, also those in the store,
+/// that a host of this size can run.
 pub fn largest_wake(
     c: &Connection,
     backend: &str,
@@ -695,6 +696,7 @@ pub fn largest_wake(
     headroom: u64,
     since_ms: u64,
     releases: &[(OrbId, crate::backend::WakeRelease)],
+    only: Option<(&[String], Resources)>,
 ) -> Result<Resources> {
     let releases = serde_json::to_string(
         &releases
@@ -723,8 +725,15 @@ pub fn largest_wake(
                          THEN rel.bytes ELSE 0 END AS freed
              FROM orbs o LEFT JOIN rel ON rel.id = o.id
              WHERE o.retired_ms IS NULL
-               AND o.id IN (SELECT orb_id FROM reservations
-                            WHERE backend_id = ?1 AND pool = ?2 AND kind = 'stopped')
+               AND (o.id IN (SELECT orb_id FROM reservations
+                             WHERE backend_id = ?1 AND pool = ?2 AND kind = 'stopped')
+                    OR ?6 IS NOT NULL
+                       AND json_extract(o.location_json, '$.kind') = 'stored'
+                       AND json_extract(o.location_json, '$.backend_id') = ?1)
+               AND (?6 IS NULL
+                    OR o.offering_id IN (SELECT value FROM json_each(?6))
+                       AND json_extract(o.spec_json, '$.template.resources.vcpus') <= ?7
+                       AND json_extract(o.spec_json, '$.template.resources.memory_bytes') <= ?8)
                AND json_extract(o.observation_json, '$.state.kind') = 'known'
                AND json_extract(o.observation_json, '$.state.state.kind')
                    IN ('sleeping', 'disk_only_stopped')
@@ -734,7 +743,17 @@ pub fn largest_wake(
                 coalesce(max(growth + ckpt - MIN(freed, ckpt)), 0) FROM w",
     )?;
     Ok(st.query_row(
-        params![backend, pool, headroom as i64, since_ms as i64, releases],
+        params![
+            backend,
+            pool,
+            headroom as i64,
+            since_ms as i64,
+            releases,
+            only.map(|(types, _)| serde_json::to_string(types))
+                .transpose()?,
+            only.map(|(_, size)| size.vcpus),
+            only.map(|(_, size)| size.memory_bytes as i64)
+        ],
         |r| {
             Ok(Resources {
                 vcpus: u(r, 0)?.min(u32::MAX as u64) as u32,
@@ -1251,6 +1270,44 @@ pub fn pool_used(
         &format!("{POOL_USE_SQL} WHERE backend_id = ?1 AND pool = ?2 AND orb_id <> ?3"),
         params![backend, pool, ex],
         |r| pool_use_row(r, 0),
+    )?)
+}
+
+/// The vCPUs of a pool's orbs that began to run less than `window` before `now`, each less the
+/// part of the window that it has run: what an average over the window does not show yet. An orb
+/// that ran already did not begin: its host says so, and until it does, or if the start failed,
+/// that is so if it was started before and is not known to have stopped since.
+pub fn vcpus_not_seen(
+    c: &Connection,
+    backend: &str,
+    pool: &str,
+    window: std::time::Duration,
+    now: u64,
+) -> Result<f64> {
+    let window = window.as_millis() as u64;
+    Ok(c.query_row(
+        "SELECT COALESCE(SUM(vcpus * unseen), 0) / CAST(?4 AS REAL) FROM (
+            SELECT r.vcpus, MIN(MAX(c.created_ms) - ?3, ?4) AS unseen
+            FROM reservations r JOIN orbs o ON o.id = r.orb_id
+            JOIN commands c ON c.orb_id = r.orb_id
+            LEFT JOIN commands p ON p.orb_id = c.orb_id AND p.generation = c.generation - 1
+            WHERE r.backend_id = ?1 AND r.pool = ?2 AND r.kind = 'running'
+                AND c.created_ms > ?3
+                AND json_extract(c.action_json, '$.kind') IN ('spawn', 'resume')
+                AND COALESCE(
+                    json_extract(c.outcome_json, '$.result.Ok.start') <> 'already_running',
+                    COALESCE(json_extract(p.action_json, '$.kind'), '')
+                            NOT IN ('spawn', 'resume')
+                        OR json_extract(o.observation_json, '$.state.state.kind')
+                            IS NOT 'running')
+            GROUP BY r.orb_id)",
+        params![
+            backend,
+            pool,
+            now.saturating_sub(window) as i64,
+            window as i64
+        ],
+        |r| r.get(0),
     )?)
 }
 
@@ -2142,6 +2199,83 @@ pub(crate) mod tests {
         assert_eq!(observed(&c, f).state, faulted);
     }
 
+    /// Orbs count as not seen from when they begin to run until they have run for the whole
+    /// window, less and less; one that runs and is started again (its thread goes on) does not.
+    #[test]
+    fn orbs_that_just_began_to_run_are_not_seen_yet() {
+        let c = crate::coordinator::db::test_connection();
+        let running = OrbState::known(StableOrbState::Running);
+        let window = std::time::Duration::from_millis(1_000);
+        let add = |kind: &str, commands: &[(Action, u64)]| {
+            let id = orb(&c, &running, 0);
+            c.execute(
+                "INSERT INTO reservations(orb_id, backend_id, pool, vcpus, memory_bytes,
+                    disk_bytes, kind) VALUES (?1, 'fleet', 'agent-a', 4, 0, 0, ?2)",
+                params![id.to_string(), kind],
+            )
+            .unwrap();
+            for (n, (action, at)) in commands.iter().enumerate() {
+                let generation = n as u64 + 1;
+                command(&c, id, generation, action, refused(), &running);
+                c.execute(
+                    "UPDATE commands SET created_ms = ?3 WHERE orb_id = ?1 AND generation = ?2",
+                    params![id.to_string(), generation as i64, *at as i64],
+                )
+                .unwrap();
+            }
+        };
+        let seen = |now| vcpus_not_seen(&c, "fleet", "agent-a", window, now).unwrap();
+        // It has run for long, and its thread goes on; it no longer runs.
+        add("running", &[(Action::Spawn, 1_000), (Action::Spawn, 9_990)]);
+        add("stopped", &[(Action::Spawn, 9_990)]);
+        assert_eq!(seen(10_000), 0.0);
+        add("running", &[(Action::Spawn, 9_900), (Action::Spawn, 9_990)]);
+        assert_eq!(seen(9_900), 4.0);
+        assert_eq!(seen(10_400), 2.0);
+        assert_eq!(seen(10_900), 0.0);
+        // Awake again, by its thread or after a move.
+        let pause = Action::Pause {
+            publish_snapshot: None,
+            keep_running: false,
+        };
+        for wake in [Action::Spawn, Action::Resume] {
+            let slept = [
+                (Action::Spawn, 1_000),
+                (pause.clone(), 2_000),
+                (wake, 20_000),
+            ];
+            add("running", &slept);
+        }
+        assert_eq!(seen(20_000), 8.0);
+        // Again after a crash: while it starts, and once its host says how it did.
+        let again = [(Action::Spawn, 1_000), (Action::Spawn, 30_000)];
+        add("running", &again);
+        assert_eq!(seen(30_000), 0.0);
+        let set = |sql: &str| c.execute(sql, []).unwrap();
+        set(
+            "UPDATE orbs SET observation_json = replace(observation_json, 'running', 'uncreated')
+             WHERE rowid = (SELECT max(rowid) FROM orbs)",
+        );
+        assert_eq!(seen(30_000), 4.0);
+        set("UPDATE orbs SET observation_json = replace(observation_json, 'uncreated', 'running')");
+        for (start, counts) in [
+            (StartKind::ExistingDiskColdBoot, 4.0),
+            (StartKind::AlreadyRunning, 0.0),
+        ] {
+            let spawned = ActionResult::Spawned {
+                start,
+                bootstrap_generation: 1,
+                warning: None,
+            };
+            let outcome = serde_json::json!({ "result": { "Ok": spawned } });
+            c.execute("UPDATE commands SET outcome_json = ?1", [js(&outcome)])
+                .unwrap();
+            assert_eq!(seen(30_000), counts);
+        }
+        let b = vcpus_not_seen(&c, "fleet", "agent-b", window, 20_000).unwrap();
+        assert_eq!(b, 0.0);
+    }
+
     /// An orb that its host saved for a restart runs again only where it is recorded to be, and
     /// is booked before it does.
     #[test]
@@ -2757,8 +2891,17 @@ pub(crate) mod tests {
             bytes: gib * GIB,
         };
         let room = |releases: &[(OrbId, crate::backend::WakeRelease)]| {
-            largest_wake(&c, "fleet", "a", 10 * GIB, since, releases).unwrap()
+            largest_wake(&c, "fleet", "a", 10 * GIB, since, releases, None).unwrap()
         };
+        // For a guest: only orbs of some types, and that fit a host of this size.
+        let own = |types: &[&str], size| {
+            let types: Vec<_> = types.iter().map(|t| t.to_string()).collect();
+            largest_wake(&c, "fleet", "a", 10 * GIB, since, &[], Some((&types, size))).unwrap()
+        };
+        let its = big.offering_id.as_str();
+        assert_eq!(own(&[its], res(8, 32, 0)), res(8, 32, 42));
+        assert_eq!(own(&[its], res(4, 32, 0)), res(2, 4, 14));
+        assert_eq!(own(&["other"], res(8, 32, 0)), Resources::default());
         // The big one held in RAM: its wake frees its checkpoint room; the small one
         // stopped without a checkpoint needs its growth and its next checkpoint.
         let releases = [(big.id, freed(9, 32))];
@@ -2786,7 +2929,7 @@ pub(crate) mod tests {
         assert_eq!(room(&[]), res(8, 32, 42));
         assert_eq!(room(&[(big.id, freed(8, 32))]), res(8, 32, 42));
         assert_eq!(
-            largest_wake(&c, "fleet", "empty", 10 * GIB, since, &[]).unwrap(),
+            largest_wake(&c, "fleet", "empty", 10 * GIB, since, &[], None).unwrap(),
             Resources::default()
         );
     }

@@ -6,6 +6,7 @@
 use super::{ConfigError, load_yaml};
 use serde::Deserialize;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
@@ -151,8 +152,6 @@ pub struct AgentSection {
     pub metrics_listen: Option<SocketAddr>,
     /// Overrides the coordinator URL from enrollment (`ORBD_COORDINATOR_URL`).
     pub coordinator_url: Option<String>,
-    /// New orbs come here only when no other agent of its pool fits them (`ORBD_OVERFLOW`).
-    pub overflow: bool,
     /// Only new orbs whose type names this pool come here (`ORBD_POOL`).
     pub pool: crate::model::PoolId,
     /// Memory checkpoints of orbs asleep longer than this are dropped, so they cold-boot
@@ -169,6 +168,10 @@ pub struct AgentSection {
     pub orb_limits: OrbLimits,
     /// Whether its orbs use the coordinator's store, if that has one (`ORBD_STORE`).
     pub store: StoreUse,
+    /// The most this host sends to the store and receives from it, all its transfers together
+    /// (`ORBD_STORE_UPLOAD_MBIT`, `ORBD_STORE_DOWNLOAD_MBIT`). None: no limit.
+    pub store_upload_mbit: Option<NonZeroU64>,
+    pub store_download_mbit: Option<NonZeroU64>,
     /// Whether it takes memory that other agents stored (`ORBD_FOREIGN_MEMORY`).
     pub foreign_memory: ForeignMemory,
     /// Whether VMMs on Linux run jailed (`ORBD_VMM_JAIL`).
@@ -635,13 +638,14 @@ impl AgentSection {
             egress: Egress::default(),
             metrics_listen: None,
             coordinator_url: None,
-            overflow: false,
             pool: crate::model::PoolId::default(),
             checkpoint_max_age: None,
             sleep_hold: Self::sleep_hold_minutes(None),
             stop_time: Self::stop_secs(DEFAULT_STOP_SECS, false),
             orb_limits: OrbLimits::default(),
             store: StoreUse::default(),
+            store_upload_mbit: None,
+            store_download_mbit: None,
             foreign_memory: ForeignMemory::default(),
             vmm_jail: JailMode::On,
             vmm_jail_uid_base: DEFAULT_JAIL_UID_BASE,
@@ -878,6 +882,8 @@ pub struct FakeRuntimeConfig {
     /// Report this filesystem instead of the state directory's real one, so tests do
     /// not depend on the host's free space.
     pub disk: Option<FakeDisk>,
+    /// Report this load, to test placement by it; by default none is reported.
+    pub load: Option<crate::model::LoadReport>,
     /// The architecture it reports (default amd64, whatever the host's), to test
     /// placement by architecture.
     #[serde(default)]

@@ -350,7 +350,7 @@ impl Inner {
         let _under = Under(b, id.clone());
         let order = pb::CheckOrder {
             id: id.clone(),
-            store: Some((&b.access(scope, key, b.download)).into()),
+            store: Some((&b.access(scope, key)).into()),
             manifest: serde_json::to_string(manifest).expect("serializes"),
         };
         let event = Some(pb::coordinator_event::Event::Check(order));

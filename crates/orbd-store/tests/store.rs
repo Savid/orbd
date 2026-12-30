@@ -49,7 +49,7 @@ struct Env {
 }
 fn remote(s3: &S3) -> Remote<Bucket> {
     let b = Bucket::new(&s3.url, "b", "r", "key", "secret".to_owned().into()).unwrap();
-    Remote::new(b, 0, Duration::from_secs(5), "").unwrap()
+    Remote::new(b, Default::default(), Duration::from_secs(5), "").unwrap()
 }
 fn keys() -> ScopeKeys {
     ScopeKeys::new(SCOPE, &[7; 32])
@@ -377,7 +377,7 @@ async fn a_real_store() {
     };
     let v: Vec<_> = at.split(',').collect();
     let b = Bucket::new(v[0], v[1], v[2], v[3], v[4].to_owned().into()).unwrap();
-    let remote = Remote::new(b, 0, Duration::from_secs(20), "").unwrap();
+    let remote = Remote::new(b, Default::default(), Duration::from_secs(20), "").unwrap();
     println!("bound by {:?}", remote.check().await.unwrap());
     let e = Env {
         remote: Arc::new(remote),
@@ -417,7 +417,7 @@ async fn how_fast() {
     if let Ok(at) = std::env::var("ORBD_TEST_S3") {
         let v: Vec<_> = at.split(',').collect();
         let b = Bucket::new(v[0], v[1], v[2], v[3], v[4].to_owned().into()).unwrap();
-        let remote = Remote::new(b, 0, Duration::from_secs(20), "").unwrap();
+        let remote = Remote::new(b, Default::default(), Duration::from_secs(20), "").unwrap();
         remote.check().await.unwrap();
         e.remote = Arc::new(remote);
         e.task = rand::rng().random::<u8>().into();

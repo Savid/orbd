@@ -57,3 +57,34 @@ pub fn u64(name: &str) -> Option<u64> {
         _ => None,
     }
 }
+
+/// CPU time since boot, summed over all CPUs, in ticks that wrap: user, system, idle, and nice,
+/// which macOS leaves at 0. (Not a sysctl.)
+pub fn cpu_ticks() -> Option<[u32; 4]> {
+    unsafe extern "C" {
+        fn mach_host_self() -> libc::c_uint;
+        fn host_statistics(
+            host: libc::c_uint,
+            flavor: libc::c_int,
+            info: *mut libc::c_int,
+            count: *mut libc::c_uint,
+        ) -> libc::c_int;
+    }
+    const HOST_CPU_LOAD_INFO: libc::c_int = 3;
+    // Once: every call takes another reference to the port.
+    static HOST: std::sync::OnceLock<libc::c_uint> = std::sync::OnceLock::new();
+    // SAFETY: takes no arguments, and cannot fail.
+    let host = *HOST.get_or_init(|| unsafe { mach_host_self() });
+    let mut ticks = [0u32; 4];
+    let mut count = ticks.len() as libc::c_uint;
+    // SAFETY: `ticks` holds the `count` integers that this flavor writes.
+    let r = unsafe {
+        host_statistics(
+            host,
+            HOST_CPU_LOAD_INFO,
+            ticks.as_mut_ptr().cast(),
+            &mut count,
+        )
+    };
+    (r == 0 && count == 4).then_some(ticks)
+}

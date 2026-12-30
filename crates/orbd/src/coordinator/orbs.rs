@@ -846,7 +846,8 @@ impl OrbsService {
                     OrbState::Known { .. } => String::new(),
                 },
                 backend_id,
-                overflow_agent: matches!(host, Some(Ok(c)) if c.overflow),
+                overflow_agent: matches!(host, Some(Ok(c)) if c.pool.is_some()
+                    && self.offerings.get(&orb.offering_id).is_some_and(|o| o.overflow == c.pool)),
                 thread_archived,
                 next_spawn_deletes: snap
                     .failed_deletes

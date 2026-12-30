@@ -437,9 +437,6 @@ pub struct Backups {
     warn: u64,
     /// PEM, for the agents too.
     ca: String,
-    /// Bytes a second of one transfer.
-    upload: u64,
-    download: u64,
     now: Mutex<Now>,
     /// One record at a time.
     saving: tokio::sync::Mutex<()>,
@@ -1136,7 +1133,7 @@ impl Backups {
             None => String::new(),
         };
         Ok(Self {
-            remote: Remote::new(bucket, 0, crate::wait(PATIENCE), &ca)?,
+            remote: Remote::new(bucket, Default::default(), crate::wait(PATIENCE), &ca)?,
             key_file: c
                 .key_file
                 .clone()
@@ -1146,8 +1143,6 @@ impl Backups {
             keep_copy: Duration::from_secs(c.keep_copy_secs),
             warn: c.warn_gib.saturating_mul(1 << 30),
             ca,
-            upload: c.upload_mbit.saturating_mul(1_000_000 / 8),
-            download: c.download_mbit.saturating_mul(1_000_000 / 8),
             now: Mutex::default(),
             saving: Default::default(),
             wake: Notify::new(),
@@ -1162,12 +1157,11 @@ impl Backups {
         self.master.get().context("the store is not open")
     }
 
-    fn access(&self, scope: &str, key: &crypto::Key, bytes_per_sec: u64) -> StoreAccess {
+    fn access(&self, scope: &str, key: &crypto::Key) -> StoreAccess {
         StoreAccess {
             scope: scope.into(),
             key: key.clone(),
             ca: self.ca.clone(),
-            bytes_per_sec,
         }
     }
 
@@ -1854,7 +1848,7 @@ impl Backups {
         Ok(Stored {
             memory: record.memory.clone().filter(|_| key.is_some()),
             key,
-            access: self.access(&record.scope, &record.key, self.download),
+            access: self.access(&record.scope, &record.key),
             record,
         })
     }
@@ -1926,7 +1920,7 @@ fn obstacle(st: &State, orb: &OrbRecord) -> Option<String> {
     let kind = pb::RuntimeKind::from(*runtime) as i32;
     let hello = slot.hello.as_ref();
     let info = hello.and_then(|h| h.runtimes.iter().find(|r| r.kind == kind));
-    if slot.session.as_ref().is_none_or(|s| s.draining) {
+    if slot.session.as_ref().is_none_or(|s| s.draining.is_some()) {
         return Some(format!("{agent_id} is not connected"));
     }
     if info.and_then(super::store_host).is_none() {
@@ -2191,7 +2185,7 @@ impl Inner {
             controller_epoch: self.controller_epoch,
             orb: Some(orb),
             generation: t.orb.last_issued_generation,
-            store: Some((&b.access(&t.scope, &t.key, b.upload)).into()),
+            store: Some((&b.access(&t.scope, &t.key)).into()),
             base: t
                 .base
                 .as_ref()

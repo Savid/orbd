@@ -5,7 +5,7 @@
 
 use super::db::Db;
 use super::logs::{self, LogStore};
-use super::pull::Latest;
+use super::pull::{Latest, Pulled};
 use super::store::{self, Applied, CreatePlan, DeleteLeft, End};
 use super::types::*;
 use super::wake::{Hold, Hook, Waker};
@@ -34,6 +34,11 @@ const CANCEL_EVERY: Duration = Duration::from_secs(5);
 const RECONCILE_EVERY: Duration = Duration::from_secs(10);
 const RETIRED_EVERY: Duration = Duration::from_secs(10);
 const RECLAIM_EVERY: Duration = Duration::from_secs(60);
+/// What must be left of a job to wake an orb: with less, as after a long fetch, it would be cut off
+/// halfway.
+const WAKE: Duration = Duration::from_secs(20);
+/// The same without its memory.
+const BOOT: Duration = Duration::from_secs(30);
 pub(super) const BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A validated dispatch request (see `service`).
@@ -1110,9 +1115,21 @@ impl Core {
             offering = Some(o2);
             planned = Some(Ok(p));
         }
+        // The copy that an orb of the store starts from.
+        let mut copy = None;
+        if head.action.starts()
+            && let Some(o) = orb.as_ref().filter(|o| o.location.stored().is_some())
+        {
+            match self.pull(head, o, &mut report).await? {
+                Pulled::Copy(at) => copy = Some(at),
+                Pulled::Step(step) => return Ok(step),
+                Pulled::Refused(r) => planned = Some(Err(r)),
+            }
+        }
         let planned = match planned {
             Some(p) => p,
             None => {
+                report.copy = copy;
                 let p = self
                     .plan(head, offering.as_ref(), orb.as_ref(), &mut report, &[])
                     .await?;
@@ -1131,23 +1148,13 @@ impl Core {
                 }
             }
         };
-        let planned = match (planned, &orb) {
-            (Err(r), Some(o)) if replaced.is_none() && head.action.starts() => {
-                match self.pull(head, o, r).await? {
-                    Ok(step) => return Ok(step),
-                    Err(r) if o.location.stored().is_some() => {
-                        report.last_resort = true;
-                        self.plan(head, None, orb.as_ref(), &mut report, &[])
-                            .await?
-                            .map_err(|_| r)
-                    }
-                    Err(r) => Err(r),
-                }
-            }
-            (p, _) => p,
-        };
         if replaced.is_some() {
             orb = None;
+        }
+        if report.overflowed.is_some()
+            && offering.as_ref().is_some_and(|o| self.own_pool_may_come(o))
+        {
+            return Ok(Step::Waiting);
         }
         // Nobody asks for this one again, and its host may not have come back to this process yet.
         if matches!(head.action, ReqAction::Resume)
@@ -1193,14 +1200,38 @@ impl Core {
         if let Some(w) = &mut self.waker {
             w.forget(head.invocation_id);
         }
+        let left = head.work_deadline_ms.saturating_sub(unix_ms_now());
+        let needs = match orb.as_ref().map(|o| &o.observation.state) {
+            Some(OrbState::Known {
+                state: StableOrbState::Sleeping { .. },
+            }) if report.loses.is_none() => WAKE,
+            Some(OrbState::Known {
+                state: StableOrbState::Sleeping { .. } | StableOrbState::DiskOnlyStopped { .. },
+            }) => BOOT,
+            _ => Duration::ZERO,
+        };
+        if spawn
+            && let Some(o) = &orb
+            && u128::from(left) < crate::wait(needs).as_millis()
+        {
+            let at = super::hosts::name(plan.to.as_ref().unwrap_or(&o.location));
+            let m = format!(
+                "the orb is on {at} now, but this job has only {} s left, too few to start it. \
+                 It is unchanged: send the message again",
+                left / 1000
+            );
+            let r = refuse(FailureCode::DeadlineExceeded, m);
+            return self.finish_refused(head, orb.as_ref(), r).await;
+        }
         let op = plan.operation_id;
         let p = plan;
         let (generation, orb_id) = (p.generation, p.orb_id);
         self.db.call(move |c| store::create_command(c, &p)).await?;
         crate::crash_point!("coordinator::command_committed");
         report.report(&head.amp_orb_id, true);
-        if let Some(m) = report.loses {
-            self.send_progress(head.invocation_id, m.into());
+        let loses = report.loses.map(str::to_owned);
+        for m in report.overflowed.take().into_iter().chain(loses) {
+            self.send_progress(head.invocation_id, m);
         }
         if let Some((old, why)) = replaced {
             tracing::info!(orb = %old.id, new_orb = %orb_id, amp_orb_id = %head.amp_orb_id, location = ?old.location, reason = %why, "spawn of an orb that never started: placing it anew");
@@ -1625,6 +1656,29 @@ impl Core {
         Ok(used)
     }
 
+    /// How busy a host would be with an orb of `vcpus` more, in percent, if that is known: what
+    /// it reported, and that orb and those which that report cannot show yet, as if they used all
+    /// of their vCPUs. So several orbs started at once do not all go to the host that was the
+    /// least busy before, and a small host is not taken for as good as a large one.
+    async fn load(&self, cand: &PlacementCandidate, vcpus: u32) -> Result<Option<u32>> {
+        let Some(report) = cand.load else {
+            return Ok(None);
+        };
+        let (b, p) = (
+            cand.location.backend_id().to_string(),
+            cand.capacity_pool.clone(),
+        );
+        let now = unix_ms_now();
+        let started = self
+            .db
+            .call(move |c| store::vcpus_not_seen(c, &b, &p, LOAD_WINDOW, now))
+            .await?;
+        let arriving = self.arriving(&cand.location, None).vcpus;
+        let unseen =
+            (started + f64::from(arriving + vcpus)) * 100.0 / f64::from(report.threads.max(1));
+        Ok(Some(report.busy_percent.saturating_add(unseen as u32)))
+    }
+
     /// What a running orb of `spec` reserves on its host. Disk is headroom, not the disk
     /// size: room to grow (at most to its size) plus, for memory-preserving sleep, its
     /// next memory checkpoint. What it has already written is in the host's free space.
@@ -1684,18 +1738,19 @@ impl Core {
         match orb {
             Some(orb) => {
                 let starts = head.action.starts();
-                let cand = match orb.location.stored() {
-                    None => self.room_at(orb, &orb.location, starts).await?,
-                    Some(v) => {
-                        let found = self.room_at_a_copy(orb, v, starts, report).await?;
-                        plan.to = found.as_ref().ok().map(|c| c.location.clone());
-                        found
-                    }
+                // An orb of the store starts from the copy that was chosen ([`Core::pull`]).
+                let cand = match (orb.location.stored(), &report.copy) {
+                    (Some(v), None) => self.at_a_copy(orb, v).await?,
+                    (Some(_), Some(at)) => self.room_at(orb, at, starts).await?,
+                    (None, _) => self.room_at(orb, &orb.location, starts).await?,
                 };
                 let cand = match cand {
                     Ok(c) => c,
                     Err(r) => return Ok(Err(r)),
                 };
+                if orb.location.stored().is_some() {
+                    plan.to = Some(cand.location.clone());
+                }
                 if starts {
                     plan.reservation = Some((
                         cand.location.backend_id().to_string(),
@@ -1735,6 +1790,7 @@ impl Core {
                     .map(ProjectSnapshotKey::from_external);
                 // The offering's own hosts first, then its spill_to offerings in order.
                 let mut seen = Seen::default();
+                let mut overflowed = None;
                 let mut placed = self
                     .place_new(offering, snap_key.as_ref(), &mut seen, avoid, None)
                     .await?;
@@ -1744,6 +1800,7 @@ impl Core {
                         let Some(target) = self.offerings.get(id).cloned() else {
                             continue;
                         };
+                        seen.guest = target.pool != offering.pool;
                         match self
                             .place_new(&target, snap_key.as_ref(), &mut seen, avoid, None)
                             .await?
@@ -1756,6 +1813,8 @@ impl Core {
                                     reason = %first.message,
                                     "spilling a new orb"
                                 );
+                                overflowed = (seen.guest)
+                                    .then(|| overflows(&p.0.location, &target.pool, first));
                                 metrics::counter!("orbd_spills_total", "offering" => offering.id.to_string(), "to" => target.id.to_string()).increment(1);
                                 placed = Ok(p);
                                 break;
@@ -1840,9 +1899,8 @@ impl Core {
                 }
                 *report = PlacementReport {
                     snapshot: snapshot_placement,
-                    wake_in_vain: false,
-                    last_resort: false,
-                    loses: None,
+                    overflowed,
+                    ..Default::default()
                 };
                 Ok(Ok(plan))
             }
@@ -1894,7 +1952,7 @@ impl Core {
         let Some(cand) = cand else {
             return Ok(Err(refuse(
                 FailureCode::BackendUnavailable,
-                "the orb's host is unavailable",
+                format!("the orb's host {} is unavailable", super::hosts::name(at)),
             )));
         };
         // An orb with restricted egress never starts where it would run open
@@ -2060,7 +2118,10 @@ impl Core {
         let mut refusals: Vec<(String, Vec<(FailureCode, String)>)> = Vec::new();
         for cand in available {
             let used = self.pool_used(&cand, None).await?;
-            let short = shortfalls(&cand, &used, demand);
+            let mut short = shortfalls(&cand, &used, demand);
+            if short.is_empty() && seen.guest {
+                short = self.short_for_its_own(&cand, &used, demand).await?;
+            }
             if short.is_empty() {
                 let room = match only {
                     // It is a wake itself.
@@ -2078,9 +2139,11 @@ impl Core {
                     room_score(&cand, &used)
                 };
                 let avoided = avoid.iter().any(|a| same_host(a, &cand.location));
+                let load = self.load(&cand, demand.vcpus).await?;
                 fitting.push(Fit {
                     cand,
                     score,
+                    load,
                     leaves_wake_room,
                     avoided,
                 });
@@ -2130,8 +2193,41 @@ impl Core {
         let headroom = self.policy.running_orb_disk_headroom;
         let since = unix_ms_now().saturating_sub(WAKE_ROOM_RECENT.as_millis() as u64);
         self.db
-            .call(move |c| store::largest_wake(c, &b, &p, headroom, since, &releases))
+            .call(move |c| store::largest_wake(c, &b, &p, headroom, since, &releases, None))
             .await
+    }
+
+    /// What `cand` would lack to wake the largest orb of its own pool ([`Self::wake_room`]), asleep
+    /// there or in the store, once it runs a guest, an orb of a pool that overflows into it, that
+    /// needs `demand`. Not to wake all of them: then it would hardly ever take one. Orbs that it
+    /// could not run even if it were empty do not count.
+    async fn short_for_its_own(
+        &self,
+        cand: &PlacementCandidate,
+        used: &store::PoolUse,
+        demand: Resources,
+    ) -> Result<Vec<(FailureCode, String)>> {
+        let b = cand.location.backend_id().to_string();
+        let cap = cand.capacity_ceiling;
+        let own = self.offerings.values().filter(|o| {
+            Some(&o.pool) == cand.pool.as_ref() && cand.capabilities.check(&o.spec).is_empty()
+        });
+        let own: Vec<_> = own.map(|o| o.id.to_string()).collect();
+        let p = cand.capacity_pool.clone();
+        let headroom = self.policy.running_orb_disk_headroom;
+        let since = unix_ms_now().saturating_sub(WAKE_ROOM_RECENT.as_millis() as u64);
+        let room = self
+            .db
+            .call(move |c| {
+                let own = Some((own.as_slice(), cap));
+                store::largest_wake(c, &b, &p, headroom, since, &[], own)
+            })
+            .await?;
+        let mut short = shortfalls(cand, used, plus(demand, room));
+        for (_, why) in &mut short {
+            *why = format!("with room kept to wake an orb of its own pool, {why}");
+        }
+        Ok(short)
     }
 
     /// Re-seals a queued request's guest env under the new operation id.
@@ -2883,6 +2979,7 @@ impl Core {
         self.subs.retain(|_, tx| !tx.is_closed());
         let subs = &self.subs;
         self.told_store.retain(|inv, _| subs.contains_key(inv));
+        self.pulls.awaited.retain(|inv, _| subs.contains_key(inv));
         Ok(())
     }
 
@@ -3337,6 +3434,10 @@ pub(super) fn plus(a: Resources, b: Resources) -> Resources {
     }
 }
 
+/// Hosts whose loads differ by no more, in percent of a host, are as good as equally busy: less
+/// is noise, and would send orbs away from the host with the most room or the project snapshot.
+const LOAD_MARGIN: u32 = 20;
+
 /// A host that fits a new orb, as [`choose`] ranks it.
 #[derive(Clone, Debug)]
 pub(super) struct Fit {
@@ -3344,6 +3445,8 @@ pub(super) struct Fit {
     /// [`room_score`]; for a host that keeps its wake room, with that room counted as
     /// taken, so hosts are ranked by what they have left beyond their own orbs' wakes.
     pub score: u64,
+    /// `Core::load`.
+    pub load: Option<u32>,
     /// Whether the host still fits the largest wake of the orbs recently asleep or
     /// stopped on it (the room `wake_room` gives) once it takes the new orb.
     pub leaves_wake_room: bool,
@@ -3355,22 +3458,19 @@ pub(super) struct Fit {
 /// Chooses among the hosts that fit a new orb (`fitting`, not empty), narrowing tier by
 /// tier, each only when some host passes it:
 ///
-/// 1. An always-on host over an overflow one (not always on), as an orb stays where it
-///    was created.
-/// 2. Not a host to avoid (one that refused this orb): only among hosts of the same
-///    kind, so a refusal never moves an orb onto an overflow host.
-/// 3. One that still leaves room to wake its own orbs: without the store they cannot wake
-///    anywhere else, and with it they wake faster there. Ahead of the project snapshot:
-///    missing it costs a new orb a slower first boot.
+/// 1. Not a host to avoid (one that refused this orb).
+/// 2. One that still leaves room to wake the orbs asleep there that are not in the store: they
+///    cannot wake anywhere else. Ahead of the project snapshot: missing it costs a new orb a
+///    slower first boot.
+/// 3. Not one much busier ([`LOAD_MARGIN`]) than the least busy one. One whose load is not
+///    known passes: it is judged by the rest, as if nobody's were. Ahead of the project
+///    snapshot: that is the one host that threads of a project would all go to.
 /// 4. One holding the project snapshot the orb names (`wants_snapshot`).
 /// 5. The most room ([`Fit::score`]); ties by location.
 ///
-/// Returns the host, and whether tier 3 passed over a host holding the snapshot for
+/// Returns the host, and whether tier 2 passed over a host holding the snapshot for
 /// one without it (a miss counted as `wake_room`).
 pub(super) fn choose(mut fitting: Vec<Fit>, wants_snapshot: bool) -> (PlacementCandidate, bool) {
-    if fitting.iter().any(|f| !f.cand.overflow) {
-        fitting.retain(|f| !f.cand.overflow);
-    }
     if fitting.iter().any(|f| !f.avoided) {
         fitting.retain(|f| !f.avoided);
     }
@@ -3381,6 +3481,10 @@ pub(super) fn choose(mut fitting: Vec<Fit>, wants_snapshot: bool) -> (PlacementC
                 .iter()
                 .any(|f| !f.leaves_wake_room && f.cand.has_project_snapshot);
         fitting.retain(|f| f.leaves_wake_room);
+    }
+    if let Some(least) = fitting.iter().filter_map(|f| f.load).min() {
+        let most = least.saturating_add(LOAD_MARGIN);
+        fitting.retain(|f| f.load.is_none_or(|l| l <= most));
     }
     // Snapshots are host-local: a new orb elsewhere starts from the base image.
     if wants_snapshot && fitting.iter().any(|f| f.cand.has_project_snapshot) {
@@ -3672,8 +3776,8 @@ enum SnapshotPlacement {
     Hit,
     /// On a host of a backend without project snapshots (e.g. Boat).
     Unsupported,
-    /// Elsewhere: the hosts holding it could not take the orb (full, unavailable,
-    /// overflow, or unable to run its offering).
+    /// Elsewhere: the hosts holding it could not take the orb (full, unavailable, of
+    /// another pool, or unable to run its offering), or are much busier than others.
     Elsewhere,
     /// Elsewhere: a host holding it could take the orb, but only by using the room it
     /// keeps to wake its own orbs ([`choose`]).
@@ -3706,15 +3810,18 @@ impl SnapshotPlacement {
 }
 
 /// Why an orb of `offering` that never started may not start on its host, which is in the pool
-/// `host` if that is known: another than its type's.
+/// `host` if that is known: another than its type's, and not the one that this overflows into.
 pub(super) fn outside_pool(offering: &Offering, host: Option<PoolId>) -> Option<String> {
     let (host, pool) = (host?, &offering.pool);
-    (host != *pool).then(|| format!("its host is in pool {host}, its type in {pool}"))
+    (host != *pool && offering.overflow.as_ref() != Some(&host))
+        .then(|| format!("its host is in pool {host}, its type in {pool}"))
 }
 
 /// What placing a new orb found out about the hosts it tried.
 #[derive(Debug, Default)]
 pub(super) struct Seen {
+    /// The orb would be in a pool that its own overflows into.
+    pub(super) guest: bool,
     /// One holds the project snapshot the orb names, available or not, able to run it or
     /// not.
     holder: bool,
@@ -3753,10 +3860,21 @@ pub(super) struct PlacementReport {
     /// Refused for what waking agents does not change: those that can run it are closed, and
     /// none is away.
     wake_in_vain: bool,
-    /// No host can take the orb that should: one that has it and should not may.
-    pub(super) last_resort: bool,
+    /// The host whose copy an orb of the store starts from.
+    copy: Option<Location>,
     /// What to say of an orb that starts without the programs it slept with.
     pub(super) loses: Option<&'static str>,
+    /// What to say of a new orb that went to the pool that its own overflows into.
+    overflowed: Option<String>,
+}
+
+/// `no`: why no host of the orb's own pool takes it.
+pub(super) fn overflows(at: &Location, pool: &PoolId, no: &Refusal) -> String {
+    let its = super::hosts::name(at);
+    format!(
+        "the orb goes to {its} of pool {pool}, as no agent of its own pool takes it: {}",
+        no.message
+    )
 }
 
 impl PlacementReport {
@@ -4005,8 +4123,8 @@ mod tests {
                 reserve_bytes: 50 * GIB,
             }),
             memory: None,
+            load: None,
             has_project_snapshot: false,
-            overflow: false,
             pool: None,
         };
         let used = store::PoolUse {
@@ -4047,13 +4165,13 @@ mod tests {
         assert!(!shortfalls(&cand, &used, need).is_empty());
     }
 
-    fn fit(id: &str, score: u64, leaves_wake_room: bool, holds: bool, overflow: bool) -> Fit {
+    fn fit(id: &str, score: u64, leaves_wake_room: bool, holds: bool) -> Fit {
         let (mut cand, _) = host(id, 500, Resources::default(), 0);
         cand.has_project_snapshot = holds;
-        cand.overflow = overflow;
         Fit {
             cand,
             score,
+            load: None,
             leaves_wake_room,
             avoided: false,
         }
@@ -4063,9 +4181,8 @@ mod tests {
         c.capacity_pool.as_str()
     }
 
-    /// Hosts that fit a new orb are narrowed by tier: always-on before overflow, then
-    /// those that leave room to wake their own orbs, then those holding the project
-    /// snapshot, then the most room. Each tier applies only when a host passes it: no
+    /// Hosts that fit a new orb are narrowed by tier: those that leave
+    /// room to wake their own orbs, then those holding the project snapshot, then the most room. Each tier applies only when a host passes it: no
     /// host leaving wake room still places the orb. Passing over a host holding the
     /// snapshot to keep its wake room is reported.
     #[test]
@@ -4073,8 +4190,8 @@ mod tests {
         // The snapshot's host would fill up: the orb goes elsewhere, a wake_room miss.
         let (c, kept) = choose(
             vec![
-                fit("holder", 900, false, true, false),
-                fit("other", 100, true, false, false),
+                fit("holder", 900, false, true),
+                fit("other", 100, true, false),
             ],
             true,
         );
@@ -4082,8 +4199,8 @@ mod tests {
         // Both keep their wake room: the snapshot decides, then room.
         let (c, kept) = choose(
             vec![
-                fit("holder", 100, true, true, false),
-                fit("other", 900, true, false, false),
+                fit("holder", 100, true, true),
+                fit("other", 900, true, false),
             ],
             true,
         );
@@ -4091,72 +4208,78 @@ mod tests {
         // No host keeps its wake room: placed anyway, by snapshot then room.
         let (c, kept) = choose(
             vec![
-                fit("holder", 100, false, true, false),
-                fit("other", 900, false, false, false),
+                fit("holder", 100, false, true),
+                fit("other", 900, false, false),
             ],
             true,
         );
         assert_eq!((pool(&c), kept), ("holder", false));
         let (c, _) = choose(
-            vec![
-                fit("a", 100, false, false, false),
-                fit("b", 900, false, false, false),
-            ],
+            vec![fit("a", 100, false, false), fit("b", 900, false, false)],
             false,
         );
         assert_eq!(pool(&c), "b");
         // Without a snapshot, wake room then room decide; nothing is reported.
         let (c, kept) = choose(
             vec![
-                fit("roomy", 900, false, false, false),
-                fit("keeps", 100, true, false, false),
+                fit("roomy", 900, false, false),
+                fit("keeps", 100, true, false),
             ],
             false,
         );
         assert_eq!((pool(&c), kept), ("keeps", false));
-        // An overflow host is used only when no always-on host fits, wake room or not.
-        let (c, _) = choose(
-            vec![
-                fit("spare", 900, true, true, true),
-                fit("main", 100, false, false, false),
-            ],
-            true,
-        );
-        assert_eq!(pool(&c), "main");
         // A host passed over for wake room that does not hold the snapshot is no miss.
         let (c, kept) = choose(
             vec![
-                fit("full", 900, false, false, false),
-                fit("holder", 100, true, true, false),
+                fit("full", 900, false, false),
+                fit("holder", 100, true, true),
             ],
             true,
         );
         assert_eq!((pool(&c), kept), ("holder", false));
         // A host that refused the orb is avoided ahead of wake room, snapshot and room,
-        // among hosts of its kind: never for an overflow host, and kept when no other
-        // fits (the caller then leaves the orb where it is).
+        // and kept when no other fits (the caller then leaves the orb where it is).
         let avoid = |mut f: Fit| {
             f.avoided = true;
             f
         };
         let (c, _) = choose(
             vec![
-                avoid(fit("refused", 900, true, true, false)),
-                fit("other", 100, false, false, false),
+                avoid(fit("refused", 900, true, true)),
+                fit("other", 100, false, false),
             ],
             true,
         );
         assert_eq!(pool(&c), "other");
-        let (c, _) = choose(
-            vec![
-                avoid(fit("refused", 900, true, true, false)),
-                fit("spare", 900, true, false, true),
-            ],
-            true,
-        );
-        assert_eq!(pool(&c), "refused", "not onto an overflow host");
-        let (c, _) = choose(vec![avoid(fit("refused", 900, true, true, false))], true);
+        let (c, _) = choose(vec![avoid(fit("refused", 900, true, true))], true);
         assert_eq!(pool(&c), "refused");
+    }
+
+    /// A host much busier than the least busy one is left out: ahead of the snapshot and of
+    /// room, not of wake room. Within the margin loads count as equal, and one that is not
+    /// known neither wins by that nor loses.
+    #[test]
+    fn new_orbs_avoid_hosts_much_busier_than_others() {
+        let at = |load: Option<u32>, mut f: Fit| {
+            f.load = load;
+            f
+        };
+        let chosen = |fits: Vec<Fit>| pool(&choose(fits, true).0).to_owned();
+        let idle = || at(Some(10), fit("idle", 100, true, false));
+        let holder = |load| at(load, fit("holder", 900, true, true));
+        assert_eq!(chosen(vec![holder(Some(31)), idle()]), "idle");
+        assert_eq!(chosen(vec![holder(Some(30)), idle()]), "holder", "margin");
+        assert_eq!(chosen(vec![holder(None), idle()]), "holder", "not known");
+        let poor = || at(None, fit("poor", 50, true, false));
+        assert_eq!(chosen(vec![poor(), idle()]), "idle", "not taken for idle");
+        // The one that is not known does not save the busy one, nor is it alone preferred.
+        let busy = || at(Some(90), fit("busy", 900, true, true));
+        assert_eq!(chosen(vec![busy(), poor(), idle()]), "idle");
+        assert_eq!(chosen(vec![busy(), poor()]), "busy");
+        // Not busy, but it could then not wake its own orbs.
+        let tight = at(Some(10), fit("tight", 900, false, false));
+        assert_eq!(chosen(vec![busy(), tight]), "busy");
+        assert_eq!(chosen(vec![busy()]), "busy", "never refused");
     }
 
     /// Among fitting hosts the one with more room wins, room being the scarcer of free
@@ -4189,8 +4312,8 @@ mod tests {
                     reserve_bytes: 44 * gib,
                 }),
                 memory: None,
+                load: None,
                 has_project_snapshot: false,
-                overflow: false,
                 pool: None,
             };
             let used = store::PoolUse {
@@ -4259,8 +4382,8 @@ mod tests {
                 demand: Resources::default(),
                 disk: None,
                 memory: None,
+                load: None,
                 has_project_snapshot: false,
-                overflow: false,
                 pool: None,
             }
         };
@@ -4399,8 +4522,8 @@ mod tests {
                 available_bytes: available_gib * GIB,
                 reserve_bytes: 8 * GIB,
             }),
+            load: None,
             has_project_snapshot: false,
-            overflow: false,
             pool: None,
         };
         // Three running orbs reserve 34 GiB and 17 vCPUs nominally, as on 2026-10-30.

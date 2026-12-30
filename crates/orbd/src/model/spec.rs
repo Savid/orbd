@@ -174,6 +174,8 @@ pub struct Offering {
     /// Whose hosts take its new orbs. Not part of an orb: one that exists belongs to the pool
     /// of the host it is on, whatever its type says now.
     pub pool: super::PoolId,
+    /// The pool whose agents take its orbs when none of `pool` can.
+    pub overflow: Option<super::PoolId>,
 }
 
 /// How a new orb's disk is created. Resolved once, before first execution.
