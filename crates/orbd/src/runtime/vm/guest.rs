@@ -30,6 +30,13 @@ const GUEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Hello timeouts per connection: 1 s, doubling to 10 s. A Hello can be lost when a
 /// restored guest drops a connection it still held from before the save.
 const HELLO_ATTEMPT_MAX: Duration = Duration::from_secs(10);
+/// How long the answer to a Resync or a Wake is waited for before it is asked again on a new
+/// connection; twice as long each time. A restored guest can take a request on the connection it
+/// held from before the save, and then drop that with its answer; the host's end of a
+/// virtio-serial port stays open. To repeat them is safe: the guest does one at a time, and
+/// wakes only once per generation. A Wake takes 5-10 s, after a cold boot longer.
+const RESYNC_WAIT: Duration = Duration::from_secs(5);
+const WAKE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 
 pub trait ByteStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> ByteStream for T {}
@@ -267,6 +274,7 @@ pub fn interrupted(ctx: &OpContext) -> GuestError {
 /// After a memory restore that no spawn asked for: steps the guest clock and reapplies
 /// its network.
 pub async fn resync(guest: Guest<'_>, ctx: &OpContext) -> Result<(), GuestError> {
+    let mut wait = RESYNC_WAIT;
     loop {
         let attempt = async {
             let (mut ch, _) = open(guest.connector, ctx.work_deadline).await?;
@@ -274,8 +282,9 @@ pub async fn resync(guest: Guest<'_>, ctx: &OpContext) -> Result<(), GuestError>
                 current_time_unix_ns: now_unix_ns(),
                 network: Some(guest.network.clone()),
             };
+            let until = (Instant::now() + wait).min(ctx.work_deadline);
             match ch
-                .request(gpb::host_message::Body::Resync(resync), ctx.work_deadline)
+                .request(gpb::host_message::Body::Resync(resync), until)
                 .await?
             {
                 gpb::guest_message::Body::Ack(_) => Ok(Ok(())),
@@ -302,6 +311,7 @@ pub async fn resync(guest: Guest<'_>, ctx: &OpContext) -> Result<(), GuestError>
                 return Err(GuestError::DeadlineExceeded);
             }
             Err(e) => {
+                wait *= 2;
                 log(ctx, &format!("guest channel: {e}; reconnecting"));
                 tokio::time::sleep(RETRY).await;
             }
@@ -356,6 +366,7 @@ pub async fn bootstrap(
         }
     };
     let mut announced = false;
+    let mut wait = WAKE_WAIT;
     loop {
         let reuse = greeted.take();
         let attempt = async {
@@ -392,8 +403,9 @@ pub async fn bootstrap(
                 cold_boot: request.cold_boot,
                 hostname: crate::runtime::orb_hostname(orb),
             };
+            let until = (Instant::now() + wait).min(deadline);
             match ch
-                .request(gpb::host_message::Body::Wake(wake), deadline)
+                .request(gpb::host_message::Body::Wake(wake), until)
                 .await?
             {
                 gpb::guest_message::Body::Ack(a) if a.generation == request.generation => {
@@ -431,11 +443,131 @@ pub async fn bootstrap(
                 return Err(GuestError::BootstrapFailed(msg));
             }
             Err(_) if Instant::now() >= deadline => return Err(GuestError::DeadlineExceeded),
-            // EOF mid-request (guest helper restarted, port reopened): reconnect.
+            // EOF mid-request (guest helper restarted, port reopened), or no answer: reconnect.
             Err(e) => {
+                wait *= 2;
                 log(ctx, &format!("guest channel: {e}; reconnecting"));
                 tokio::time::sleep(RETRY).await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpb::{guest_message::Body as Says, host_message::Body as Asks};
+    use std::sync::{Arc, Mutex};
+
+    /// A guest that answers every Hello, but not the first request after one: it takes that, and
+    /// the connection stays open. `did`: whether it does as it was asked all the same.
+    #[derive(Clone, Default)]
+    struct SilentOnce {
+        did: bool,
+        asked: Arc<Mutex<Vec<Asks>>>,
+    }
+
+    #[async_trait]
+    impl GuestConnector for SilentOnce {
+        async fn connect(&self) -> std::io::Result<Box<dyn ByteStream>> {
+            let (host, guest) = tokio::io::duplex(MAX_FRAME);
+            tokio::spawn(self.clone().serve(guest));
+            Ok(Box::new(host))
+        }
+    }
+
+    impl SilentOnce {
+        async fn serve(self, mut c: tokio::io::DuplexStream) -> std::io::Result<()> {
+            loop {
+                let mut frame = vec![0; c.read_u32().await? as usize];
+                c.read_exact(&mut frame).await?;
+                let m = gpb::HostMessage::decode(&frame[..]).unwrap();
+                let body = match m.body.unwrap() {
+                    Asks::Hello(_) => Says::Hello(gpb::HelloReply {
+                        last_generation: match &self.asked.lock().unwrap()[..] {
+                            [Asks::Wake(w), ..] if self.did => w.generation,
+                            _ => 0,
+                        },
+                        ..Default::default()
+                    }),
+                    asks => {
+                        let generation = match &asks {
+                            Asks::Wake(w) => w.generation,
+                            _ => 0,
+                        };
+                        let mut asked = self.asked.lock().unwrap();
+                        asked.push(asks);
+                        if asked.len() == 1 {
+                            continue;
+                        }
+                        Says::Ack(gpb::Ack { generation })
+                    }
+                };
+                let said = gpb::GuestMessage {
+                    request_id: m.request_id,
+                    body: Some(body),
+                }
+                .encode_to_vec();
+                c.write_u32(said.len() as u32).await?;
+                c.write_all(&said).await?;
+            }
+        }
+
+        fn guest(&self) -> Guest<'_> {
+            Guest {
+                connector: self,
+                network: Default::default(),
+                console_log: Path::new("/nonexistent"),
+            }
+        }
+    }
+
+    fn ctx() -> OpContext {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        OpContext {
+            operation_id: crate::model::OperationId::generate(),
+            generation: 7,
+            work_deadline: deadline,
+            cleanup_deadline: deadline,
+            cancel: Default::default(),
+            log: tokio::sync::mpsc::channel(64).0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resync_without_an_answer_is_repeated() {
+        let guest = SilentOnce::default();
+        let began = Instant::now();
+        resync(guest.guest(), &ctx()).await.unwrap();
+        assert!(began.elapsed() < Duration::from_secs(20));
+        let asked = guest.asked.lock().unwrap();
+        // With the time as it is by then.
+        let [Asks::Resync(a), Asks::Resync(b)] = &asked[..] else {
+            panic!("{asked:?}");
+        };
+        assert!(b.current_time_unix_ns - a.current_time_unix_ns >= RESYNC_WAIT.as_nanos() as i64);
+    }
+
+    /// If only the answer was lost, the guest is not woken twice.
+    #[tokio::test]
+    async fn a_wake_without_an_answer_is_repeated() {
+        for (did, times) in [(false, 2), (true, 1)] {
+            let guest = SilentOnce {
+                did,
+                ..Default::default()
+            };
+            let request = BootstrapRequest {
+                generation: 7,
+                env: PermittedGuestEnv(Default::default()),
+                cold_boot: false,
+            };
+            let began = Instant::now();
+            let orb = crate::runtime::firecracker::stored::tests::orb();
+            bootstrap(guest.guest(), &orb, request, &ctx())
+                .await
+                .unwrap();
+            assert!(began.elapsed() < Duration::from_secs(20));
+            assert_eq!(guest.asked.lock().unwrap().len(), times);
         }
     }
 }

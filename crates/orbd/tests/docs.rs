@@ -101,7 +101,12 @@ fn the_example_has_every_setting() {
         );
         let e = load(&bad).expect_err(block);
         let (_, known) = e.split_once("unknown field `zzz`, expected ").expect(&e);
-        let known = known.lines().next().unwrap().replace(" or ", ", ");
+        let known = known
+            .lines()
+            .next()
+            .unwrap()
+            .replace('`', "")
+            .replace(" or ", ", ");
         let known: Vec<&str> = known.trim_start_matches("one of ").split(", ").collect();
         for key in known {
             if key == "fake" {

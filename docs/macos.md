@@ -22,7 +22,7 @@ An Apple Silicon Mac can run arm64 orbs, in QEMU. Run the coordinator on a machi
 4. [Block your network](#block-your-network-with-pf). Without that, no orb starts.
 
 5. Run `orbd agent` as your own user, e.g. from a LaunchAgent. Set `ORBD_JOIN`, `ORBD_STATE_DIR` to a
-   directory of yours, and `ORBD_AGENT_CONFIG` to the file below.
+   directory of yours, and `ORBD_AGENT_CONFIG` to the file below. Set the plist's `ExitTimeOut` to 60.
 
 6. Add an orb type with `arch: arm64` to `orbd.yaml`.
 
@@ -77,4 +77,6 @@ orbd-netgroup nc -z -G 3 <a machine on your network> <port>
 
 - Orbs cannot have `/dev/kvm` or restricted egress.
 - They stay on their Mac: they do not go to the [store](store.md) and cannot be moved.
+- launchd gives the agent at most 60 seconds to stop, whatever the plist says. Orbs not saved by then
+  stand still until the agent runs again. If the Mac restarts before that, they lose their programs.
 - `ORBD_EGRESS_ALLOW` does nothing here. The `pf` rules decide.

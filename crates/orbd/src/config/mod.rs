@@ -29,8 +29,17 @@ pub(crate) fn load_yaml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, 
         path: path.display().to_string(),
         source,
     })?;
-    serde_saphyr::from_str(&text).map_err(|source| ConfigError::Parse {
+    from_yaml(&text).map_err(|source| ConfigError::Parse {
         path: path.display().to_string(),
         source: Box::new(source),
     })
+}
+
+/// Numbers and booleans may stand in quotes (`vcpus: "2"`), which serde-saphyr 3 refuses
+/// by itself.
+pub(crate) fn from_yaml<T: for<'de> Deserialize<'de>>(
+    text: &str,
+) -> Result<T, serde_saphyr::Error> {
+    let options = serde_saphyr::options! { coerce_quoted_scalars: true };
+    serde_saphyr::from_str_with_options(text, options)
 }

@@ -4,9 +4,13 @@
 //! draining; in-flight operations are interrupted and stay accepted. Then every running
 //! orb whose runtime and offering preserve memory is checkpointed through its own
 //! executor (so it never races a spawn, pause or delete), smallest first, within
-//! [`SHUTDOWN_BUDGET`]. A restore intent bound to the orb's command generation
-//! is recorded before each save; a save that does not complete clears it and records
-//! what is actually left (a cold-stopped disk, processes lost).
+//! `ORBD_STOP_SECS` less what is [`kept`]. Those that wait for their turn stand still, their
+//! files synced, so they do not slow the saves down. A restore intent bound to the orb's
+//! command generation is recorded before that.
+//!
+//! An orb that is not saved is left as it is then, never shut down. In a container its VMM
+//! dies with the agent, and the orb cold-boots from its synced files. Where the VMM outlives
+//! the agent (it has a session of its own), the next agent lets the orb run on.
 //!
 //! Restart: once connected, the agent asks the coordinator about each orb with a restore
 //! intent, as the orb may live elsewhere by now ([`ask`]); until it is told, the orb sleeps
@@ -33,17 +37,25 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-/// How long a graceful stop may take. Give the process manager more, e.g.
-/// `docker stop -t 300` or compose `stop_grace_period: 300s`; a save cut off by the
-/// final SIGKILL is never published (the orb is reported stopped, processes lost).
-pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(280);
-/// Kept from the shutdown budget for cleanup after a failed save.
-const CLEANUP_RESERVE: Duration = Duration::from_secs(20);
+/// What the agent keeps for itself of the time it has to stop: a quarter of this to end the
+/// save under way, half for what else still runs.
+pub(super) fn kept(stop_time: Duration) -> Duration {
+    (stop_time / 6).min(Duration::from_secs(20))
+}
+
 /// Per-orb budget for restoring after a restart.
 const RESTORE_BUDGET: Duration = Duration::from_secs(120);
+/// How long the agent's start waits for the guest of an orb that runs on.
+const RESYNC_BUDGET: Duration = Duration::from_secs(10);
 
 pub(crate) enum Task {
+    /// Sync the orb's files and let it stand still until its [`Task::Checkpoint`].
+    StandStill {
+        work: Instant,
+    },
+    /// Save it until `work`, and stop its VMM until `deadline`.
     Checkpoint {
+        work: Instant,
         deadline: Instant,
     },
     Restore {
@@ -73,20 +85,36 @@ pub(crate) enum Outcome {
     Recorded,
     /// A held sleep's checkpoint was written.
     Flushed,
+    /// It runs, and waits for its turn to be saved.
+    Waits,
     /// Nothing to do (not running, or already running; for a drop, not due).
     Unchanged,
-    /// Could not save or restore; what is left was recorded.
+    /// Could not save it (it is left as it is), or not restore it (what is left was recorded).
     Failed(String),
 }
 
 /// Graceful stop: stop admission, then checkpoint running orbs within the budget.
 pub(super) async fn drain(sh: &Arc<Shared>) {
     let started = Instant::now();
-    let deadline = started + SHUTDOWN_BUDGET;
+    let stop_time = sh.config.agent.stop_time;
+    let budget = stop_time - kept(stop_time);
+    let work = started + budget;
+    let deadline = work + kept(stop_time) / 4;
     sh.draining.cancel();
     sh.send_control(super::session::heartbeat(sh));
-    let defs = match sh.db.call(|c| db::list_orb_definitions(c)).await {
-        Ok(d) => d,
+    let known = sh.db.call(|c| {
+        let defs = db::list_orb_definitions(c)?;
+        let mut running = HashSet::new();
+        for d in &defs {
+            let state = db::get_orb(c, d.id)?.and_then(|r| r.last_state);
+            if state.is_some_and(|s| matches!(s.last_known(), StableOrbState::Running)) {
+                running.insert(d.id);
+            }
+        }
+        Ok((defs, running))
+    });
+    let (defs, running) = match known.await {
+        Ok(k) => k,
         Err(e) => {
             tracing::error!(error = %e, "drain: cannot list orbs");
             return;
@@ -136,13 +164,29 @@ pub(super) async fn drain(sh: &Arc<Shared>) {
     queue.sort_by_key(|(m, _, _)| *m);
     tracing::info!(
         candidates = queue.len(),
-        budget_secs = SHUTDOWN_BUDGET.as_secs(),
+        budget_secs = budget.as_secs(),
         "draining: checkpointing running orbs and writing held sleeps, smallest first"
     );
+    // All at once, but for one that has its turn now.
+    let first = queue
+        .iter()
+        .find(|(_, orb, held)| *held || running.contains(&orb.id))
+        .filter(|(_, _, held)| !held)
+        .map(|(_, orb, _)| orb.id);
+    let mut waiting = HashMap::new();
+    for (_, orb, held) in &queue {
+        if !held && Some(orb.id) != first {
+            let (tx, rx) = oneshot::channel();
+            let task = Task::StandStill { work };
+            let task = executor::Work::Maintenance(Box::new(orb.clone()), task, tx);
+            executor::enqueue_work(sh, orb.id, task);
+            waiting.insert(orb.id, rx);
+        }
+    }
     let (mut saved, mut failed, mut unchanged) = (0, Vec::new(), 0);
     for (_, orb, held) in queue {
         if held {
-            match tokio::time::timeout_at(deadline.into(), super::hold::flush(sh, orb.id, "drain"))
+            match tokio::time::timeout_at(work.into(), super::hold::flush(sh, orb.id, "drain"))
                 .await
             {
                 Ok(true) => saved += 1,
@@ -150,17 +194,26 @@ pub(super) async fn drain(sh: &Arc<Shared>) {
             }
             continue;
         }
+        if let Some(rx) = waiting.remove(&orb.id)
+            && let Ok(Ok(Outcome::Unchanged)) = tokio::time::timeout_at(deadline.into(), rx).await
+        {
+            unchanged += 1;
+            continue;
+        }
+        // It stands still: the save would first let it run on.
+        if Instant::now() >= work {
+            failed.push(format!("{}: no time left", orb.id));
+            continue;
+        }
         let (tx, rx) = oneshot::channel();
-        executor::enqueue_work(
-            sh,
-            orb.id,
-            executor::Work::Maintenance(Box::new(orb.clone()), Task::Checkpoint { deadline }, tx),
-        );
+        let task = Task::Checkpoint { work, deadline };
+        let task = executor::Work::Maintenance(Box::new(orb.clone()), task, tx);
+        executor::enqueue_work(sh, orb.id, task);
         match tokio::time::timeout_at(deadline.into(), rx).await {
             Ok(Ok(Outcome::Saved)) => saved += 1,
             Ok(Ok(Outcome::Failed(e))) => failed.push(format!("{}: {e}", orb.id)),
             Ok(Ok(_)) => unchanged += 1,
-            Ok(Err(_)) | Err(_) => failed.push(format!("{}: shutdown budget exhausted", orb.id)),
+            Ok(Err(_)) | Err(_) => failed.push(format!("{}: no time left", orb.id)),
         }
     }
     tracing::info!(
@@ -171,7 +224,9 @@ pub(super) async fn drain(sh: &Arc<Shared>) {
         "drain finished"
     );
     for f in failed {
-        tracing::error!("drain: not checkpointed (processes are lost): {f}");
+        tracing::error!(
+            "drain: not saved (its processes are lost if its VM ends with the agent): {f}"
+        );
     }
     // A pause that held after the queue was made (it decided before the drain began).
     let late: Vec<OrbId> = sh
@@ -181,8 +236,7 @@ pub(super) async fn drain(sh: &Arc<Shared>) {
         .map(|h| h.orb)
         .collect();
     for orb in late {
-        let _ =
-            tokio::time::timeout_at(deadline.into(), super::hold::flush(sh, orb, "drain")).await;
+        let _ = tokio::time::timeout_at(work.into(), super::hold::flush(sh, orb, "drain")).await;
     }
 }
 
@@ -338,7 +392,12 @@ pub(super) async fn run(sh: &Arc<Shared>, orb: &OrbDefinition, task: Task) -> Ou
         return Outcome::Failed("no runtime for this orb".into());
     };
     let outcome = match task {
-        Task::Checkpoint { deadline } => checkpoint(sh, &*rt, orb, deadline).await,
+        // Not looked at afterwards: that would let it run on. A drained orb keeps its
+        // reservation, as it is restored at the next start.
+        Task::StandStill { work } => return stand_still(sh, &*rt, orb.id, work).await,
+        Task::Checkpoint { work, deadline } => {
+            return checkpoint(sh, &*rt, orb, work, deadline).await;
+        }
         Task::Restore { intent } => restore(sh, &*rt, orb, intent).await,
         // Only ever drops a stopped orb's checkpoint: its reservation is unchanged.
         Task::DropCheckpoint {
@@ -350,27 +409,35 @@ pub(super) async fn run(sh: &Arc<Shared>, orb: &OrbDefinition, task: Task) -> Ou
     };
     let running = matches!(rt.inspect(orb.id).await, Ok(RuntimeObservation::Running));
     let mut reserved = sh.reserved.lock().unwrap_or_else(|e| e.into_inner());
-    // A drained orb keeps its reservation: it is restored at the next start.
-    if !running && !matches!(outcome, Outcome::Saved) {
+    if !running {
         reserved.remove(&orb.id);
     }
     outcome
 }
 
-async fn checkpoint(
-    sh: &Arc<Shared>,
-    rt: &dyn Runtime,
-    orb: &OrbDefinition,
-    deadline: Instant,
-) -> Outcome {
-    match rt.inspect(orb.id).await {
-        Ok(RuntimeObservation::Running) => {}
-        Ok(_) => return Outcome::Unchanged,
-        Err(e) => return Outcome::Failed(format!("inspect: {e}")),
+async fn stand_still(sh: &Shared, rt: &dyn Runtime, orb: OrbId, work: Instant) -> Outcome {
+    let intent = match intend(sh, rt, orb).await {
+        Ok(i) => i,
+        Err(o) => return o,
+    };
+    let ctx = context(orb, intent.generation, work, work);
+    match rt.stand_still(orb, &ctx).await {
+        Ok(()) => tracing::info!(%orb, "drain: files synced; stands still until it is saved"),
+        Err(e) => tracing::warn!(%orb, error = %e, "drain: runs on until it is saved"),
     }
-    let id = orb.id;
-    let prepared = sh
-        .db
+    Outcome::Waits
+}
+
+/// Records, if the orb runs, that it is to be restored from the checkpoint it gets now:
+/// before the save, so a crash mid-save still restores whatever the runtime publishes for
+/// this generation. Err: what there is to say of the orb instead.
+async fn intend(sh: &Shared, rt: &dyn Runtime, id: OrbId) -> Result<RestoreIntent, Outcome> {
+    match rt.inspect(id).await {
+        Ok(RuntimeObservation::Running) => {}
+        Ok(_) => return Err(Outcome::Unchanged),
+        Err(e) => return Err(Outcome::Failed(format!("inspect: {e}"))),
+    }
+    sh.db
         .call(move |c| {
             let row = db::get_orb(c, id)?;
             let g = db::allocate_maintenance_checkpoint(c, id)?;
@@ -378,8 +445,6 @@ async fn checkpoint(
                 generation: row.map_or(0, |r| r.highest_generation),
                 checkpoint: SleepCheckpointRef { generation: g },
             };
-            // Recorded before the save, so a crash mid-save still restores whatever
-            // the runtime publishes for this generation.
             db::record_maintenance(
                 c,
                 id,
@@ -388,68 +453,52 @@ async fn checkpoint(
             )?;
             Ok(intent)
         })
-        .await;
-    let intent = match prepared {
+        .await
+        .map_err(|e| Outcome::Failed(format!("database: {e}")))
+}
+
+async fn checkpoint(
+    sh: &Arc<Shared>,
+    rt: &dyn Runtime,
+    orb: &OrbDefinition,
+    work: Instant,
+    deadline: Instant,
+) -> Outcome {
+    let id = orb.id;
+    let intent = match intend(sh, rt, id).await {
         Ok(i) => i,
-        Err(e) => return Outcome::Failed(format!("database: {e}")),
+        Err(o) => return o,
     };
-    let work = deadline.checked_sub(CLEANUP_RESERVE).unwrap_or(deadline);
     let ctx = context(orb.id, intent.generation, work, deadline);
-    let failure = if Instant::now() >= work {
-        "no shutdown budget left".to_owned()
-    } else {
-        // Never held: the agent is stopping, and its orbs' memory with it.
-        match rt
-            .checkpoint_and_stop(orb, intent.checkpoint.generation, Sleep::Write, &ctx)
-            .await
-        {
-            Ok(cp) => {
-                let state = OrbState::known(StableOrbState::Sleeping {
-                    checkpoint: cp.clone(),
-                });
-                let intent = RestoreIntent {
-                    checkpoint: cp.clone(),
-                    ..intent
-                };
-                return match sh
-                    .db
-                    .call(move |c| db::record_maintenance(c, id, &state, Some(&intent)))
-                    .await
-                {
-                    Ok(()) => {
-                        tracing::info!(orb = %id, checkpoint = cp.generation, "drain: checkpointed");
-                        Outcome::Saved
-                    }
-                    Err(e) => Outcome::Failed(format!("database: {e}")),
-                };
-            }
-            Err(e) => e.to_string(),
-        }
-    };
-    // The runtime resumed the guest; shut it down cleanly while there is budget, so
-    // its disk is consistent when the VMM is killed with the agent.
-    let cctx = context(orb.id, intent.generation, deadline, deadline);
-    if let Err(e) = rt.cold_stop(orb, &cctx).await {
-        tracing::warn!(orb = %id, error = %e, "drain: cold stop after a failed save");
-    }
-    let reason = format!("agent shutdown: checkpoint failed ({failure}); processes lost");
-    let state = match rt.inspect(orb.id).await {
-        Ok(RuntimeObservation::Stopped { .. }) => {
-            OrbState::known(StableOrbState::DiskOnlyStopped {
-                reason: reason.clone(),
-            })
-        }
-        other => OrbState::Faulted {
-            never_ran: false,
-            last_known: StableOrbState::Running,
-            reason: format!("{reason}; now {other:?}"),
-        },
-    };
-    let _ = sh
-        .db
-        .call(move |c| db::record_maintenance(c, id, &state, None))
+    // Never held: the agent is stopping, and its orbs' memory with it.
+    let saved = rt
+        .checkpoint_and_stop(orb, intent.checkpoint.generation, Sleep::OrStandStill, &ctx)
         .await;
-    Outcome::Failed(failure)
+    let cp = match saved {
+        Ok(cp) => cp,
+        Err(e) => {
+            // Others are still to be saved.
+            if Instant::now() < work
+                && let Err(e) = rt.stand_still(id, &ctx).await
+            {
+                tracing::warn!(orb = %id, error = %e, "drain: runs on after a failed save");
+            }
+            return Outcome::Failed(e.to_string());
+        }
+    };
+    let state = OrbState::known(StableOrbState::Sleeping {
+        checkpoint: cp.clone(),
+    });
+    let intent = RestoreIntent {
+        checkpoint: cp.clone(),
+        ..intent
+    };
+    let recorded = move |c: &mut _| db::record_maintenance(c, id, &state, Some(&intent));
+    if let Err(e) = sh.db.call(recorded).await {
+        return Outcome::Failed(format!("database: {e}"));
+    }
+    tracing::info!(orb = %id, checkpoint = cp.generation, "drain: checkpointed");
+    Outcome::Saved
 }
 
 async fn restore(
@@ -486,8 +535,16 @@ async fn restore(
                 }
             }
         }
-        // Mid-drain crash of the agent alone: the VMM survived and was resumed.
-        Ok(RuntimeObservation::Running) => (StableOrbState::Running, Outcome::Unchanged),
+        // The agent ended before the orb was saved, and not the VMM: it was resumed, with its
+        // clock behind by as long as it stood still.
+        Ok(RuntimeObservation::Running) => {
+            let soon = Instant::now() + RESYNC_BUDGET;
+            let ctx = context(id, intent.generation, soon, soon);
+            if let Err(e) = rt.guest().resync(orb, &ctx).await {
+                tracing::warn!(orb = %id, error = %e, "guest resync after a stop that did not save it");
+            }
+            (StableOrbState::Running, Outcome::Unchanged)
+        }
         _ => {
             let s = observed_state(rt, id).await;
             let why = format!(

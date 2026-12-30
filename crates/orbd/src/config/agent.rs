@@ -163,6 +163,8 @@ pub struct AgentSection {
     /// wake within it resumes in place and writes nothing (`ORBD_SLEEP_HOLD_MINUTES`;
     /// None: written at once).
     pub sleep_hold: Option<std::time::Duration>,
+    /// How long it may take to stop, saving its running orbs (`ORBD_STOP_SECS`).
+    pub stop_time: std::time::Duration,
     /// What one VM orb may take of its host.
     pub orb_limits: OrbLimits,
     /// Whether its orbs use the coordinator's store, if that has one (`ORBD_STORE`).
@@ -637,6 +639,7 @@ impl AgentSection {
             pool: crate::model::PoolId::default(),
             checkpoint_max_age: None,
             sleep_hold: Self::sleep_hold_minutes(None),
+            stop_time: Self::stop_secs(DEFAULT_STOP_SECS, false),
             orb_limits: OrbLimits::default(),
             store: StoreUse::default(),
             foreign_memory: ForeignMemory::default(),
@@ -662,7 +665,22 @@ impl AgentSection {
             .filter(|&m| m > 0)
             .map(|m| std::time::Duration::from_secs(m.saturating_mul(60)))
     }
+
+    /// `ORBD_STOP_SECS`, of which an agent started `by_launchd` gets no more than launchd gives.
+    pub fn stop_secs(secs: u64, by_launchd: bool) -> std::time::Duration {
+        std::time::Duration::from_secs(if by_launchd {
+            secs.min(LAUNCHD_STOP_SECS)
+        } else {
+            secs
+        })
+    }
 }
+
+/// What the README has Docker give the agent to stop.
+pub const DEFAULT_STOP_SECS: u64 = 300;
+/// macOS kills a job this long after asking it to stop, whatever its `ExitTimeOut` says
+/// (since 26.4).
+const LAUNCHD_STOP_SECS: u64 = 60;
 
 /// Whether this agent's orbs use the store: `Off` keeps all of them on it, as without a store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]

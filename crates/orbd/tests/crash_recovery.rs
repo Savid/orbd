@@ -1144,3 +1144,55 @@ fn rows_of_docker_orbs_are_read_and_nothing_starts_them() {
     assert!(log.contains(why), "{log}");
     assert!(!log.contains("enable that runtime"), "{log}");
 }
+
+/// While an agent that stops saves one orb, those that wait stand still. If it ends before all
+/// are saved, by itself in the time it has (`ORBD_STOP_SECS`) or killed, it leaves them alone:
+/// where their VMs outlive it, they run on with the next agent, with their clocks set.
+#[test]
+fn orbs_stand_still_until_they_are_saved_or_the_next_agent_comes() {
+    // (each save takes ms, the agent is killed, saves)
+    for (ms, killed, saves) in [(1500, false, 1), (100_000, true, 0), (100_000, false, 0)] {
+        let mut c = Cluster::new(&["agent-a"], 4);
+        c.start_coordinator("");
+        let slow = format!("fake::checkpoint_and_stop::delay=1*off->return({ms})");
+        c.start_agent_with("agent-a", &slow, &[("ORBD_STOP_SECS", "30")]);
+        c.wait_connected(1);
+        assert_ok(&c.dispatch("spawn", "amp-0", &[]), "amp-0");
+        assert_ok(&c.dispatch("pause", "amp-0", &[]), "amp-0");
+        let asleep = c.fake_orb("agent-a", "amp-0");
+        let orbs = ["amp-1", "amp-2", "amp-3"];
+        for orb in orbs {
+            assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        }
+        c.signal_agent("agent-a", "TERM");
+        wait_until(Duration::from_millis(1400), "all stand still", || {
+            c.fake_orbs("agent-a").iter().filter(|o| o.still).count() == 3
+        });
+        if killed {
+            c.kill_agent("agent-a");
+        }
+        wait_until(Duration::from_secs(29), "the agent stopped", || {
+            !c.agent_runs("agent-a")
+        });
+        for orb in orbs {
+            let o = c.fake_orb("agent-a", orb);
+            assert_eq!((o.running, o.still), (saves == 0, saves == 0), "{orb}");
+        }
+        c.start_agent("agent-a", "");
+        c.wait_connected(1);
+        for orb in orbs {
+            wait_until(
+                Duration::from_secs(10),
+                "it runs with its clock set",
+                || {
+                    let o = c.fake_orb("agent-a", orb);
+                    o.running && !o.still && o.counters.resyncs == 1
+                },
+            );
+            let o = c.fake_orb("agent-a", orb).counters;
+            let did = (o.boots, o.checkpoints, o.restores, o.cold_stops);
+            assert_eq!(did, (1, saves, saves, 0), "{orb}");
+        }
+        assert_eq!(c.fake_orb("agent-a", "amp-0"), asleep);
+    }
+}

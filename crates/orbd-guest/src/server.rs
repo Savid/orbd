@@ -12,6 +12,7 @@ use crate::transport::{Connector, Session};
 use prost::Message;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 use zeroize::Zeroize;
 
 pub const MAX_FRAME: usize = 64 * 1024;
@@ -37,6 +38,7 @@ struct Job {
     request_id: u64,
     session: Arc<dyn Session>,
     body: host_message::Body,
+    received: Instant,
 }
 
 /// Serves the host on `connector` forever, one connection at a time.
@@ -149,6 +151,7 @@ fn run_session(
                         request_id: msg.request_id,
                         session: session.clone(),
                         body,
+                        received: Instant::now(),
                     });
                 }
             }
@@ -157,7 +160,22 @@ fn run_session(
 }
 
 fn worker(rx: mpsc::Receiver<Job>, shared: &Shared, handler: &dyn Handler) {
+    // The last Wake that failed: its generation, when it did, and why.
+    let mut failed: Option<(u64, Instant, String)> = None;
     for mut job in rx {
+        // It is later now than when the host said how late it is.
+        if let host_message::Body::Wake(Wake {
+            current_time_unix_ns: t,
+            ..
+        })
+        | host_message::Body::Resync(Resync {
+            current_time_unix_ns: t,
+            ..
+        }) = &mut job.body
+            && *t > 0
+        {
+            *t += job.received.elapsed().as_nanos() as i64;
+        }
         let result = match &job.body {
             host_message::Body::Wake(w) => {
                 let last = shared.last_generation.load(Ordering::SeqCst);
@@ -169,18 +187,28 @@ fn worker(rx: mpsc::Receiver<Job>, shared: &Shared, handler: &dyn Handler) {
                 } else if w.generation == last && last != 0 {
                     // Already done for this generation (host retry after reconnect).
                     Ok(last)
+                } else if let Some((g, at, why)) = &failed
+                    && *g == w.generation
+                    && job.received < *at
+                {
+                    // Asked again while it was still being done: this is its answer.
+                    Err(why.clone())
                 } else {
-                    handler.wake(w).map(|()| {
+                    let done = handler.wake(w).map(|()| {
                         shared.last_generation.store(w.generation, Ordering::SeqCst);
                         let _ = std::fs::create_dir_all("/run/orbd-guest");
                         let _ = std::fs::write(GENERATION_FILE, w.generation.to_string());
                         log!("acked generation {}", w.generation);
                         w.generation
-                    })
+                    });
+                    if let Err(why) = &done {
+                        failed = Some((w.generation, Instant::now(), why.clone()));
+                    }
+                    done
                 }
             }
             host_message::Body::PrepareSleep(_) => {
-                let started = std::time::Instant::now();
+                let started = Instant::now();
                 // SAFETY: sync(2) has no preconditions.
                 unsafe { libc::sync() };
                 // Watchdogs off before the trim, so the trim's budget accounts for it.
@@ -283,5 +311,109 @@ fn send(session: &Arc<dyn Session>, request_id: u64, body: guest_message::Body) 
     // the acked generation instead.
     if let Err(e) = session.write_all(&frame) {
         log!("reply {request_id} dropped: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const SLOW: Duration = Duration::from_millis(300);
+
+    /// Takes its time for everything; its wakes fail.
+    #[derive(Default)]
+    struct Slow(Mutex<Vec<i64>>);
+
+    impl Slow {
+        fn takes(&self, time: i64) {
+            self.0.lock().unwrap().push(time);
+            std::thread::sleep(SLOW);
+        }
+    }
+
+    impl Handler for Slow {
+        fn wake(&self, w: &Wake) -> Result<(), String> {
+            self.takes(w.current_time_unix_ns);
+            Err(format!("wake {}", self.0.lock().unwrap().len()))
+        }
+        fn resync(&self, r: &Resync) -> Result<(), String> {
+            self.takes(r.current_time_unix_ns);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Said(Mutex<Vec<u8>>);
+
+    impl Session for Said {
+        fn read(&self, _: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+        fn write_all(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(())
+        }
+        fn close(&self) {}
+    }
+
+    /// Runs what the host asks, `pause` after each other. Returns the times that the guest was
+    /// given, and the errors that the host got.
+    fn ask(asked: Vec<host_message::Body>, pause: Duration) -> (Vec<i64>, Vec<String>) {
+        let shared = Shared {
+            last_generation: AtomicU64::new(0),
+            boot_id: String::new(),
+        };
+        let (slow, said) = (Slow::default(), Arc::new(Said::default()));
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| worker(rx, &shared, &slow));
+            for body in asked {
+                tx.send(Job {
+                    request_id: 1,
+                    session: said.clone(),
+                    body,
+                    received: Instant::now(),
+                })
+                .unwrap();
+                std::thread::sleep(pause);
+            }
+            drop(tx);
+        });
+        let (mut errors, bytes) = (Vec::new(), said.0.lock().unwrap());
+        let mut rest = &bytes[..];
+        while let Some((length, more)) = rest.split_first_chunk::<4>() {
+            let (frame, more) = more.split_at(u32::from_be_bytes(*length) as usize);
+            if let Some(guest_message::Body::Error(e)) = GuestMessage::decode(frame).unwrap().body {
+                errors.push(e.message);
+            }
+            rest = more;
+        }
+        (slow.0.into_inner().unwrap(), errors)
+    }
+
+    #[test]
+    fn a_resync_that_waited_does_not_set_the_clock_back() {
+        let resync = host_message::Body::Resync(Resync {
+            current_time_unix_ns: 1,
+            network: None,
+        });
+        let (times, _) = ask(vec![resync.clone(), resync], Duration::ZERO);
+        assert!(
+            times[1] - times[0] >= (SLOW / 2).as_nanos() as i64,
+            "{times:?}"
+        );
+    }
+
+    #[test]
+    fn a_wake_asked_again_while_it_is_done_gets_its_answer() {
+        let wake = host_message::Body::Wake(Wake {
+            generation: 7,
+            ..Default::default()
+        });
+        let both = vec![wake.clone(), wake];
+        assert_eq!(ask(both.clone(), Duration::ZERO).1, ["wake 1", "wake 1"]);
+        assert_eq!(ask(both, SLOW * 2).1, ["wake 1", "wake 2"]);
     }
 }

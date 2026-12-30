@@ -4351,7 +4351,7 @@ mod tests {
         };
         let offerings = |egress: &str| -> HashMap<OfferingId, Offering> {
             let c: crate::config::coordinator::CoordinatorConfig =
-                serde_saphyr::from_str(&yaml(egress)).unwrap();
+                crate::config::from_yaml(&yaml(egress)).unwrap();
             c.validate().unwrap();
             let all = c.offerings().unwrap().into_iter();
             all.map(|o| (o.id.clone(), o)).collect()

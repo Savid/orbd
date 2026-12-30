@@ -19,6 +19,10 @@ struct Vm {
     paused: bool,
     /// How often it was paused.
     pauses: u32,
+    /// Its guest synced its files.
+    synced: bool,
+    /// Its guest does not answer when asked for that.
+    deaf: bool,
 }
 
 /// An agent's host, with Firecracker build "1".
@@ -124,24 +128,19 @@ impl Host {
             }
         });
         let vsock = UnixListener::bind(&sockets.vsock).unwrap();
-        std::thread::spawn(move || {
-            for c in vsock.incoming().flatten() {
-                let _ = guest(c);
+        std::thread::spawn({
+            let vm = vm.clone();
+            move || {
+                for c in vsock.incoming().flatten() {
+                    let _ = guest(c, &vm);
+                }
             }
         });
         Orb { def, vm, process }
     }
 
     async fn sleep(&self, orb: &Orb, sleep: Sleep, work: Duration) -> Result<(), RuntimeError> {
-        let now = Instant::now();
-        let ctx = OpContext {
-            operation_id: crate::model::OperationId::generate(),
-            generation: 1,
-            work_deadline: now + work,
-            cleanup_deadline: now + work + Duration::from_millis(300),
-            cancel: Default::default(),
-            log: tokio::sync::mpsc::channel(64).0,
-        };
+        let ctx = within(work);
         let r = self.rt.checkpoint_and_stop(&orb.def, 3, sleep, &ctx).await;
         r.map(|_| ())
     }
@@ -155,6 +154,18 @@ impl Host {
         assert_eq!(files.count(), 0);
         let seen = self.rt.inspect(orb.def.id).await.unwrap();
         assert_eq!(seen, RuntimeObservation::Running);
+    }
+}
+
+fn within(work: Duration) -> OpContext {
+    let now = Instant::now();
+    OpContext {
+        operation_id: crate::model::OperationId::generate(),
+        generation: 1,
+        work_deadline: now + work,
+        cleanup_deadline: now + work + Duration::from_millis(300),
+        cancel: Default::default(),
+        log: tokio::sync::mpsc::channel(64).0,
     }
 }
 
@@ -201,7 +212,7 @@ fn answer(c: UnixStream, id: &str, vm: &Mutex<Vm>, write: Duration) -> std::io::
 }
 
 /// `orbd-guest`, as far as a sleep needs it.
-fn guest(c: UnixStream) -> std::io::Result<()> {
+fn guest(c: UnixStream, vm: &Mutex<Vm>) -> std::io::Result<()> {
     use gpb::{guest_message::Body as Says, host_message::Body as Asks};
     let mut c = BufReader::new(c);
     c.read_line(&mut String::new())?;
@@ -217,6 +228,15 @@ fn guest(c: UnixStream) -> std::io::Result<()> {
                 boot_id: "boot".into(),
                 ..Default::default()
             }),
+            Asks::PrepareSleep(_) => {
+                let mut vm = vm.lock().unwrap();
+                if vm.deaf {
+                    return Ok(());
+                }
+                assert!(!vm.paused, "a paused guest syncs nothing");
+                vm.synced = true;
+                Says::Ack(Default::default())
+            }
             _ => Says::Ack(Default::default()),
         };
         let said = gpb::GuestMessage {
@@ -327,5 +347,59 @@ async fn memory_that_its_host_could_not_restore_is_not_saved_for_a_move() {
     let why = r.unwrap_err().to_string();
     assert!(why.contains("could not restore its memory"), "{why}");
     assert_eq!(orb.pauses(), 0);
+    host.assert_runs_on(&mut orb).await;
+}
+
+/// The agent stops, and has others to save first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orb_stands_still_for_its_turn_once_its_files_are_synced() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let host = Host::new();
+    let saved = host.runs(7, "1", Duration::ZERO);
+    let mut late = host.runs(8, "1", Duration::ZERO);
+    let mut deaf = host.runs(9, "1", Duration::ZERO);
+    deaf.vm.lock().unwrap().deaf = true;
+    for orb in [&saved, &late] {
+        host.rt
+            .stand_still(orb.def.id, &within(secs(30)))
+            .await
+            .unwrap();
+        let vm = orb.vm.lock().unwrap();
+        assert!(vm.synced && vm.paused);
+    }
+    // It may still be at it: it needs its vCPUs for that.
+    let r = host.rt.stand_still(deaf.def.id, &within(secs(1))).await;
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(deaf.pauses(), 0);
+    host.assert_runs_on(&mut deaf).await;
+
+    // Its turn comes.
+    host.sleep(&saved, Sleep::Write, secs(30)).await.unwrap();
+    let seen = host.rt.inspect(saved.def.id).await.unwrap();
+    let checkpoint = Some(SleepCheckpointRef { generation: 3 });
+    assert_eq!(seen, RuntimeObservation::Stopped { checkpoint });
+    // It does not, and the VMM ends with the agent: the files are there to boot from.
+    assert!(late.vm.lock().unwrap().paused);
+    late.process.kill().unwrap();
+    late.process.wait().unwrap();
+    let seen = host.rt.inspect(late.def.id).await.unwrap();
+    assert_eq!(seen, RuntimeObservation::Stopped { checkpoint: None });
+}
+
+/// The agent has no time left, and Firecracker still writes: nothing waits for that or ends the
+/// VMM. If it outlives the agent, the orb runs on with the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orb_that_a_stopping_agent_cannot_save_is_left_alone() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let host = Host::new();
+    let mut orb = host.runs(7, "1", secs(4));
+    let began = Instant::now();
+    let r = host.sleep(&orb, Sleep::OrStandStill, secs(1)).await;
+    assert!(matches!(r, Err(RuntimeError::DeadlineExceeded)), "{r:?}");
+    assert!(began.elapsed() < secs(3), "it waited for the write");
+    assert!(orb.process.try_wait().unwrap().is_none(), "the VMM lives");
+    assert!(orb.vm.lock().unwrap().paused);
+    let seen = host.rt.inspect(orb.def.id).await.unwrap();
+    assert_eq!(seen, RuntimeObservation::Running);
     host.assert_runs_on(&mut orb).await;
 }

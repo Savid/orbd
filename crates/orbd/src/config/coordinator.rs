@@ -594,6 +594,7 @@ impl CoordinatorConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::super::from_yaml;
     use super::*;
 
     #[test]
@@ -624,7 +625,7 @@ mod tests {
                  provider: {{ token_file: /t/p }}\n\
                  orb_types:\n  - {{ id: a, vcpus: 2, memory_mib: 2048, disk_gib: 10 }}\n"
             );
-            let c = serde_saphyr::from_str::<CoordinatorConfig>(&yaml).unwrap();
+            let c = from_yaml::<CoordinatorConfig>(&yaml).unwrap();
             c.validate().map(|()| c.agent_urls())
         };
         assert_eq!(load("").unwrap(), vec!["https://c.example:7443".to_owned()]);
@@ -642,9 +643,24 @@ mod tests {
     }
 
     fn load_str(yaml: &str) -> Result<CoordinatorConfig, String> {
-        let c: CoordinatorConfig = serde_saphyr::from_str(yaml).map_err(|e| e.to_string())?;
+        let c: CoordinatorConfig = from_yaml(yaml).map_err(|e| e.to_string())?;
         c.validate().map_err(|e| e.to_string())?;
         Ok(c)
+    }
+
+    #[test]
+    fn numbers_and_booleans_may_be_quoted() {
+        let yaml = |days: &str, vcpus: &str, kvm: &str| {
+            format!(
+                "config_version: v2\npublic_url: https://c.example:7443\n\
+                 idle_orb_ttl_days: {days}\n\
+                 orb_types:\n  - {{ id: a, vcpus: {vcpus}, memory_mib: 2048, disk_gib: 10, kvm: {kvm} }}\n"
+            )
+        };
+        let plain = load_str(&yaml("7", "2", "true")).unwrap();
+        let quoted = load_str(&yaml("\"7\"", "'2'", "\"true\"")).unwrap();
+        assert_eq!(format!("{plain:?}"), format!("{quoted:?}"));
+        assert!(load_str(&yaml("7", "\"two\"", "true")).is_err());
     }
 
     /// Id, runtime on the agents or Boat's size, architecture and what it spills to.

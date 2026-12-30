@@ -32,11 +32,12 @@ clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 hex = "0.4"
 hmac = "0.13"
-metrics = "0.24"
-metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+# The same version as the exporter uses: with two, /metrics stays empty.
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
 prost = "0.14"
 rand = "0.10"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -49,7 +50,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["net", "sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 fail = "0.5"
-serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize"] }
 tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "tls-ring", "router"] }
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"

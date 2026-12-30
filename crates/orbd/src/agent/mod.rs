@@ -731,11 +731,12 @@ pub async fn run(
     shared.shutdown.cancel();
     let _ = session.await;
     shared.tasks.close();
-    if tokio::time::timeout(std::time::Duration::from_secs(10), shared.tasks.wait())
+    let wait = maintenance::kept(shared.config.agent.stop_time) / 2;
+    if tokio::time::timeout(wait, shared.tasks.wait())
         .await
         .is_err()
     {
-        tracing::warn!("executors did not stop within 10s; they resume after restart");
+        tracing::warn!("executors did not stop within {wait:?}; they resume after restart");
     }
     shared
         .actors

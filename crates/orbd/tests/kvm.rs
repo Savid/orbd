@@ -1001,7 +1001,8 @@ fn agent_crash_at_publication_boundaries_never_replays_stale_ram() {
         let recovery: Vec<&str> = logs[mark..]
             .lines()
             .filter(|l| {
-                l.contains("orbd::runtime::") && (l.contains(" WARN ") || l.contains("ERROR"))
+                let told = [" WARN ", "ERROR", "resuming a paused VM"];
+                l.contains("orbd::runtime::") && told.iter().any(|t| l.contains(t))
             })
             .filter_map(|l| l.split_once("orbd::runtime::").map(|(_, r)| r))
             .collect();
@@ -1252,7 +1253,53 @@ fn graceful_agent_restart_keeps_running_orbs() {
         let before = counts(o);
         let ((_, n), _) = wait_progress(o, before);
         assert!(n < max_before[i], "a cold boot restarts the counter");
+        assert!(!console(o).contains("EXT4-fs error"), "its disk is sound");
     }
+}
+
+/// An agent that has no time left to save its orbs leaves them alone. Here their VMMs outlive
+/// it, as on a Mac: they stand still, one in the middle of its save, and run on with the next
+/// agent, processes and all.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn orbs_that_were_not_saved_in_time_run_on_with_the_next_agent() {
+    // QEMU gets through some: it writes more than it is told to.
+    const ORBS: [&str; 5] = ["amp-1", "amp-2", "amp-3", "amp-4", "amp-5"];
+    let mut c = cluster(5);
+    let _vms = Vms(c.root().to_owned());
+    c.start_coordinator("");
+    let slow = point("save::throttle=return(1)");
+    c.start_agent_with("agent-a", &slow, &[("ORBD_STOP_SECS", "30")]);
+    c.wait_connected(1);
+    for orb in ORBS {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    let orbs = orb_dirs(&c);
+    for o in &orbs {
+        wait_progress(o, (0, 0));
+    }
+    let status = c.terminate_agent("agent-a", Duration::from_secs(30));
+    assert!(status.success());
+    let unsaved = vmm_pids(c.root());
+    eprintln!("{} of {} were not saved", unsaved.len(), orbs.len());
+    assert!(!unsaved.is_empty(), "{}", tail(&agent_log(&c)));
+    let still: Vec<_> = orbs.iter().map(|o| counts(o)).collect();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(orbs.iter().map(|o| counts(o)).collect::<Vec<_>>(), still);
+
+    start_again(&mut c, "");
+    for (o, before) in orbs.iter().zip(still) {
+        wait_progress(o, before);
+        assert_continuous(o);
+        assert!(checkpoint_files(o).is_empty(), "no save is left");
+    }
+    let now = vmm_pids(c.root());
+    assert!(unsaved.iter().all(|pid| now.contains(pid)), "they ran on");
+    for orb in ORBS {
+        assert_ok(&c.dispatch("pause", orb, &[]), orb);
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+    }
+    orbs.iter().for_each(|o| assert_continuous(o));
 }
 
 /// The marker an orb's disk reported on its last boot: (created on this boot, id).

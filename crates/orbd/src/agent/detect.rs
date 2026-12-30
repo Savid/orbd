@@ -234,7 +234,7 @@ mod tests {
             assert!(agent.refuse_nested_kvm);
         }
         assert!(QemuRuntimeConfig::default().refuse_nested_kvm);
-        let file: QemuRuntimeConfig = serde_saphyr::from_str("kernel: /k").unwrap();
+        let file: QemuRuntimeConfig = crate::config::from_yaml("kernel: /k").unwrap();
         assert!(file.refuse_nested_kvm);
     }
 }

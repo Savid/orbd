@@ -144,7 +144,7 @@ token=$(docker exec "$coord" orbd join-token agent-1)
 # for taps and nftables; a writable /proc/sys (systempaths) for forwarding. The QEMU orb type
 # gives its orb /dev/kvm, which agents allow only with ORBD_NESTED_KVM=true. Sleeps are
 # written at once (no hold in RAM) so a paused orb has no VMM; the KVM gates cover holds.
-docker run -d --name "$agent" --network "$id" --stop-timeout 300 \
+docker run -d --name "$agent" --network "$id" --stop-timeout 300 -e ORBD_STOP_SECS=300 \
     --cap-add SYS_ADMIN --cap-add NET_ADMIN --device /dev/kvm --device /dev/net/tun \
     --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
     -v "$agent:/var/lib/orbd" -v "$work/agent.yaml:/etc/orbd/agent.yaml:ro" \

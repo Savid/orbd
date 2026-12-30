@@ -176,6 +176,9 @@ pub enum Sleep {
     /// If the write fails or is late, the call returns only once the guest runs on, however
     /// long the VMM takes to end the write: past `ctx`'s deadlines too.
     OrRunOn,
+    /// Its memory is written, for an agent that stops. If that fails or is late, the orb is left
+    /// as it is, paused, with nothing waited for: as after [`Runtime::stand_still`].
+    OrStandStill,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -242,6 +245,14 @@ pub trait Runtime: Send + Sync {
         sleep: Sleep,
         ctx: &OpContext,
     ) -> Result<SleepCheckpointRef, RuntimeError>;
+
+    /// Has a running orb's guest sync its files, then stops its vCPUs, for an agent that stops
+    /// and has others to save first. It costs the orb nothing but time: whatever looks at it or
+    /// uses it next, in this agent or the next, lets it run on. If its VMM is killed before
+    /// that, it cold-boots from its synced disk. A guest that does not sync runs on: Err.
+    async fn stand_still(&self, _orb: OrbId, _ctx: &OpContext) -> Result<(), RuntimeError> {
+        Ok(())
+    }
 
     /// Stops the orb without saving memory (processes lost). Idempotent.
     async fn cold_stop(&self, orb: &OrbDefinition, ctx: &OpContext) -> Result<(), RuntimeError>;

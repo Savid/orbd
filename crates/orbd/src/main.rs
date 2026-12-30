@@ -421,6 +421,12 @@ struct AgentArgs {
     /// checkpoint at once [default: 5].
     #[arg(long, env = "ORBD_SLEEP_HOLD_MINUTES")]
     sleep_hold_minutes: Option<u64>,
+    /// How long the agent may take to stop, saving the memory of its running orbs: what the
+    /// process manager gives it, e.g. Docker's `--stop-timeout`. It ends up to 20 seconds
+    /// earlier. Under macOS's launchd it counts on no more than 60.
+    #[arg(long, env = "ORBD_STOP_SECS", default_value_t = orbd::config::agent::DEFAULT_STOP_SECS,
+          value_parser = clap::value_parser!(u64).range(30..=86400))]
+    stop_secs: u64,
     /// Whether this agent's orbs use the coordinator's store, if it has one: `on` or `off`.
     /// Off, they sleep and wake here only, and none is sent to the store or fetched.
     #[arg(long, env = "ORBD_STORE", value_enum, default_value_t)]
@@ -856,6 +862,9 @@ fn main() -> anyhow::Result<()> {
             );
             s.sleep_hold =
                 orbd::config::agent::AgentSection::sleep_hold_minutes(a.sleep_hold_minutes);
+            // launchd is the parent of what it starts.
+            let by_launchd = cfg!(target_os = "macos") && std::os::unix::process::parent_id() == 1;
+            s.stop_time = orbd::config::agent::AgentSection::stop_secs(a.stop_secs, by_launchd);
             s.store = a.store;
             s.foreign_memory = a.foreign_memory;
             s.orb_limits = orbd::config::agent::OrbLimits::new(

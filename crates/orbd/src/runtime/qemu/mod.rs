@@ -667,9 +667,10 @@ impl QemuRuntime {
                     self.clear_run(orb);
                     return Ok(None);
                 }
-                // An interrupted save (or a restore whose cont was lost): discard any
-                // partial checkpoint, then resume the guest where it stopped.
-                tracing::warn!(orb = %orb, %status, "resuming a VM left stopped by an interrupted operation");
+                // It stood still for its turn to be saved, or an interrupted save (or a
+                // restore whose cont was lost): discard any partial checkpoint, then resume
+                // the guest where it stopped.
+                tracing::info!(orb = %orb, %status, "resuming a paused VM");
                 self.checkpoints(orb).discard_tmps()?;
                 qmp.cont().await.map_err(qmp_err)?;
                 status = qmp.status().await.map_err(qmp_err)?;
@@ -1503,7 +1504,7 @@ impl Runtime for QemuRuntime {
         &self,
         orb: &OrbDefinition,
         checkpoint_generation: u64,
-        _sleep: super::Sleep,
+        sleep: super::Sleep,
         ctx: &OpContext,
     ) -> Result<SleepCheckpointRef, RuntimeError> {
         let g = checkpoint_generation;
@@ -1557,8 +1558,10 @@ impl Runtime for QemuRuntime {
         let manifest = match self.save(orb.id, &recipe, g, guest_boot_id, ctx).await {
             Ok(m) => m,
             Err(e) => {
-                log(ctx, &format!("save failed ({e}); resuming the guest"));
-                self.abort_save(orb.id, g, ctx.cleanup_deadline).await;
+                log(ctx, &format!("save failed ({e})"));
+                if sleep != super::Sleep::OrStandStill {
+                    self.abort_save(orb.id, g, ctx.cleanup_deadline).await;
+                }
                 return Err(match e {
                     RuntimeError::Cancelled
                     | RuntimeError::DeadlineExceeded
@@ -1593,6 +1596,20 @@ impl Runtime for QemuRuntime {
             ),
         );
         Ok(done)
+    }
+
+    async fn stand_still(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError> {
+        let _lock = bounded(ctx, self.lock(orb)).await?;
+        match self.reconcile(orb).await? {
+            Observed::Live { status, .. } if status == "running" => {}
+            _ => return Ok(()),
+        }
+        let until = (Instant::now() + PREPARE_SLEEP_TIMEOUT).min(ctx.work_deadline);
+        bounded(ctx, channel::prepare_sleep(&self.connector(orb), until))
+            .await?
+            .map_err(|e| RuntimeError::Other(e.to_string()))?;
+        let qmp = bounded(ctx, self.qmp(orb)).await??;
+        bounded(ctx, qmp.stop()).await?.map_err(qmp_err)
     }
 
     async fn cold_stop(&self, orb: &OrbDefinition, ctx: &OpContext) -> Result<(), RuntimeError> {

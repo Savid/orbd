@@ -296,14 +296,14 @@ impl FirecrackerRuntime {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::runtime) mod tests {
     use super::*;
     use crate::model::*;
     use crate::runtime::FileEntry;
 
     const DISK_BYTES: u64 = 1 << 30;
 
-    pub(in super::super) fn orb() -> OrbDefinition {
+    pub(in crate::runtime) fn orb() -> OrbDefinition {
         let spec = OrbSpec {
             template: SpecTemplate {
                 target: ExecutionTarget::Fleet {

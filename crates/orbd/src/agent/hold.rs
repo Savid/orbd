@@ -396,8 +396,8 @@ pub(super) async fn flush(sh: &Arc<Shared>, orb: OrbId, reason: &'static str) ->
 }
 
 /// The maintenance task, on the orb's actor: writes its held sleep; drops it if the
-/// write cannot fit on disk or fails during a graceful stop; or records that the hold's
-/// VMM is gone.
+/// write cannot fit on disk, unless the agent stops: its VMM may outlive that; or records that
+/// the hold's VMM is gone.
 pub(super) async fn run(
     sh: &Arc<Shared>,
     rt: &dyn Runtime,
@@ -440,25 +440,13 @@ pub(super) async fn run(
             )
             .await
         }
-        Err(e @ RuntimeError::InsufficientDisk(_)) => {
+        Err(e @ RuntimeError::InsufficientDisk(_)) if reason != "drain" => {
             drop_hold(
                 sh,
                 rt,
                 id,
                 generation,
                 &format!("its checkpoint does not fit on disk ({e})"),
-                "disk",
-            )
-            .await
-        }
-        Err(e) if reason == "drain" => {
-            drop_hold(
-                sh,
-                rt,
-                id,
-                generation,
-                &format!("its checkpoint was not written as the agent stopped ({e})"),
-                "drain",
             )
             .await
         }
@@ -474,7 +462,6 @@ async fn drop_hold(
     orb: OrbId,
     checkpoint: Option<SleepCheckpointRef>,
     why: &str,
-    label: &'static str,
 ) -> Outcome {
     let Some(cp) = checkpoint else {
         return Outcome::Unchanged;
@@ -482,8 +469,7 @@ async fn drop_hold(
     if let Err(e) = rt.discard_checkpoint(orb, &cp).await {
         return Outcome::Failed(format!("dropping the held sleep: {e}"));
     }
-    metrics::counter!("orbd_agent_held_flushes_total", "reason" => format!("dropped_{label}"))
-        .increment(1);
+    metrics::counter!("orbd_agent_held_flushes_total", "reason" => "dropped_disk").increment(1);
     tracing::warn!(%orb, "dropped a sleep held in RAM: {why}; the orb cold-boots from its synced disk");
     record_lost(
         sh,

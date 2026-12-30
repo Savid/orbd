@@ -56,7 +56,8 @@ docker run -d --name orbd --network orbd --restart unless-stopped -p 7443:7443 \
 
 ```sh
 token=$(docker exec orbd orbd join-token host-1) &&
-docker run -d --name orbd-agent --network orbd --restart unless-stopped --stop-timeout 300 \
+docker run -d --name orbd-agent --network orbd --restart unless-stopped \
+  --stop-timeout 300 -e ORBD_STOP_SECS=300 \
   --cap-add SYS_ADMIN --cap-add NET_ADMIN --device /dev/kvm --device /dev/net/tun \
   --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
   -v orbd-agent:/var/lib/orbd -e ORBD_JOIN="$token" \
