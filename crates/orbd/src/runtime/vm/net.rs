@@ -2031,29 +2031,9 @@ mod tests {
         assert_eq!(i("any:10.1.0.0/16", "any:10.2.0.0/16"), None);
     }
 
-    /// A restricted recipe records the restriction in a form recipes of agents from
-    /// before it cannot read (the network backend as it was then), so such an agent never
-    /// starts the orb unrestricted, and its garbage collection, which reads every recipe,
-    /// deletes nothing.
+    /// Recipes on disk keep this form, which says whether the orb's egress is restricted.
     #[test]
-    fn restricted_recipes_are_unreadable_to_older_agents() {
-        /// `NetBackend` and `NetAttachment` as agents up to 0.2.8 have them.
-        #[derive(Debug, Deserialize)]
-        #[serde(rename_all = "snake_case", tag = "kind")]
-        #[allow(dead_code)]
-        enum OldBackend {
-            User,
-            Tap { netns: String, index: u32 },
-        }
-        #[derive(Debug, Deserialize)]
-        #[allow(dead_code)]
-        struct OldAttachment {
-            backend: OldBackend,
-            mac: String,
-            ipv4_cidr: String,
-            ipv4_gateway: String,
-            mtu: u32,
-        }
+    fn attachments_are_stored_in_this_form() {
         const GOLDEN: &str = r#"{"backend":{"kind":"restricted_tap","netns":"orbd-01a20372-cc74-710a-b470-6bac3eba2690","index":7},"mac":"52:54:00:aa:bb:cc","ipv4_cidr":"10.0.2.15/24","ipv4_gateway":"10.0.2.2","mtu":1500}"#;
         let att = NetAttachment {
             backend: NetBackend::RestrictedTap {
@@ -2069,14 +2049,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<NetAttachment>(GOLDEN).unwrap(), att);
         assert!(att.is_tap() && att.is_restricted());
         assert_eq!(att.index(), Some(7));
-        let e = serde_json::from_str::<OldAttachment>(GOLDEN).unwrap_err();
-        assert!(
-            e.to_string().contains("unknown variant `restricted_tap`"),
-            "{e}"
-        );
-        // An unrestricted one is as before.
         let plain = GOLDEN.replace("restricted_tap", "tap");
-        assert!(serde_json::from_str::<OldAttachment>(&plain).is_ok());
         assert!(
             !serde_json::from_str::<NetAttachment>(&plain)
                 .unwrap()

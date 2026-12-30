@@ -23,7 +23,7 @@ package orbd.control.v1;
 enum RuntimeKind {
   RUNTIME_KIND_UNSPECIFIED = 0;
   RUNTIME_KIND_FAKE = 1;
-  RUNTIME_KIND_DOCKER = 2;
+  RUNTIME_KIND_DOCKER = 2;  // only of orbs that old builds had: no agent runs it
   RUNTIME_KIND_QEMU = 3;
   RUNTIME_KIND_FIRECRACKER = 4;
 }
@@ -147,7 +147,7 @@ message EgressPolicy {
   repeated string allow = 3;    // "<tcp|udp|any>:<address or CIDR>[:<port or range>]"
 }
 
-// CPU architecture of an orb or a host. UNSPECIFIED (older peers) is amd64.
+// CPU architecture of an orb or a host. Always set.
 enum Arch {
   ARCH_UNSPECIFIED = 0;
   ARCH_AMD64 = 1;
@@ -556,8 +556,7 @@ message RuntimeInfo {
   bool nested_state_qualified = 5;
   bool project_snapshots = 6;
   Arch arch = 7;                    // of the host's orbs
-  // Enforces OrbSpec.egress (Linux VM runtimes). Older agents leave it false and get no
-  // restricted orbs.
+  // Enforces OrbSpec.egress (Linux VM runtimes).
   bool egress_policy = 8;
   // How this runtime uses the store. Always set.
   StoreSupport store = 9;
@@ -590,7 +589,7 @@ message Hello {
   // Overflow agent (e.g. a laptop or workstation): a new orb goes here only when no other
   // agent fits it.
   bool overflow = 8;
-  // The highest controller epoch the agent has accepted (0: none, or an older agent). It
+  // The highest controller epoch the agent has accepted (0: none). It
   // refuses a coordinator with a lower one.
   uint64 highest_epoch = 9;
   // The pool the agent is in (`ORBD_POOL`).
@@ -1040,7 +1039,7 @@ message OrbInfo {
   // Internal orb id: the orb's directory on its agent.
   string orb_id = 6;
   string arch = 7;     // amd64 or arm64
-  string runtime = 8;  // firecracker, qemu, docker, ... or a provider profile
+  string runtime = 8;  // firecracker, qemu, ... or a provider profile
   // vCPUs and memory of the orb, and its disk size (sparse: see `disk`).
   Resources resources = 9;
   uint64 created_unix_ms = 10;
@@ -1258,10 +1257,7 @@ message ListOrbsResponse {
   bool checks_threads = 2;
   // Why its last check failed; empty if it did not.
   string threads_error = 3;
-  reserved 4;
-  // Connected agents that keep room to wake orbs asleep on them from new orbs
-  // (`wake_room_orbs`).
-  repeated AgentWakeRoom wake_rooms = 5;
+  reserved 4, 5;
   // Providers whose `amp orb provider` does not keep running, so that Amp's jobs do not arrive.
   repeated ProviderDown providers_down = 6;
   // Backends that orbs live on and the coordinator's configuration lacks (`boat`): those
@@ -1324,14 +1320,6 @@ message BackendPlace {
   // run them.
   repeated string orb_types = 8;
   repeated string other_types = 9;
-}
-
-message AgentWakeRoom {
-  string agent_id = 1;
-  Resources kept = 2;
-  // Set while the agent takes no new orb of any type for it, though one would fit:
-  // what the smallest such type lacks.
-  string takes_no_new_orbs = 3;
 }
 
 message GetOrbRequest {

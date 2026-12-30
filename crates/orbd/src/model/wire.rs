@@ -118,10 +118,9 @@ impl From<Arch> for pb::Arch {
     }
 }
 
-/// Unspecified (older peers) is amd64.
 pub fn arch(v: i32) -> Result<Arch, WireError> {
     Ok(match pb::Arch::try_from(v) {
-        Ok(pb::Arch::Unspecified | pb::Arch::Amd64) => Arch::Amd64,
+        Ok(pb::Arch::Amd64) => Arch::Amd64,
         Ok(pb::Arch::Arm64) => Arch::Arm64,
         _ => return err(format!("arch {v}")),
     })

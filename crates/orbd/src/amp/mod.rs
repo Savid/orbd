@@ -1,5 +1,5 @@
 //! Amp integration: the `orbd dispatch` client run by `amp orb provider` for each job,
-//! and (milestone 2) the supervisor for one `amp orb provider` child per offering.
+//! and the supervisor for one `amp orb provider` child per provider.
 
 pub mod dispatch;
 pub mod provider;

@@ -18,8 +18,9 @@ use tonic::{Request, Response};
 pub struct DispatchService {
     pub core: mpsc::Sender<Msg>,
     pub offerings: Arc<HashMap<OfferingId, Offering>>,
-    /// Each provider with orb types: its orb types (offerings), the default first.
-    pub providers: Arc<HashMap<String, Vec<OfferingId>>>,
+    pub providers: Vec<String>,
+    /// What each of them serves, the default first.
+    pub orb_types: Vec<OfferingId>,
     pub key: Arc<SecretKey>,
 }
 
@@ -54,10 +55,10 @@ impl DispatchService {
         if !r.offering_id.is_empty() {
             return Err("a job names a provider or an offering, not both".into());
         }
-        let types = self
-            .providers
-            .get(&r.provider_id)
-            .ok_or("unknown provider")?;
+        if !self.providers.contains(&r.provider_id) {
+            return Err("unknown provider".into());
+        }
+        let types = &self.orb_types;
         let spawn = matches!(r.action, Some(pb::dispatch_request::Action::Spawn(_)));
         if !spawn || r.orb_type.is_empty() {
             return Ok(get(&types[0])?);
@@ -67,9 +68,8 @@ impl DispatchService {
             None => Err(Rejection(
                 Status::Failed,
                 format!(
-                    "orb type {:?} is not one of provider {}'s orb_types ({}); name each orb type in Amp after one",
+                    "orb type {:?} is not one of orb_types ({}); name each orb type in Amp after one",
                     r.orb_type,
-                    r.provider_id,
                     types
                         .iter()
                         .map(|t| t.as_str())

@@ -12,6 +12,7 @@
 
 use super::core::{Core, Refusal, gib, job, state_label};
 use super::hosts::{OrbReply, name, not_ours, other_pool};
+use super::pull::Latest;
 use super::store;
 use super::types::*;
 use crate::backend::OrbHost;
@@ -441,6 +442,15 @@ impl Core {
                 _ => "waiting for a job",
             }));
         }
+        // An agent that this process has not heard of since its start may still come.
+        let unheard = |at: &Location| {
+            let h = self.orb_host(at, orb);
+            h.runs.is_none() && !h.removed
+        };
+        let away = unheard(&e.to) || orb.location.stored().is_none() && unheard(&orb.location);
+        if away && self.settling() {
+            return Ok(Next::Wait("waiting for an agent to connect"));
+        }
         let its = name(&e.to);
         let OrbHost {
             connected, store, ..
@@ -469,6 +479,11 @@ impl Core {
                 Next::Wait("being stored")
             });
         };
+        match self.latest(orb).await? {
+            Latest::Yes => {}
+            Latest::Asked => return Ok(Next::Wait("waiting for the store")),
+            Latest::No(r) => return Ok(Next::Failed(r.message)),
+        }
         if self.copies_of(orb, v).await?.contains(&e.to) {
             let asleep = asleep(orb);
             let memory = match &self.backups {

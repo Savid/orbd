@@ -1182,8 +1182,11 @@ impl Backups {
         if first {
             db.call(|c| store::confirm_hosts(c)).await?;
         }
+        // Agents go on with theirs as soon as it is open.
+        let tasks = self.load_tasks(db).await?;
         {
             let mut now = self.now();
+            now.tasks = tasks;
             now.open = true;
             if now.opened_ms == 0 {
                 now.opened_ms = unix_ms_now();
@@ -1191,6 +1194,33 @@ impl Backups {
         }
         tracing::info!(uploads_bound_by = ?by, "backup store open");
         Ok(())
+    }
+
+    /// The backups that were under way before a restart.
+    async fn load_tasks(&self, db: &Db) -> Result<Vec<Task>> {
+        let found: Vec<(String, Vec<u8>)> = db
+            .call(|c| {
+                let mut st = c.prepare("SELECT id, sealed FROM backup_tasks")?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .await?;
+        let mut tasks = Vec::new();
+        for (id, sealed) in found {
+            let read = crypto::open_record(self.master()?, &id, &sealed)
+                .and_then(|plain| Ok(serde_json::from_slice::<Task>(&plain)?));
+            match read {
+                Ok(mut t) => {
+                    t.heard = Some(Instant::now());
+                    tasks.push(t);
+                }
+                Err(e) => {
+                    tracing::warn!(task = id, error = %format!("{e:#}"), "a backup under way before the restart is given up");
+                    db.call(move |c| drop_task(c, &id)).await?;
+                }
+            }
+        }
+        Ok(tasks)
     }
 
     /// The key that the store's records are sealed with; a new one for a new store. A bucket
@@ -1989,11 +2019,9 @@ impl Inner {
 
     async fn keep_backing_up(&self, b: &Backups) {
         while self.open_store(b).await {
+            crate::crash_point!("coordinator::backup::opened");
             let mut compared: Option<Instant> = None;
             let mut clearing = clear::Clearing::default();
-            if let Err(e) = self.load_tasks(b).await {
-                tracing::warn!(error = %format!("{e:#}"), "the backups under way before are given up");
-            }
             while b.is_open() {
                 tokio::select! {
                     _ = tokio::time::sleep(TICK) => {}
@@ -2073,32 +2101,6 @@ impl Inner {
             }
             wait = (wait * 2).min(Duration::from_secs(300));
         }
-    }
-
-    async fn load_tasks(&self, b: &Backups) -> Result<()> {
-        let found: Vec<(String, Vec<u8>)> = self
-            .db
-            .call(|c| {
-                let mut st = c.prepare("SELECT id, sealed FROM backup_tasks")?;
-                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                Ok(rows.collect::<rusqlite::Result<_>>()?)
-            })
-            .await?;
-        for (id, sealed) in found {
-            let read = crypto::open_record(b.master()?, &id, &sealed)
-                .and_then(|plain| Ok(serde_json::from_slice::<Task>(&plain)?));
-            match read {
-                Ok(mut t) => {
-                    t.heard = Some(Instant::now());
-                    b.now().tasks.push(t);
-                }
-                Err(e) => {
-                    tracing::warn!(task = id, error = %format!("{e:#}"), "a backup under way before the restart is given up");
-                    self.db.call(move |c| drop_task(c, &id)).await?;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Ends a task under way, `why` it failed if it did.

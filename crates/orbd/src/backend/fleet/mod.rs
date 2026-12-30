@@ -211,39 +211,22 @@ struct OrbType {
 }
 
 impl OrbType {
-    /// Those of `config`. A v2 type's other places (`<type>@...`) count as the type.
+    /// Those of `config`.
     fn all(config: &CoordinatorConfig) -> anyhow::Result<Vec<Self>> {
-        let mut all = Vec::new();
-        for o in &config.offerings {
-            let id = o.id.as_str();
-            if (id.split_once('@')).is_some_and(|(base, _)| config.offering(base).is_some()) {
-                continue;
-            }
-            let spill = o
-                .spill_to
-                .iter()
-                .filter_map(|s| config.offering(s.as_str()));
-            let mut t = Self {
-                id: id.to_owned(),
-                pool: o.pool.clone().unwrap_or_default(),
-                places: Vec::new(),
-                elsewhere: false,
-            };
-            for place in std::iter::once(o).chain(spill) {
-                let spec = place.to_offering()?.spec;
-                match spec.target {
-                    ExecutionTarget::Fleet { .. } => t.places.push(spec),
-                    ExecutionTarget::Provider { .. } => {
-                        let there = config.boat.as_ref().map(|b| &b.pool);
-                        t.elsewhere |= there == Some(&place.pool.clone().unwrap_or_default());
-                    }
-                }
-            }
-            if !t.places.is_empty() {
-                all.push(t);
-            }
-        }
-        Ok(all)
+        let all = config.orb_types.iter().map(|t| {
+            let (places, others): (Vec<_>, Vec<_>) = t
+                .places(config.boat.as_ref())?
+                .into_iter()
+                .map(|o| o.spec)
+                .partition(|s| matches!(s.target, ExecutionTarget::Fleet { .. }));
+            Ok(Self {
+                id: t.id.to_string(),
+                pool: t.pool.clone().unwrap_or_default(),
+                places,
+                elsewhere: !others.is_empty(),
+            })
+        });
+        all.collect()
     }
 
     fn report(&self, st: &State) -> pb::OrbTypePool {
@@ -308,10 +291,15 @@ impl FleetBackend {
             shutdown: shutdown.clone(),
         });
         server::serve(inner.clone(), config).await?;
+        crate::crash_point!("coordinator::agents_served");
         tokio::spawn(inner.clone().make_backups());
         let admin = admin::AdminService(inner.clone());
-        metrics::gauge!("orbd_fleet_connected_agents").set(0.0);
-        Inner::update_closed_gauge(&inner.lock());
+        {
+            // Counted: agents may have connected by now.
+            let st = inner.lock();
+            Inner::update_connected_gauge(&st);
+            Inner::update_closed_gauge(&st);
+        }
 
         // Control events always win over logs.
         let events = select_with_strategy(

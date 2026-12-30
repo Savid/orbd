@@ -173,13 +173,21 @@ impl Core {
         self.freeing.going.contains_key(&(orb, agent.to_owned()))
     }
 
+    /// [`kept`], and none while the store is not open: it shows no orb whole.
+    async fn kept(&self) -> Result<Vec<Kept>> {
+        match self.backups.as_ref().is_none_or(|b| b.is_ready()) {
+            true => self.db.call(|c| kept(c)).await,
+            false => Ok(Vec::new()),
+        }
+    }
+
     /// Those whose time is over go.
     pub(super) async fn tick_copies(&mut self) -> Result<()> {
         let Some(store) = self.backups.clone().filter(|s| s.is_configured()) else {
             return Ok(());
         };
         let (keep, now) = (store.keep_copy().as_millis() as u64, unix_ms_now());
-        let kept = self.db.call(|c| kept(c)).await?;
+        let kept = self.kept().await?;
         self.freeing
             .unproven
             .retain(|o, _| kept.iter().any(|k| k.orb.id == *o));
@@ -211,7 +219,7 @@ impl Core {
     /// [`Self::droppable`] of each host.
     pub(super) async fn all_droppable(&self) -> Result<HashMap<Location, u64>> {
         let mut out = HashMap::new();
-        for at in hosts(&self.db.call(|c| kept(c)).await?) {
+        for at in hosts(&self.kept().await?) {
             let n = self.droppable(&at, None).await?;
             out.insert(at, n);
         }
@@ -351,7 +359,7 @@ impl Core {
         let Some(disk) = disk.filter(|d| !d.is_empty() && self.backups.is_some()) else {
             return Ok(0);
         };
-        let (agent, kept) = (name(at), self.db.call(|c| kept(c)).await?);
+        let (agent, kept) = (name(at), self.kept().await?);
         let mut orbs: Vec<OrbId> = kept
             .iter()
             .filter(|k| k.agent == agent && self.can_go(k, but))
@@ -408,7 +416,7 @@ impl Core {
         let bytes = |o: &OrbId| used.get(o).map_or(0, |d| d.allocated_bytes);
         let agent = name(at);
         let mut freed: u64 = self.leaving(&agent).map(|o| bytes(&o)).sum();
-        for k in self.db.call(|c| kept(c)).await? {
+        for k in self.kept().await? {
             if freed >= lacks {
                 break;
             }

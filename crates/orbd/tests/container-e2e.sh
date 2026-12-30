@@ -118,15 +118,12 @@ probe() { # RUNTIME TARGET -> open|refused|dropped (last report)
 
 # CI runners have little free disk: hold less of it per running orb and in reserve.
 cat >"$work/orbd.yaml" <<EOF
+config_version: v2
 public_url: https://$coord:7443
 running_orb_disk_headroom_gib: 1
-offerings:
-  - id: qemu-1vcpu-1gb
-    runtime: qemu
-    resources: { vcpus: 1, memory_mib: 1024, disk_gib: 4 }
-  - id: firecracker-1vcpu-1gb
-    runtime: firecracker
-    resources: { vcpus: 1, memory_mib: 1024, disk_gib: 4 }
+orb_types:
+  - { id: qemu-1vcpu-1gb, vcpus: 1, memory_mib: 1024, disk_gib: 4, kvm: true }
+  - { id: firecracker-1vcpu-1gb, vcpus: 1, memory_mib: 1024, disk_gib: 4 }
 EOF
 # No runtime section: the agent detects QEMU and Firecracker.
 cat >"$work/agent.yaml" <<EOF
@@ -144,7 +141,7 @@ coord_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{
 token=$(docker exec "$coord" orbd join-token agent-1)
 # Exactly the documented agent flags (README): no --privileged. SYS_ADMIN is for the jails'
 # and sandboxes' namespaces and mounts, which Docker's AppArmor profile would deny; NET_ADMIN
-# for taps and nftables; a writable /proc/sys (systempaths) for forwarding. The amd64 QEMU offering
+# for taps and nftables; a writable /proc/sys (systempaths) for forwarding. The QEMU orb type
 # gives its orb /dev/kvm, which agents allow only with ORBD_NESTED_KVM=true. Sleeps are
 # written at once (no hold in RAM) so a paused orb has no VMM; the KVM gates cover holds.
 docker run -d --name "$agent" --network "$id" --stop-timeout 300 \

@@ -466,15 +466,8 @@ impl AgentControl for Service {
         &self,
         request: Request<pb::RenewRequest>,
     ) -> Result<Response<pb::RenewResponse>, Status> {
-        // Agents up to v0.6 say who they are by their certificate only.
-        let before = client_cert(&request).ok().map(|(id, _)| id);
         let r = request.into_inner();
         let (agent, csr) = (r.agent_id, r.csr_der);
-        if agent.is_empty() {
-            let why = "the agent's version is too old to renew its certificate: update it";
-            self.no_renewal(before.as_deref(), why);
-            return Err(Status::permission_denied(why));
-        }
         let slot = AgentId::new(agent.clone());
         // Cheapest first: what a stranger sends gets no signature verified.
         let found = {

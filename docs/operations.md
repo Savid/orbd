@@ -161,6 +161,7 @@ orbd orb delete <orb>            # one now; refused if it was in use in the last
 ```
 
 If you turn on *Idle Orb Cleanup* for the provider in Amp, Amp saves the Git work first.
+orbd saves none, so keep `idle_orb_ttl_days` well above the days you set in Amp.
 
 ## Change an orb's size or type
 

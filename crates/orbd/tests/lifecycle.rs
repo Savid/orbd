@@ -269,7 +269,7 @@ fn provider_orb_types_choose_the_offering() {
     assert_eq!(gpu.code, 1, "{}", gpu.stderr);
     assert!(
         gpu.stderr
-            .contains("orb type \"gpu\" is not one of provider homelab's"),
+            .contains("orb type \"gpu\" is not one of orb_types"),
         "{}",
         gpu.stderr
     );
@@ -342,7 +342,7 @@ fn a_swapped_orb_is_placed_anew() {
     c.serve_orb_types("    arch: arm64\n");
     c.set_agent_yaml(
         "arm",
-        "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n    \
+        "runtime:\n  fake:\n    arch: arm64\n    \
          disk: { free_gib: 1000, total_gib: 2000 }\n",
     );
     c.start_all();
@@ -404,7 +404,10 @@ fn orbs_whose_vm_died_with_the_host_are_stopped_when_it_returns() {
         "spawn 2 in amp-1's room",
     );
     assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause 2");
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake 1");
+    let woke = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&woke, "wake 1");
+    let how = "the orb booted from its disk, without the programs it had";
+    assert!(woke.stderr.contains(how), "{}", woke.stderr);
     let one = c
         .fake_orbs("agent-a")
         .into_iter()
@@ -693,7 +696,7 @@ fn nearly_full_filesystem_refuses_new_orbs() {
         &["agent-a"],
         8,
         "fake",
-        "runtime:\n  fake:\n    memory_preserving_sleep: true\n    \
+        "runtime:\n  fake:\n    \
          disk: { free_gib: 52, total_gib: 1000 }\n",
     );
     c.start_all();

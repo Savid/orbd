@@ -152,7 +152,7 @@ fn hook_timeout_is_configurable() {
 fn a_new_orb_wakes_no_agent_if_all_are_there_and_closed() {
     let mut c = Cluster::new(&["agent-a", "agent-b", "arm"], 2);
     let log = with_wake(&c, "  timeout_secs: 2\n", false);
-    let arm = "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n    \
+    let arm = "runtime:\n  fake:\n    arch: arm64\n    \
                disk: { free_gib: 1000, total_gib: 2000 }\n";
     c.set_agent_yaml("arm", arm);
     c.start_coordinator("");

@@ -2097,7 +2097,7 @@ fn an_orb_wakes_on_another_host_through_the_store() {
     eprintln!("woke elsewhere in {:?}: {}", t.elapsed(), output(&job));
     for says in [
         "fetches the orb from the store",
-        "restoring from memory checkpoint",
+        "the orb woke from memory, with its programs",
     ] {
         assert!(output(&job).contains(says), "{says}: {}", output(&job));
     }
@@ -2277,7 +2277,7 @@ fn carry_over(before: Before) {
     // amp-2 is a restricted orb (egress: {}), so its egress chain is carried over too.
     let path = c.root().join("coordinator.yaml");
     let yaml = std::fs::read_to_string(&path).unwrap();
-    let (_, block) = yaml.split_once("offerings:\n").unwrap();
+    let (_, block) = yaml.split_once("orb_types:\n").unwrap();
     let restricted = block
         .trim_end()
         .replace(&format!("id: {}", c.offering), "id: restricted");
@@ -2921,13 +2921,13 @@ fn restricted_egress_reaches_only_its_allowlist() {
         // The cluster's offering, restricted, and the same without `egress` (`plain`).
         let path = c.root().join("coordinator.yaml");
         let yaml = std::fs::read_to_string(&path).unwrap();
-        let (head, block) = yaml.split_once("offerings:\n").unwrap();
+        let (head, block) = yaml.split_once("orb_types:\n").unwrap();
         let (head, block) = (head.to_owned(), block.trim_end().to_owned());
         let plain = block.replace(&format!("id: {}", c.offering), "id: plain");
         let set_egress = |policy: &str| {
             std::fs::write(
                 &path,
-                format!("{head}offerings:\n{block}\n    egress: {policy}\n{plain}\n"),
+                format!("{head}orb_types:\n{block}\n    egress: {policy}\n{plain}\n"),
             )
             .unwrap();
         };

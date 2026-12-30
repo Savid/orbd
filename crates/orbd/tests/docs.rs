@@ -50,7 +50,6 @@ fn the_defaults_in_the_example_are_those_of_the_code() {
     // Each stands there with its default: leaving it out changes nothing.
     for key in [
         "idle_orb_ttl_days",
-        "wake_room_orbs",
         "running_orb_disk_headroom_gib",
         "region",
         "upload_mbit",
@@ -105,9 +104,8 @@ fn the_example_has_every_setting() {
         let known = known.lines().next().unwrap().replace(" or ", ", ");
         let known: Vec<&str> = known.trim_start_matches("one of ").split(", ").collect();
         for key in known {
-            // Of the old form of the file, or refused.
-            if ["offerings", "providers", "prefer"].contains(&key) {
-                continue;
+            if key == "fake" {
+                continue; // for tests
             }
             let has = |l: &str| {
                 let l = l.trim_start().trim_start_matches("- ");

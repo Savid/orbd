@@ -126,59 +126,6 @@ fn problem(severity: &str, what: &str) -> (String, String) {
     (severity.into(), what.into())
 }
 
-/// Room kept for wakes (`wake_room_orbs`) in one pool concerns no other: neither do its new
-/// orbs go to another, nor are agents of another judged by them, or named.
-#[test]
-fn room_kept_for_wakes_stays_within_a_pool() {
-    let mut c = Cluster::new(&[], 1);
-    c.patient();
-    c.serve_orb_types("    pool: spot\n");
-    configure(&c, "amp_cli:", "wake_room_orbs: 1\namp_cli:");
-    c.start_coordinator("");
-    // Room for the sleeper and an orb of the default type, not for another of spot's.
-    start(&mut c, "spot-1", "spot", 6, &[]);
-    start(&mut c, "base", "", 64, &[]);
-    start(&mut c, "base-spare", "", 64, &[("ORBD_OVERFLOW", "true")]);
-    c.wait_connected(3);
-    assert_ok(&c.dispatch("spawn", "amp-1", &SPOT), "amp-1");
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "amp-1 sleeps");
-    c.terminate_agent("base-spare", Duration::from_secs(30));
-    c.wait_connected(2);
-
-    let full = |c: &Cluster, orb: &str| {
-        let j = c.dispatch("spawn", orb, &SPOT);
-        assert_ne!(j.code, 0, "{orb} was placed: {:?}", places(c));
-        let why = "spot-1: keeps room to wake orbs asleep there";
-        assert!(j.stderr.contains(why), "{}", j.stderr);
-        assert!(
-            j.stderr.contains("no host in pool spot has"),
-            "{}",
-            j.stderr
-        );
-        assert!(!j.stderr.contains("base"), "{}", j.stderr);
-    };
-    full(&c, "amp-2");
-    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "amp-3");
-    let there = [on("amp-1", "spot-1"), on("amp-3", "base")];
-    assert_eq!(places(&c), there);
-    let status = json(&c, &["status", "--json"]);
-    let all = status["problems"].as_array().unwrap().iter();
-    let keeps: Vec<_> = all.filter(|p| p["kind"] == "agent_keeps_room").collect();
-    assert_eq!(keeps.len(), 1, "{status}");
-    let says = "spot-1: takes no new orbs";
-    assert!(keeps[0]["message"].as_str().unwrap().contains(says));
-
-    // Nor does one go there that never started.
-    let picky = [("ORBD_IMAGE_ALLOW", "example.invalid/tools/*")];
-    start(&mut c, "spot-2", "spot", 4, &picky);
-    c.wait_connected(3);
-    assert_ne!(c.dispatch("spawn", "amp-4", &SPOT).code, 0);
-    assert_eq!(places(&c)[2], on("amp-4", "spot-2"));
-    full(&c, "amp-4");
-    assert_eq!(places(&c)[2], on("amp-4", "spot-2"));
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 wakes");
-}
-
 /// A pool no agent is in, such as a misspelt one, is said by the refusal and by `orbd status`;
 /// so are agents that are away, and those of a pool that no type uses.
 #[test]
@@ -229,7 +176,7 @@ fn a_pool_whose_agents_cannot_run_a_type_is_reported() {
     c.wait_connected(2);
     let unable = none_for("warning", "spot", "fake-4vcpu-4gb", "none can run them");
     assert_eq!(pool_problems(&c), [unable]);
-    let arm = "runtime:\n  fake:\n    memory_preserving_sleep: true\n    arch: arm64\n";
+    let arm = "runtime:\n  fake:\n    arch: arm64\n";
     c.set_agent_yaml("arm", arm);
     start(&mut c, "arm", "spot", 8, &[]);
     c.wait_connected(3);
@@ -590,44 +537,31 @@ fn refused_in_spot(c: &Cluster, orb: &str, says: &[&str], never: &[&str]) {
     }
 }
 
-/// The only agent of a pool is closed (`orbd agent close`), with `wake_room_orbs`: the pool's new
-/// orbs are refused for that and nothing else, its sleepers wake, and the other pool is as before.
+/// The only agent of a pool is closed (`orbd agent close`): the pool's new orbs are
+/// refused for that and nothing else, its sleepers wake, and the other pool is as before.
 #[test]
 fn closing_the_only_agent_of_a_pool() {
     let mut c = Cluster::new(&[], 1);
     c.patient();
     c.serve_orb_types("    pool: spot\n");
-    configure(&c, "amp_cli:", "wake_room_orbs: 1\namp_cli:");
     c.start_coordinator("");
-    // Room for the sleeper, not for another besides.
     start(&mut c, "spot-1", "spot", 6, &[]);
     start(&mut c, "base", "", 64, &[]);
     c.wait_connected(2);
     assert_ok(&c.dispatch("spawn", "amp-1", &SPOT), "amp-1");
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "amp-1 sleeps");
-    let keeps = "spot-1: keeps room to wake orbs asleep there";
-    refused_in_spot(&c, "amp-2", &[keeps], &["closed"]);
-    let keeps_room = |c: &Cluster| {
-        c.admin(&["status", "--json"])
-            .stdout
-            .contains("agent_keeps_room")
-    };
-    assert!(keeps_room(&c));
     assert_eq!(pool_problems(&c), []);
 
     close(&c, "spot-1");
     let closed = "every connected agent in pool spot that can run this offering is closed (spot-1 \
                   is closed since";
-    let never = ["keeps room", "make room", "base"];
+    let never = ["base"];
     refused_in_spot(&c, "amp-2", &[closed], &never);
     let spot = "fake-4vcpu-4gb";
     assert_eq!(
         pool_problems(&c),
         [none_for("error", "spot", spot, "spot-1 is closed")]
     );
-    assert!(!keeps_room(&c));
-    let kept = &json(&c, &["status", "--json"])["kept_for_wakes"];
-    assert!(kept["spot-1"].is_null(), "{kept}");
 
     assert_ok(&c.dispatch("spawn", "amp-3", &[]), "the other pool");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 wakes");
@@ -678,36 +612,6 @@ fn closing_the_only_agent_of_a_pool() {
     assert_eq!(pool_problems(&c), [base, away], "spot-1 may be of any pool");
 }
 
-/// While another agent keeps its room for wakes, a closed overflow agent is said to be closed, and
-/// not to be one that would take the orb once it is back.
-#[test]
-fn a_closed_overflow_agent_is_not_waited_for() {
-    let mut c = Cluster::new(&[], 1);
-    c.patient();
-    c.serve_orb_types("    pool: spot\n");
-    configure(&c, "amp_cli:", "wake_room_orbs: 1\namp_cli:");
-    c.start_coordinator("");
-    start(&mut c, "spot-1", "spot", 6, &[]);
-    start(&mut c, "spare", "spot", 64, &[("ORBD_OVERFLOW", "true")]);
-    c.wait_connected(2);
-    assert_ok(&c.dispatch("spawn", "amp-1", &SPOT), "amp-1");
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "amp-1 sleeps");
-    assert_eq!(places(&c), [on("amp-1", "spot-1")]);
-    let keeps = "spot-1: keeps room to wake orbs asleep there";
-    for away in [false, true] {
-        if away {
-            assert_ok(&c.admin(&["agent", "open", "spare"]), "open");
-            c.terminate_agent("spare", Duration::from_secs(30));
-            c.wait_connected(1);
-            let waited = "spare: an overflow agent, not available now";
-            refused_in_spot(&c, "amp-2", &[keeps, waited], &["closed"]);
-        }
-        close(&c, "spare");
-        let says = [keeps, "spare is closed since"];
-        refused_in_spot(&c, "amp-2", &says, &["an overflow agent"]);
-    }
-}
-
 /// An orb that never started leaves a closed agent for one of its type's pool that would take a
 /// new orb, though that refused it before, and is refused while there is none.
 #[test]
@@ -716,21 +620,19 @@ fn an_unstarted_orb_leaves_a_closed_agent_within_its_pool() {
     let mut c = Cluster::new(&[], 1);
     c.patient();
     c.serve_orb_types("    pool: spot\n");
-    configure(&c, "amp_cli:", "wake_room_orbs: 1\namp_cli:");
     c.start_coordinator("");
     start(&mut c, "base", "", 64, &[]);
     start(&mut c, "x", "spot", 6, &[]);
     c.wait_connected(2);
-    // x keeps its room for this one.
+    // x has room for this one only.
     assert_ok(&c.dispatch("spawn", "amp-s", &SPOT), "amp-s");
-    assert_ok(&c.dispatch("pause", "amp-s", &[]), "amp-s sleeps");
 
     start(&mut c, "y", "spot", 8, &once);
     c.wait_connected(3);
     assert_ne!(c.dispatch("spawn", "amp-1", &SPOT).code, 0);
     assert_eq!(places(&c)[1], on("amp-1", "y"));
     close(&c, "y");
-    let says = ["in pool spot", "x: keeps room", "y is closed since"];
+    let says = ["in pool spot", "x: memory", "y is closed since"];
     refused_in_spot(&c, "amp-1", &says, &["base"]);
     assert_eq!(places(&c)[1], on("amp-1", "y"));
 

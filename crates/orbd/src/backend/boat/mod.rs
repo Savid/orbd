@@ -71,36 +71,23 @@ pub const SIZES: [Size; 4] = [
     },
 ];
 
-pub fn size_for(vcpus: u32, memory_mib: u64) -> Option<Size> {
-    SIZES
-        .into_iter()
-        .find(|s| s.vcpus == vcpus && s.memory_mib == memory_mib)
-}
-
-pub fn describe_sizes() -> String {
-    let all: Vec<String> = SIZES
-        .iter()
-        .map(|s| format!("{} vCPUs/{} MiB ({})", s.vcpus, s.memory_mib, s.name))
-        .collect();
-    all.join(", ")
-}
-
 /// Boat keeps the disk of a stopped sandbox at least this long, and may delete it then.
 pub const DISK_KEPT_DAYS: u64 = 14;
 
-/// Whether orbs that need this can run on Boat, in one of its sizes.
-pub fn can_run(needs: &CapabilityRequirements, vcpus: u32, memory_mib: u64) -> bool {
-    size_for(vcpus, memory_mib).is_some_and(|size| {
-        let spec = SpecTemplate {
-            target: ExecutionTarget::Provider {
-                profile: BackendProfileId::new(size.name),
-            },
-            resources: Resources::default(),
-            requirements: needs.clone(),
-            pause_policy: PausePolicy::DiskOnly,
-        };
-        capabilities().check(&spec).is_empty()
-    })
+/// The size for orbs that need this, if Boat can run them.
+pub fn size_for(needs: &CapabilityRequirements, vcpus: u32, memory_mib: u64) -> Option<Size> {
+    let size = SIZES
+        .into_iter()
+        .find(|s| s.vcpus == vcpus && s.memory_mib == memory_mib)?;
+    let spec = SpecTemplate {
+        target: ExecutionTarget::Provider {
+            profile: BackendProfileId::new(size.name),
+        },
+        resources: Resources::default(),
+        requirements: needs.clone(),
+        pause_policy: PausePolicy::DiskOnly,
+    };
+    capabilities().check(&spec).is_empty().then_some(size)
 }
 
 /// The one capacity pool and scope: the configured Boat account.

@@ -682,20 +682,20 @@ pub fn idle_orbs(c: &Connection, cutoff_ms: u64) -> Result<Vec<OrbRecord>> {
         .collect())
 }
 
-/// What waking each orb asleep or stopped in one pool needs, as `core::wake_demand` sizes
-/// it (growth headroom up to `headroom`, plus the memory checkpoint of a memory-preserving
+/// The most that waking one of the orbs asleep or stopped in one pool needs, of each resource, as
+/// `core::wake_demand` sizes a wake (growth headroom up to `headroom`, plus the memory checkpoint of a memory-preserving
 /// orb, less what `releases` reports its wake frees, for the checkpoint generation it
 /// sleeps on). Computed here, not from each orb's record. Only orbs that may wake: known
 /// asleep or stopped (not faulted) since `since_ms` or later, not retired, and no
 /// delete begun.
-pub fn recent_wakes(
+pub fn largest_wake(
     c: &Connection,
     backend: &str,
     pool: &str,
     headroom: u64,
     since_ms: u64,
     releases: &[(OrbId, crate::backend::WakeRelease)],
-) -> Result<Vec<Resources>> {
+) -> Result<Resources> {
     let releases = serde_json::to_string(
         &releases
             .iter()
@@ -730,9 +730,10 @@ pub fn recent_wakes(
                    IN ('sleeping', 'disk_only_stopped')
                AND json_extract(o.observation_json, '$.observed_at_unix_ms') >= ?4
                AND NOT EXISTS (SELECT 1 FROM delete_tombstones t WHERE t.orb_id = o.id))
-         SELECT vcpus, mem, growth + ckpt - MIN(freed, ckpt) FROM w",
+         SELECT coalesce(max(vcpus), 0), coalesce(max(mem), 0),
+                coalesce(max(growth + ckpt - MIN(freed, ckpt)), 0) FROM w",
     )?;
-    let rows = st.query_map(
+    Ok(st.query_row(
         params![backend, pool, headroom as i64, since_ms as i64, releases],
         |r| {
             Ok(Resources {
@@ -741,8 +742,7 @@ pub fn recent_wakes(
                 disk_bytes: u(r, 2)?,
             })
         },
-    )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    )?)
 }
 
 /// How an orb that never started was refused ([`unstarted`]).
@@ -1004,8 +1004,7 @@ pub fn is_tombstoned(c: &Connection, orb: OrbId) -> Result<bool> {
 }
 
 /// Who asked for a delete or an operator's pause, kept in the `fingerprint` of its request
-/// and command (requests are pruned after about an hour). Commands of older versions have
-/// none.
+/// and command (requests are pruned after about an hour).
 pub const BY_AMP: &str = "amp";
 const BY_SPAWN: &str = "spawn:";
 const BY_OPERATOR: &str = "operator:";
@@ -1051,10 +1050,8 @@ pub enum DeleteLeft {
     Finish,
     /// It was paused since, so it was in use and may hold newer work.
     PausedSince,
-    /// An operator or the idle TTL asked for it, not Amp.
+    /// Amp did not ask for it, or nothing says so: an operator or the idle TTL did.
     NotAmps,
-    /// An older version sent it, without recording who asked.
-    Unknown,
 }
 
 /// An orb's failed delete.
@@ -1103,8 +1100,6 @@ pub fn failed_delete(c: &Connection, orb: OrbId) -> Result<FailedDelete> {
         DeleteLeft::Finish
     } else if since.is_empty() {
         DeleteLeft::PausedSince
-    } else if since.contains(&None) {
-        DeleteLeft::Unknown
     } else {
         DeleteLeft::NotAmps
     };
@@ -2697,18 +2692,17 @@ pub(crate) mod tests {
         rec
     }
 
-    /// A pool keeps room for the largest wake among the orbs that may wake there, per
+    /// The largest wake among the orbs that may wake there, per
     /// resource and net of what their host reports their wakes free (for the generation
     /// they sleep on), computed by the database exactly as `wake_demand` sizes each
     /// wake; not for orbs running, being deleted, faulted, retired, asleep before
     /// `since`, or in another pool.
     #[test]
-    fn wake_room_is_the_largest_wake_that_may_come_per_resource() {
+    fn the_largest_wake_that_may_come_per_resource() {
         let c = crate::coordinator::db::test_connection();
         let policy = crate::coordinator::core::Policy {
             running_orb_disk_headroom: 10 * GIB,
             idle_orb_ttl: None,
-            wake_room_orbs: 0,
         };
         let res = |vcpus, mem_gib: u64, disk_gib: u64| Resources {
             vcpus,
@@ -2762,15 +2756,8 @@ pub(crate) mod tests {
             checkpoint_generation: g,
             bytes: gib * GIB,
         };
-        let largest = |wakes: Vec<Resources>| {
-            wakes.iter().fold(Resources::default(), |a, w| Resources {
-                vcpus: a.vcpus.max(w.vcpus),
-                memory_bytes: a.memory_bytes.max(w.memory_bytes),
-                disk_bytes: a.disk_bytes.max(w.disk_bytes),
-            })
-        };
         let room = |releases: &[(OrbId, crate::backend::WakeRelease)]| {
-            largest(recent_wakes(&c, "fleet", "a", 10 * GIB, since, releases).unwrap())
+            largest_wake(&c, "fleet", "a", 10 * GIB, since, releases).unwrap()
         };
         // The big one held in RAM: its wake frees its checkpoint room; the small one
         // stopped without a checkpoint needs its growth and its next checkpoint.
@@ -2799,8 +2786,8 @@ pub(crate) mod tests {
         assert_eq!(room(&[]), res(8, 32, 42));
         assert_eq!(room(&[(big.id, freed(8, 32))]), res(8, 32, 42));
         assert_eq!(
-            recent_wakes(&c, "fleet", "empty", 10 * GIB, since, &[]).unwrap(),
-            []
+            largest_wake(&c, "fleet", "empty", 10 * GIB, since, &[]).unwrap(),
+            Resources::default()
         );
     }
 

@@ -178,14 +178,6 @@ pub struct OrbSize {
     pub memory_bytes: u64,
 }
 
-/// Where an orb's disk came from, by its recipe (`vm.json`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiskOrigin {
-    /// The project snapshot it was created from (None: an image).
-    pub project: Option<String>,
-    pub size: OrbSize,
-}
-
 /// Counts an orb whose disk was created from its image although it was placed for a
 /// project snapshot (`reason`: `missing`, `lineage`), once its disk exists.
 pub fn count_snapshot_fallback(reason: &'static str) {

@@ -41,6 +41,8 @@ impl LogQueue {
     }
 
     pub fn push(&self, op: OperationId, stream: LogStream, data: bytes::Bytes) {
+        // Logs may get lost, or come after the operation's result.
+        fail::fail_point!("agent::log_lost", |_| ());
         for part in data.chunks(MAX_CHUNK) {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let seq = g.next_seq.entry(op).or_insert(0);

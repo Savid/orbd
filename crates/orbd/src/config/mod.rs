@@ -34,24 +34,3 @@ pub(crate) fn load_yaml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, 
         source: Box::new(source),
     })
 }
-
-/// Human-sized resources in config files.
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResourcesConfig {
-    pub vcpus: u32,
-    pub memory_mib: u64,
-    pub disk_gib: u64,
-}
-
-impl ResourcesConfig {
-    pub fn to_resources(self) -> Result<crate::model::Resources, ConfigError> {
-        use crate::model::{GIB, MIB};
-        let bad = || ConfigError::Invalid("resource size overflows".into());
-        Ok(crate::model::Resources {
-            vcpus: self.vcpus,
-            memory_bytes: self.memory_mib.checked_mul(MIB).ok_or_else(bad)?,
-            disk_bytes: self.disk_gib.checked_mul(GIB).ok_or_else(bad)?,
-        })
-    }
-}

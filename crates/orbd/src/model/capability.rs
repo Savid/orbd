@@ -47,7 +47,7 @@ pub enum SleepCapability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotScope {
-    /// Snapshots are usable only at the location that made them (agent-local in v1).
+    /// Snapshots are usable only at the location that made them (an agent).
     RecordedLocation,
     /// Snapshots are usable anywhere in the backend.
     BackendScope,

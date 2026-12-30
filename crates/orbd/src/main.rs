@@ -463,11 +463,6 @@ struct AgentArgs {
     /// is. Their DNS servers are allowed on port 53.
     #[arg(long, env = "ORBD_EGRESS_ALLOW", value_delimiter = ',')]
     egress_allow: Vec<String>,
-    /// Removed: `true` (or the bare flag), which let VM orbs reach every private
-    /// destination, makes an agent refuse to start; any other value is ignored. See
-    /// `ORBD_EGRESS_ALLOW`.
-    #[arg(long, env = "ORBD_ALLOW_PRIVATE_EGRESS", hide = true, num_args = 0..=1, default_missing_value = "true")]
-    allow_private_egress: Option<String>,
     /// Jail each VMM on Linux (`on`, `off`): its orb's own uid, no capabilities, only its
     /// orb's files mounted. On, a Linux VM agent must run as root and launches no VMM the
     /// jail cannot hold; `off` runs VMMs unjailed as the agent's user (unsafe; for
@@ -483,20 +478,6 @@ struct AgentArgs {
     /// destination and whether the egress policy accepted or dropped it.
     #[arg(long, env = "ORBD_FLOW_LOG")]
     flow_log: bool,
-    /// Run orbs only in VMs (QEMU, Firecracker; the default): start only if a VM runtime
-    /// is usable. `false` lets this agent run Docker orbs, containers sharing the host's
-    /// kernel: when no VM runtime is usable, when its config has `runtime.docker`, or when
-    /// it was set up with them.
-    #[arg(
-        long,
-        env = "ORBD_VM_ONLY",
-        default_value_t = true,
-        action = clap::ArgAction::Set,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        value_parser = clap::builder::BoolishValueParser::new()
-    )]
-    vm_only: bool,
     /// Give orbs of types with `kvm` their `/dev/kvm` (nested virtualization in QEMU).
     /// Off by default: this agent then advertises no nested KVM, so the coordinator places
     /// no such orb here, and it refuses to start one itself (e.g. one created here
@@ -868,7 +849,6 @@ fn main() -> anyhow::Result<()> {
             s.coordinator_url = a.coordinator_url;
             s.overflow = a.overflow;
             s.pool = a.pool;
-            s.vm_only = a.vm_only;
             s.refuse_nested_kvm = !a.nested_kvm;
             s.allow_unfenced_egress = a.allow_unfenced_egress;
             s.checkpoint_max_age = orbd::config::agent::AgentSection::checkpoint_max_age_hours(
@@ -884,19 +864,6 @@ fn main() -> anyhow::Result<()> {
                 a.orb_disk_mib_s,
             )
             .map_err(anyhow::Error::msg)?;
-            // Only `true` turned it on (0.3.0 took `true` or `false`).
-            match a.allow_private_egress.as_deref() {
-                Some("true") => anyhow::bail!(
-                    "ORBD_ALLOW_PRIVATE_EGRESS was removed: list the private destinations VM \
-                     orbs need in ORBD_EGRESS_ALLOW"
-                ),
-                Some(v) => tracing::warn!(
-                    value = v,
-                    "ORBD_ALLOW_PRIVATE_EGRESS is ignored (removed): ORBD_EGRESS_ALLOW lists the \
-                     private destinations VM orbs may reach"
-                ),
-                None => {}
-            }
             s.egress =
                 orbd::config::agent::Egress::new(&a.egress_allow).map_err(anyhow::Error::msg)?;
             s.vmm_jail = a.vmm_jail;
@@ -966,16 +933,12 @@ mod tests {
         }
     }
 
-    /// Agents are VM-only and allow no nested KVM unless told otherwise; the bare flags
-    /// and boolean values still work. (Set in the environment, `ORBD_VM_ONLY` and
-    /// `ORBD_NESTED_KVM` would override these defaults: not set in tests.)
+    /// Agents allow no nested KVM unless told otherwise. (Set in the environment,
+    /// `ORBD_NESTED_KVM` would override the default: not set in tests.)
     #[test]
-    fn agent_defaults_are_vm_only_without_nested_kvm() {
-        let a = agent(&[]);
-        assert!(a.vm_only && !a.nested_kvm);
-        let a = agent(&["--vm-only=false", "--nested-kvm"]);
-        assert!(!a.vm_only && a.nested_kvm);
-        let a = agent(&["--vm-only", "--nested-kvm", "false"]);
-        assert!(a.vm_only && !a.nested_kvm);
+    fn agents_give_no_nested_kvm_by_default() {
+        assert!(!agent(&[]).nested_kvm);
+        assert!(agent(&["--nested-kvm"]).nested_kvm);
+        assert!(!agent(&["--nested-kvm", "false"]).nested_kvm);
     }
 }

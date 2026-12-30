@@ -150,7 +150,7 @@ mod tests {
         assert_eq!(restored(&c).unwrap(), Some(9), "noticed once");
         all_heard(&c).unwrap();
         assert_eq!(restored(&c).unwrap(), None);
-        // An older orbd ran in between: its starts are not known here.
+        // A start that is not recorded here.
         set(&c, "controller_epoch", 4_000).unwrap();
         bump(&mut c, 5_000).unwrap();
         assert!(!heard(&mut c, 3_500, 9).unwrap());

@@ -98,8 +98,7 @@ pub(super) async fn drain(sh: &Arc<Shared>) {
             matches!(
                 d.spec.template.pause_policy,
                 PausePolicy::MemoryPreserving { .. }
-            ) && executor::runtime_for(sh, d)
-                .is_some_and(|rt| rt.capabilities().memory_preserving_sleep)
+            ) && executor::runtime_for(sh, d).is_some()
         })
         .collect();
     // Sleeps held in RAM are lost with the agent's processes unless written too: one

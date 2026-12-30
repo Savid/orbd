@@ -83,6 +83,14 @@ pub struct Job {
     pub stderr: String,
 }
 
+/// An entry of `orb_types` on the fake runtime, with the lines `more`.
+pub fn fake_type(id: &str, vcpus: u32, memory_mib: u64, more: &str) -> String {
+    format!(
+        "  - id: {id}\n    fake: true\n    vcpus: {vcpus}\n    memory_mib: {memory_mib}\n    \
+         disk_gib: 4\n{more}"
+    )
+}
+
 impl Cluster {
     /// Writes configs for a coordinator and the given agents, each agent with room for
     /// `agent_orbs` orbs of the test offering.
@@ -92,7 +100,7 @@ impl Cluster {
             agent_orbs,
             "fake",
             // A roomy simulated filesystem, so tests do not depend on the host's.
-            "runtime:\n  fake:\n    memory_preserving_sleep: true\n    \
+            "runtime:\n  fake:\n    \
              disk: { free_gib: 1000, total_gib: 2000 }\n",
         )
     }
@@ -111,11 +119,13 @@ impl Cluster {
         } else {
             (format!("{runtime}-2vcpu-1gb"), 1024)
         };
-        // On arm64 hosts (Macs) QEMU orbs are arm64 orbs.
-        let arch = if runtime == "qemu" && cfg!(target_arch = "aarch64") {
-            "\n    arch: arm64"
-        } else {
-            ""
+        let runs_in = match runtime {
+            "fake" => "\n    fake: true",
+            "firecracker" => "",
+            // On arm64 hosts (Macs) QEMU orbs are arm64 orbs.
+            "qemu" if cfg!(target_arch = "aarch64") => "\n    arch: arm64",
+            "qemu" => "\n    kvm: true",
+            other => panic!("no orb type runs in {other}"),
         };
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -124,17 +134,19 @@ impl Cluster {
         write(
             &root.join("coordinator.yaml"),
             format!(
-                r#"public_url: https://localhost:{control_port}
+                r#"config_version: v2
+public_url: https://localhost:{control_port}
 extra_urls: [https://127.0.0.1:{control_port}]
 listen: 127.0.0.1:{control_port}
 state_dir: {root}/coordinator
 metrics_listen: 127.0.0.1:{metrics_port}
 heartbeat_interval_ms: 1000
 running_orb_disk_headroom_gib: 1
-offerings:
+orb_types:
   - id: {offering}
-    runtime: {runtime}
-    resources: {{ vcpus: 2, memory_mib: {memory_mib}, disk_gib: 4 }}{arch}
+    vcpus: 2
+    memory_mib: {memory_mib}
+    disk_gib: 4{runs_in}
 "#,
                 root = root.display(),
             ),
@@ -186,15 +198,23 @@ offerings:
         write(
             &path,
             format!(
-                "amp_cli: /nonexistent/amp\namp_cli_update_interval_secs: 0\n{yaml}\
-                 \x20 - id: fake-4vcpu-4gb\n    runtime: fake\n    \
-                 resources: {{ vcpus: 4, memory_mib: 4096, disk_gib: 4 }}\n{extra}\
-                 providers:\n  - id: homelab\n    token_file: {}\n    \
-                 orb_types: [{OFFERING}, fake-4vcpu-4gb]\n",
-                token.display()
+                "amp_cli: /nonexistent/amp\namp_cli_update_interval_secs: 0\n\
+                 provider: {{ token_file: {} }}\n{yaml}{}",
+                token.display(),
+                fake_type("fake-4vcpu-4gb", 4, 4096, extra),
             ),
         );
-        self.provider = Some("homelab".into());
+        self.provider = Some("provider".into());
+    }
+
+    /// The coordinator's configuration gets `sections` and has `orb_types` instead of its own
+    /// (before it starts).
+    pub fn set_orb_types(&self, sections: &str, orb_types: &[String]) {
+        let path = self.root().join("coordinator.yaml");
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        let (head, _) = yaml.split_once("orb_types:\n").unwrap();
+        let types = orb_types.concat();
+        write(&path, format!("{head}{sections}orb_types:\n{types}"));
     }
 
     /// Agents may be silent for 15 s, not 3, before their session ends: on a busy machine a

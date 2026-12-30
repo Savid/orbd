@@ -59,7 +59,7 @@ impl Db {
     }
 }
 
-/// Bump on any schema change; there is no upgrade path (greenfield).
+/// Bump on any schema change; a database of another version is refused.
 const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "CREATE TABLE meta (

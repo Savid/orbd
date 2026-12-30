@@ -4,8 +4,8 @@
 //! longer drives.
 
 use super::core::{
-    BACKEND_CALL_TIMEOUT, Msg, OperatorJob, Policy, WouldWake, demand, kept_shortfalls,
-    outside_pool, shortfalls, state_label, wake_demand, wake_room,
+    BACKEND_CALL_TIMEOUT, Msg, OperatorJob, Policy, WouldWake, outside_pool, shortfalls,
+    state_label, wake_demand,
 };
 use super::db::Db;
 use super::store::{self, CmdHistory, DeleteLeft};
@@ -22,7 +22,7 @@ use crate::model::{
 use orbd_proto::control::v1 as pb;
 use orbd_proto::control::v1::dispatch_event::Event;
 use orbd_proto::control::v1::orbs_server::Orbs;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -112,7 +112,6 @@ impl Orbs for OrbsService {
                 let all = self.given_up().await.map_err(internal)?;
                 all.into_iter().map(|(_, o)| o).collect()
             },
-            wake_rooms: self.wake_rooms(&snap, &records).await.map_err(internal)?,
             providers_down: {
                 let down = self.providers_down.lock();
                 let down = down.unwrap_or_else(|e| e.into_inner());
@@ -782,22 +781,6 @@ impl OrbsService {
                                 .into_iter()
                                 .map(|(code, msg)| blocker(code, msg)),
                         );
-                        if unstarted
-                            && wake_blockers.is_empty()
-                            && self.policy.keeps_wake_room(&cand.location, cand.overflow)
-                            && let Some(backend) = backend
-                        {
-                            let room = wake_room(&self.db, &**backend, &self.policy, cand, &used);
-                            let short = match room.await {
-                                Ok(room) => kept_shortfalls(cand, &used, need, room),
-                                Err(e) => {
-                                    tracing::warn!(error = %format!("{e:#}"), "room kept for wakes not read");
-                                    vec![]
-                                }
-                            };
-                            let keeps = "its agent keeps room to wake orbs asleep there";
-                            placed_anew = (!short.is_empty()).then(|| keeps.to_owned());
-                        }
                     }
                 }
             }
@@ -1012,73 +995,6 @@ impl OrbsService {
             });
         }
         out
-    }
-
-    /// The room agents keep from new orbs to wake their sleeping ones, and which take no
-    /// new orb for it, as placement decides it. Of the agents that can run an orb type of
-    /// their pool, and are not closed: those take none anyway.
-    async fn wake_rooms(
-        &self,
-        snap: &Snapshot,
-        orbs: &[OrbRecord],
-    ) -> anyhow::Result<Vec<pb::AgentWakeRoom>> {
-        let droppable = self.would_wake(orbs).await.droppable;
-        let mut offerings: Vec<&Offering> = self.offerings.values().collect();
-        offerings.sort_by_key(|o| {
-            let r = o.spec.resources;
-            (r.memory_bytes, r.vcpus, o.id.to_string())
-        });
-        // Each such agent, and the types it can run, smallest first.
-        let mut agents: BTreeMap<String, (PlacementCandidate, Vec<&Offering>)> = BTreeMap::new();
-        for o in offerings {
-            let Some(backend) = self.backends.get(&o.backend_id) else {
-                continue;
-            };
-            let req = PlacementRequest {
-                target: o.spec.target.clone(),
-                resources: o.spec.resources,
-                existing: None,
-                project_snapshot: None,
-            };
-            let cands = tokio::time::timeout(BACKEND_CALL_TIMEOUT, backend.candidates(req)).await;
-            for mut cand in cands.ok().and_then(Result::ok).unwrap_or_default() {
-                cand.gains(droppable.get(&cand.location).copied().unwrap_or_default());
-                if cand.pool.as_ref() == Some(&o.pool)
-                    && backend.closed(&cand.location).is_none()
-                    && cand.availability == Availability::Available
-                    && self.policy.keeps_wake_room(&cand.location, cand.overflow)
-                    && cand.capabilities.check(&o.spec).is_empty()
-                {
-                    let agent = agents.entry(cand.capacity_pool.clone());
-                    agent.or_insert((cand, Vec::new())).1.push(o);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        for (agent_id, (cand, types)) in agents {
-            let backend_id = cand.location.backend_id();
-            let key = (backend_id.to_string(), agent_id.clone());
-            let used = snap.pools.get(&key).copied().unwrap_or_default();
-            let backend = self.backends[backend_id].as_ref();
-            let kept = wake_room(&self.db, backend, &self.policy, &cand, &used).await?;
-            let lacks: Vec<(&Offering, Vec<(FailureCode, String)>)> = types
-                .into_iter()
-                .map(|o| (o, demand(&self.policy, &o.spec)))
-                .filter(|(_, need)| shortfalls(&cand, &used, *need).is_empty())
-                .map(|(o, need)| (o, kept_shortfalls(&cand, &used, need, kept)))
-                .collect();
-            let none = lacks.iter().all(|(_, short)| !short.is_empty());
-            let smallest = lacks.first().filter(|_| none).map(|(o, short)| {
-                let short: Vec<&str> = short.iter().map(|(_, s)| s.as_str()).collect();
-                format!("{}: {}", o.id, short.join(", "))
-            });
-            out.push(pb::AgentWakeRoom {
-                agent_id,
-                kept: Some(kept.into()),
-                takes_no_new_orbs: smallest.unwrap_or_default(),
-            });
-        }
-        Ok(out)
     }
 
     /// The orb's host as a placement candidate, or why it cannot take the orb now.

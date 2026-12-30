@@ -555,7 +555,7 @@ pub fn warn_unjailed(orb: OrbId, pid: i32) {
     let mut w = WARNED.lock().unwrap_or_else(|e| e.into_inner());
     if w.get_or_insert_with(HashSet::new).insert(orb) {
         metrics::counter!("orbd_vmm_unjailed_adopted_total").increment(1);
-        tracing::warn!(orb = %orb, pid, "adopted a VMM that runs unjailed (started with ORBD_VMM_JAIL=off, or by an older orbd); it is jailed from its next start");
+        tracing::warn!(orb = %orb, pid, "adopted a VMM that runs unjailed (started with ORBD_VMM_JAIL=off); it is jailed from its next start");
     }
 }
 

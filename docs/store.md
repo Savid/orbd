@@ -55,7 +55,8 @@ there, orbs of other hosts start from their disks.
 - Orbs with `/dev/kvm`, orbs on Macs, and orbs on Boat
 - Orbs that started on an agent with `-e ORBD_STORE=off`
 
-These are lost with their host. An orb that is stored and runs again loses what it did since.
+These are lost with their host. Until they are stored, they wake only there, and not while it is full. An
+orb that is stored and runs again loses what it did since.
 
 ## Choose http or https
 

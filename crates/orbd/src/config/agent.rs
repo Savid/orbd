@@ -173,10 +173,6 @@ pub struct AgentSection {
     pub vmm_jail: JailMode,
     /// Jailed VMMs run as `vmm_jail_uid_base + <index>` (`ORBD_VMM_JAIL_UID_BASE`).
     pub vmm_jail_uid_base: u32,
-    /// Never use the Docker runtime (`ORBD_VM_ONLY`, on by default): detection fails
-    /// unless a VM runtime is usable, and a configured or recorded Docker runtime is
-    /// refused.
-    pub vm_only: bool,
     /// Run no orb with `/dev/kvm` (unless `ORBD_NESTED_KVM=true`): advertise no nested
     /// KVM and refuse to start an orb whose type has `kvm`, whatever the coordinator sends.
     pub refuse_nested_kvm: bool,
@@ -323,7 +319,7 @@ impl std::str::FromStr for GuestNetwork {
 /// documentation and reserved IPv4 destinations are dropped for their traffic, except
 /// what `allow` names and the orbs' DNS servers (port 53). Cloud metadata endpoints,
 /// IPv6 and the agent itself stay blocked whatever this says, and the agent's own
-/// traffic is never affected. Docker orbs and macOS orbs (fenced by pf instead, see
+/// traffic is never affected. macOS orbs (fenced by pf instead, see
 /// `QemuRuntimeConfig::network_group`) are not filtered by orbd.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Egress {
@@ -615,8 +611,7 @@ impl OrbLimits {
 }
 
 impl Default for AgentSection {
-    /// [`AgentSection::new`]'s settings (VM-only, no nested KVM, VMMs jailed) with no
-    /// paths.
+    /// [`AgentSection::new`]'s settings (no nested KVM, VMMs jailed) with no paths.
     fn default() -> Self {
         Self {
             run_dir: PathBuf::new(),
@@ -647,7 +642,6 @@ impl AgentSection {
             foreign_memory: ForeignMemory::default(),
             vmm_jail: JailMode::On,
             vmm_jail_uid_base: DEFAULT_JAIL_UID_BASE,
-            vm_only: true,
             refuse_nested_kvm: true,
             allow_unfenced_egress: false,
             image_allow: ImageAllow::default(),
@@ -713,7 +707,6 @@ pub struct CapacityOverrides {
 #[serde(deny_unknown_fields)]
 pub struct RuntimesConfig {
     pub fake: Option<FakeRuntimeConfig>,
-    pub docker: Option<DockerRuntimeConfig>,
     pub qemu: Option<QemuRuntimeConfig>,
     pub firecracker: Option<FirecrackerRuntimeConfig>,
 }
@@ -864,9 +857,6 @@ fn default_kernel() -> PathBuf {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FakeRuntimeConfig {
-    /// Advertise memory-preserving sleep (to exercise that path).
-    #[serde(default)]
-    pub memory_preserving_sleep: bool,
     /// Report this filesystem instead of the state directory's real one, so tests do
     /// not depend on the host's free space.
     pub disk: Option<FakeDisk>,
@@ -883,7 +873,7 @@ pub struct FakeRuntimeConfig {
     /// default.
     #[serde(default)]
     pub restore_keeps_checkpoint: bool,
-    /// Do without the store, like Docker and QEMU. Off by default.
+    /// Do without the store, like QEMU. Off by default.
     #[serde(default)]
     pub no_store: bool,
     /// Fake hosts with the same name here can restore each other's memory checkpoints
@@ -897,34 +887,6 @@ pub struct FakeRuntimeConfig {
 pub struct FakeDisk {
     pub free_gib: u64,
     pub total_gib: u64,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DockerRuntimeConfig {
-    /// Docker API endpoint; defaults to the local socket.
-    pub docker_host: Option<String>,
-    /// DNS servers written into orbs (from `agent.dns_servers`).
-    #[serde(skip)]
-    pub dns_servers: Vec<String>,
-    /// Docker network for orb containers; defaults to Docker's bridge.
-    pub network: Option<String>,
-    /// Images pulled in the background at startup when missing, so the first spawn
-    /// does not fail with ImageNotReady while a multi-GB pull runs. Defaults to Amp's
-    /// orb image.
-    #[serde(default = "default_prewarm")]
-    pub prewarm_images: Vec<String>,
-}
-
-impl Default for DockerRuntimeConfig {
-    fn default() -> Self {
-        Self {
-            docker_host: None,
-            dns_servers: Vec::new(),
-            network: None,
-            prewarm_images: default_prewarm(),
-        }
-    }
 }
 
 impl AgentConfig {

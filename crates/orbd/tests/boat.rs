@@ -1,4 +1,4 @@
-//! Boat backend through real processes: a coordinator with `runtime: boat` against a
+//! Boat backend through real processes: a coordinator with `boat:` against a
 //! fake Boat API, jobs run through `orbd dispatch`.
 
 mod common;
@@ -524,26 +524,27 @@ fn handle(fake: &Mutex<FakeBoat>, mut conn: TcpStream) {
     }
 }
 
-/// A cluster with no agents whose only offering runs on the fake Boat at `url`.
-fn boat_cluster(url: &str) -> Cluster {
-    let mut c = Cluster::new(&[], 0);
+/// `boat:` at `url`, with room for `orbs` small orbs, in `pool`.
+fn boat_section(c: &Cluster, url: &str, orbs: u64, pool: &str) -> String {
     let key = c.root().join("boat-key");
     std::fs::write(&key, format!("{API_KEY}\n")).unwrap();
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let head = yaml.split("offerings:").next().unwrap();
-    std::fs::write(
-        &path,
-        format!(
-            "{head}boat:\n  api_key_file: {}\n  capacity: {{ vcpus: 4, memory_mib: 8192 }}\n  \
-             auto_stop_secs: 7200\n  api_url: {url}\n\
-             offerings:\n  - id: boat-2vcpu-4gb\n    runtime: boat\n    \
-             resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 51 }}\n",
-            key.display()
-        ),
+    format!(
+        "boat:\n  api_key_file: {}\n  capacity: {{ vcpus: {}, memory_mib: {} }}\n  \
+         auto_stop_secs: 7200\n  api_url: {url}\n  pool: {pool}\n",
+        key.display(),
+        2 * orbs,
+        4096 * orbs
     )
-    .unwrap();
-    c.offering = "boat-2vcpu-4gb".into();
+}
+
+const SMALL: &str = "boat-2vcpu-4gb";
+
+/// A cluster with no agents and an orb type that can run on the fake Boat at `url`.
+fn boat_cluster(url: &str) -> Cluster {
+    let mut c = Cluster::new(&[], 0);
+    let boat = boat_section(&c, url, 2, "default");
+    c.set_orb_types(&boat, &[fake_type(SMALL, 2, 4096, "")]);
+    c.offering = SMALL.into();
     c
 }
 
@@ -618,31 +619,16 @@ fn boat_orb_lifecycle() {
     assert!(!c.logs().contains(TOKEN), "orb token in a log");
 }
 
-/// An agent with room for one orb, and the offering spills to Boat: the second new orb
+/// An agent with room for one orb, and Boat in its pool: the second new orb
 /// goes to Boat, and wakes there again after a pause even once the agent has room.
 #[test]
 fn new_orbs_spill_to_boat_only_when_the_agents_are_full() {
     let (fake, url) = FakeBoat::start();
-    let mut c = Cluster::new(&["agent-a"], 1);
-    let key = c.root().join("boat-key");
-    std::fs::write(&key, format!("{API_KEY}\n")).unwrap();
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
+    // By their memory.
+    let mut c = Cluster::new(&["agent-a"], 2);
+    let boat = boat_section(&c, &url, 2, "default");
     let offering = c.offering.clone();
-    let head = yaml.split("offerings:").next().unwrap();
-    std::fs::write(
-        &path,
-        format!(
-            "{head}boat:\n  api_key_file: {}\n  capacity: {{ vcpus: 4, memory_mib: 8192 }}\n  \
-             auto_stop_secs: 7200\n  api_url: {url}\n\
-             offerings:\n  - id: {offering}\n    runtime: fake\n    \
-             resources: {{ vcpus: 2, memory_mib: 2048, disk_gib: 4 }}\n    \
-             spill_to: [boat-2vcpu-4gb]\n  - id: boat-2vcpu-4gb\n    runtime: boat\n    \
-             resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 51 }}\n",
-            key.display()
-        ),
-    )
-    .unwrap();
+    c.set_orb_types(&boat, &[fake_type(&offering, 2, 4096, "")]);
     c.start_all();
 
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "first spawn");
@@ -708,31 +694,24 @@ fn a_store_changes_nothing_for_boat_orbs() {
     let store = rt.block_on(s3::S3::start());
     let (fake, url) = FakeBoat::start();
     let mut c = Cluster::new(&["agent-a"], 4);
-    let (key, secret) = (c.root().join("boat-key"), c.root().join("s3-secret"));
-    std::fs::write(&key, format!("{API_KEY}\n")).unwrap();
+    let secret = c.root().join("s3-secret");
     std::fs::write(&secret, "secret").unwrap();
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(
-        &path,
-        format!(
-            "{}\n  - id: boat-2vcpu-4gb\n    runtime: boat\n    \
-             resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 51 }}\n\
-             boat:\n  api_key_file: {}\n  capacity: {{ vcpus: 4, memory_mib: 8192 }}\n  \
-             auto_stop_secs: 7200\n  api_url: {url}\n\
-             backup:\n  endpoint: {}\n  bucket: bucket\n  region: us-east-1\n  \
-             access_key_id: id\n  secret_access_key_file: {}\n  after_secs: 1\n",
-            yaml.trim_end(),
-            key.display(),
-            store.url,
-            secret.display(),
-        ),
-    )
-    .unwrap();
+    let sections = format!(
+        "{}backup:\n  endpoint: {}\n  bucket: bucket\n  region: us-east-1\n  \
+         access_key_id: id\n  secret_access_key_file: {}\n  after_secs: 1\n",
+        boat_section(&c, &url, 2, "cloud"),
+        store.url,
+        secret.display(),
+    );
+    let types = [
+        fake_type(&c.offering, 2, 2048, ""),
+        fake_type(SMALL, 2, 4096, "    pool: cloud\n"),
+    ];
+    c.set_orb_types(&sections, &types);
     c.start_all();
     assert_ok(&c.admin(&["orb", "backups", "--use-bucket"]), "begin");
     // One on the agent, which is backed up after the other could have been.
-    let own = std::mem::replace(&mut c.offering, "boat-2vcpu-4gb".into());
+    let own = std::mem::replace(&mut c.offering, SMALL.into());
     assert_ok(&c.dispatch("spawn", "amp-boat-1", &[]), "spawn on Boat");
     assert_ok(&c.dispatch("pause", "amp-boat-1", &[]), "pause on Boat");
     c.offering = own;
@@ -817,46 +796,38 @@ fn a_store_changes_nothing_for_boat_orbs() {
     assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
 }
 
-/// Agent "agent-a" and Boat, whose sizes `small` and `default` new orbs prefer; they spill
-/// to the agent. Not started.
-fn boat_first(url: &str) -> (Cluster, String) {
+/// Orb types `small` and `big` for agent "agent-a" and then Boat. Only the coordinator runs, so
+/// that new orbs go to Boat until [`agent_joins`].
+fn boat_before_the_agent(url: &str) -> Cluster {
     let mut c = Cluster::new(&["agent-a"], 8);
-    let key = c.root().join("boat-key");
-    std::fs::write(&key, format!("{API_KEY}\n")).unwrap();
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let on_agent = c.offering.clone();
-    let head = yaml.split("offerings:").next().unwrap();
-    std::fs::write(
-        &path,
-        format!(
-            "{head}boat:\n  api_key_file: {}\n  capacity: {{ vcpus: 32, memory_mib: 65536 }}\n  \
-             auto_stop_secs: 7200\n  api_url: {url}\n\
-             offerings:\n  - id: boat-small\n    runtime: boat\n    \
-             resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 51 }}\n    \
-             spill_to: [{on_agent}]\n  - id: boat-default\n    runtime: boat\n    \
-             resources: {{ vcpus: 4, memory_mib: 8192, disk_gib: 51 }}\n    \
-             spill_to: [agent-big]\n  - id: agent-big\n    runtime: fake\n    \
-             resources: {{ vcpus: 4, memory_mib: 8192, disk_gib: 4 }}\n  - id: {on_agent}\n    runtime: fake\n    \
-             resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 4 }}\n",
-            key.display()
-        ),
-    )
-    .unwrap();
-    c.offering = "boat-small".into();
-    (c, on_agent)
+    let boat = boat_section(&c, url, 16, "default");
+    let types = [
+        fake_type("small", 2, 4096, ""),
+        fake_type("big", 4, 8192, ""),
+    ];
+    c.set_orb_types(&boat, &types);
+    c.offering = "small".into();
+    c.start_coordinator("");
+    c
 }
+
+fn agent_joins(c: &mut Cluster) {
+    c.start_agent("agent-a", "");
+    c.wait_connected(1);
+}
+
+/// For a spawn that finds no place.
+const SOON: [(&str, &str); 1] = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
 
 fn output(j: &Job) -> String {
     format!("{}{}", j.stdout, j.stderr)
 }
 
-/// Boat refuses a start: the orb that hit it fails with `says`, the next new orb goes to
-/// the agent without trying Boat, and a retry of the first asks Boat again.
+/// Boat refuses a start: the orb that hit it fails with `says`, Boat is not asked for the next
+/// new one, which an agent then takes, and a retry of the first asks Boat again.
 fn new_orbs_avoid_boat_after(status: u16, code: &'static str, says: &str) {
     let (fake, url) = FakeBoat::start();
-    let (mut c, _) = boat_first(&url);
-    c.start_all();
+    let mut c = boat_before_the_agent(&url);
     fake.lock().unwrap().refuse_starts = Some((status, code));
 
     let first = c.dispatch("spawn", "amp-1", &[]);
@@ -867,12 +838,13 @@ fn new_orbs_avoid_boat_after(status: u16, code: &'static str, says: &str) {
         "the failure does not say {says:?}:\n{out}"
     );
     assert_eq!(fake.lock().unwrap().creates(), 1);
-    assert!(c.fake_orbs("agent-a").is_empty());
 
-    let second = c.dispatch("spawn", "amp-2", &[]);
-    assert_ok(&second, "a new orb while Boat refuses starts");
-    assert_eq!(c.fake_orbs("agent-a").len(), 1, "it did not spill");
+    let second = c.dispatch("spawn", "amp-2", &SOON);
+    assert_ne!(second.code, 0, "{}", output(&second));
     assert_eq!(fake.lock().unwrap().creates(), 1, "it tried Boat again");
+    agent_joins(&mut c);
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "on the agent");
+    assert_eq!(c.fake_orbs("agent-a").len(), 1);
 
     let retry = c.dispatch("spawn", "amp-1", &[]);
     assert_ne!(retry.code, 0);
@@ -913,27 +885,23 @@ fn new_orbs_avoid_boat_while_the_wallet_is_empty() {
 #[test]
 fn new_orbs_avoid_a_boat_size_that_the_plan_lacks() {
     let (fake, url) = FakeBoat::start();
-    let (mut c, _) = boat_first(&url);
-    c.start_all();
+    let mut c = boat_before_the_agent(&url);
     {
         let mut f = fake.lock().unwrap();
         f.refuse_starts = Some((403, "trial_machine_class_not_allowed"));
         f.refuse_size = Some("default");
     }
-    c.offering = "boat-default".into();
+    c.offering = "big".into();
     let first = c.dispatch("spawn", "amp-1", &[]);
     assert_ne!(first.code, 0);
     let out = output(&first);
     assert!(out.contains("does not include default sandboxes"), "{out}");
-    assert_ok(
-        &c.dispatch("spawn", "amp-2", &[]),
-        "another orb of that size",
-    );
-    assert_eq!(c.fake_orbs("agent-a").len(), 1);
+    let second = c.dispatch("spawn", "amp-2", &SOON);
+    assert_ne!(second.code, 0, "{}", output(&second));
+    assert_eq!(fake.lock().unwrap().creates(), 1, "it tried Boat again");
 
-    c.offering = "boat-small".into();
+    c.offering = "small".into();
     assert_ok(&c.dispatch("spawn", "amp-3", &[]), "a small orb");
-    assert_eq!(c.fake_orbs("agent-a").len(), 1);
     assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
 }
 
@@ -942,18 +910,17 @@ fn new_orbs_avoid_a_boat_size_that_the_plan_lacks() {
 fn new_orbs_avoid_boat_while(broken: fn(&mut FakeBoat, bool), says: &str) {
     let (fake, url) = FakeBoat::start();
     broken(&mut fake.lock().unwrap(), true);
-    let (mut c, _) = boat_first(&url);
-    c.start_all();
+    let c = boat_before_the_agent(&url);
     wait_until(Duration::from_secs(20), says, || c.logs().contains(says));
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "a new orb without Boat");
-    assert_eq!(c.fake_orbs("agent-a").len(), 1, "it did not spill");
+    let job = c.dispatch("spawn", "amp-1", &SOON);
+    assert_ne!(job.code, 0, "{}", output(&job));
+    assert_eq!(fake.lock().unwrap().creates(), 0, "it tried Boat");
 
     broken(&mut fake.lock().unwrap(), false);
     wait_until(Duration::from_secs(40), "Boat's return", || {
         c.logs().contains("Boat's API answers again")
     });
     assert_ok(&c.dispatch("spawn", "amp-2", &[]), "a new orb on Boat");
-    assert_eq!(c.fake_orbs("agent-a").len(), 1);
     assert_eq!(fake.lock().unwrap().sandboxes.len(), 1);
 }
 
@@ -1348,10 +1315,10 @@ fn a_woken_orb_is_not_stopped_for_an_old_pause() {
 #[test]
 fn an_unstarted_orb_leaves_boat_also_after_a_pause() {
     let (fake, url) = FakeBoat::start();
-    let (mut c, _) = boat_first(&url);
-    c.start_all();
+    let mut c = boat_before_the_agent(&url);
     fake.lock().unwrap().refuse_starts = Some((402, "billing_required"));
     assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
+    agent_joins(&mut c);
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     for _ in 0..2 {
         assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
@@ -1365,24 +1332,11 @@ fn an_unstarted_orb_leaves_boat_also_after_a_pause() {
 #[test]
 fn an_unstarted_orb_follows_its_type_off_boat() {
     let (fake, url) = FakeBoat::start();
-    let (mut c, on_agent) = boat_first(&url);
-    c.start_all();
+    let mut c = boat_before_the_agent(&url);
     fake.lock().unwrap().refuse_starts = Some((429, "rate_limited"));
     assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
-
-    c.kill_coordinator();
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let on_boat = "id: boat-small\n    runtime: boat\n";
-    assert!(yaml.contains(on_boat));
-    let yaml = yaml
-        .replace(
-            on_boat,
-            "id: boat-small\n    runtime: fake\n    pool: spot\n",
-        )
-        .replace(&format!("    spill_to: [{on_agent}]\n"), "");
-    std::fs::write(&path, yaml).unwrap();
-    c.start_coordinator("");
+    agent_joins(&mut c);
+    change_config(&mut c, "id: small\n", "id: small\n    pool: spot\n");
     c.wait_connected(1);
     let refused = c.dispatch("spawn", "amp-1", &[]);
     assert_ne!(refused.code, 0);
@@ -1425,7 +1379,9 @@ fn a_command_goes_on_without_what_it_can_spare() {
 #[test]
 fn boat_that_cannot_start_stops_nothing_else() {
     let (fake, url) = FakeBoat::start();
-    let (mut c, _) = boat_first(&url);
+    let mut c = Cluster::new(&["agent-a"], 8);
+    let boat = boat_section(&c, &url, 2, "default");
+    c.set_orb_types(&boat, &[fake_type(&c.offering, 2, 4096, "")]);
     let dir = c.root().join("coordinator");
     std::fs::create_dir_all(&dir).unwrap();
     let db = rusqlite::Connection::open(dir.join("boat.sqlite")).unwrap();
@@ -1472,25 +1428,13 @@ fn a_sandbox_that_boat_stopped_gives_its_capacity_back() {
 #[test]
 fn a_missing_boat_section_is_reported() {
     let (fake, url) = FakeBoat::start();
-    let (mut c, on_agent) = boat_first(&url);
-    c.start_all();
+    let mut c = boat_before_the_agent(&url);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn on Boat");
     let status = c.admin(&["status", "--json"]);
     assert!(!status.stdout.contains("backend_not_configured"));
 
     let path = c.root().join("coordinator.yaml");
-    let with = std::fs::read_to_string(&path).unwrap();
-    let head = with.split("boat:").next().unwrap();
-    std::fs::write(
-        &path,
-        format!(
-            "{head}offerings:\n  - id: {on_agent}\n    runtime: fake\n    \
-             resources: {{ vcpus: 2, memory_mib: 4096, disk_gib: 4 }}\n"
-        ),
-    )
-    .unwrap();
-    c.kill_coordinator();
-    c.start_coordinator("");
+    let with = remove_boat(&mut c);
     assert!(
         c.logs()
             .contains("1 orbs live on boat, which is not configured")
@@ -1538,31 +1482,17 @@ fn problem<'a>(status: &'a Value, kind: &str) -> Option<&'a Value> {
     all.iter().find(|p| p["kind"] == kind)
 }
 
-/// A v2 file whose orb types `on` and `off` differ only in their pool, with Boat in the pool
-/// `cloud`, where no agent is.
+/// Orb types `on` and `off` that differ only in their pool, with Boat in the pool `cloud`,
+/// where no agent is.
 fn cloud(url: &str) -> Cluster {
     let mut c = Cluster::new(&[], 0);
-    let (key, token) = (c.root().join("boat-key"), c.root().join("token"));
-    std::fs::write(&key, format!("{API_KEY}\n")).unwrap();
-    std::fs::write(&token, "aop_test\n").unwrap();
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    let head = yaml.split("offerings:").next().unwrap();
-    std::fs::write(
-        &path,
-        format!(
-            "config_version: v2\namp_cli: /nonexistent/amp\namp_cli_update_interval_secs: 0\n\
-             {head}boat:\n  api_key_file: {}\n  capacity: {{ vcpus: 4, memory_mib: 8192 }}\n  \
-             auto_stop_secs: 7200\n  api_url: {url}\n  pool: cloud\n\
-             provider: {{ token_file: {} }}\norb_types:\n  \
-             - {{ id: on, vcpus: 2, memory_mib: 4096, disk_gib: 20, pool: cloud }}\n  \
-             - {{ id: off, vcpus: 2, memory_mib: 4096, disk_gib: 20 }}\n  \
-             - {{ id: nested, vcpus: 2, memory_mib: 4096, disk_gib: 20, pool: cloud, kvm: true }}\n",
-            key.display(),
-            token.display()
-        ),
-    )
-    .unwrap();
+    let on = fake_type("on", 2, 4096, "    pool: cloud\n");
+    let types = [
+        on.clone(),
+        fake_type("off", 2, 4096, ""),
+        on.replace("id: on", "id: nested").replace("fake", "kvm"),
+    ];
+    c.set_orb_types(&boat_section(&c, url, 2, "cloud"), &types);
     c.offering = "on".into();
     c
 }
@@ -1602,8 +1532,8 @@ fn boat_takes_the_orbs_of_its_pool_until_it_is_retired() {
 
     change_config(
         &mut c,
-        "  pool: cloud\nprovider",
-        "  pool: retired\nprovider",
+        "  pool: cloud\norb_types",
+        "  pool: retired\norb_types",
     );
     c.offering = "on".into();
     let new = c.dispatch("spawn", "amp-4", &[]);
@@ -1630,7 +1560,7 @@ const DROP: [&str; 4] = ["orb", "delete", "--drop-given-up", "amp-1"];
 fn remove_boat(c: &mut Cluster) -> String {
     let yaml = std::fs::read_to_string(c.root().join("coordinator.yaml")).unwrap();
     let from = yaml.find("boat:\n").unwrap();
-    let boat = yaml[from..yaml.find("provider:").unwrap()].to_owned();
+    let boat = yaml[from..yaml.find("orb_types:").unwrap()].to_owned();
     change_config(c, &boat, "");
     yaml
 }
@@ -2036,51 +1966,28 @@ fn a_given_up_orb_does_not_start() {
 #[test]
 fn closing_an_agent_says_that_new_orbs_go_to_boat() {
     let (_fake, url) = FakeBoat::start();
-    let (mut c, on_agent) = boat_first(&url);
-    c.start_all();
-    c.wait_connected(1);
+    let mut c = boat_before_the_agent(&url);
+    agent_joins(&mut c);
     let closed = c.admin(&["agent", "close", "agent-a"]);
     assert_ok(&closed, "close");
     let says = "go to Boat now, if it takes them (`orbd status` says so), and it bills for them";
     assert!(closed.stdout.contains(says), "{}", closed.stdout);
-    assert!(closed.stdout.contains(&on_agent), "{}", closed.stdout);
+    assert!(closed.stdout.contains("small"), "{}", closed.stdout);
 }
 
 /// An orb that never started follows its type out of Boat's pool, and in again.
 #[test]
 fn an_unstarted_orb_leaves_boat_with_its_type() {
     let (fake, url) = FakeBoat::start();
-    let (mut c, _) = boat_first(&url);
-    c.start_all();
+    let mut c = boat_before_the_agent(&url);
     fake.lock().unwrap().refuse_starts = Some((429, "rate_limited"));
     assert_ne!(c.dispatch("spawn", "amp-1", &[]).code, 0);
     assert_eq!(fake.lock().unwrap().creates(), 1);
 
     // Boat leaves the pool: the type's other place, on the agent, takes the orb.
-    change_config(
-        &mut c,
-        "  auto_stop_secs: 7200\n",
-        "  auto_stop_secs: 7200\n  pool: retired\n",
-    );
-    c.wait_connected(1);
+    change_config(&mut c, "  pool: default\n", "  pool: retired\n");
+    agent_joins(&mut c);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1 in its pool");
     assert!(c.fake_orb("agent-a", "amp-1").running);
     assert_eq!(fake.lock().unwrap().creates(), 1, "Boat was asked again");
-}
-
-/// `wake_room_orbs` is for agents: Boat's room is only a quota, and its new orbs may use
-/// all of it.
-#[test]
-fn boat_keeps_no_room_for_wakes_from_new_orbs() {
-    let (_fake, url) = FakeBoat::start();
-    let mut c = boat_cluster(&url);
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("wake_room_orbs: 1\n{yaml}")).unwrap();
-    c.start_coordinator("");
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "amp-1 sleeps");
-    for orb in ["amp-2", "amp-3"] {
-        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
-    }
 }

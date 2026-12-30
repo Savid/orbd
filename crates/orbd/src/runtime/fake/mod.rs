@@ -45,7 +45,6 @@ pub struct FakeCounters {
     pub deletes: u64,
     pub clones: u64,
     /// Woken without a bootstrap.
-    #[serde(default)]
     pub resyncs: u64,
 }
 
@@ -67,14 +66,11 @@ pub struct FakeOrbState {
     /// Checkpoint generations consumed (restored from, or invalidated by a cold boot).
     pub consumed: Vec<u64>,
     /// When each checkpoint generation was saved (unix ms), as a VM's manifest records.
-    #[serde(default)]
     pub checkpoint_saved_unix_ms: std::collections::BTreeMap<u64, u64>,
     /// Checkpoint generations saved without the guest syncing its disk first (as when a
     /// VM's guest does not answer PrepareSleep); tests set it.
-    #[serde(default)]
     pub checkpoints_unsynced: Vec<u64>,
     /// What each checkpoint generation would take on disk: the orb's memory size.
-    #[serde(default)]
     pub checkpoint_bytes: std::collections::BTreeMap<u64, u64>,
     /// Project snapshot keys cloned from this orb.
     pub snapshots: Vec<String>,
@@ -139,7 +135,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 pub struct FakeRuntime {
     state_dir: PathBuf,
-    memory_preserving: bool,
     arch: crate::model::Arch,
     egress_policy: bool,
     restore_keeps_checkpoint: bool,
@@ -154,7 +149,6 @@ impl FakeRuntime {
         let _ = std::fs::create_dir_all(fake_dir(&state_dir));
         Self {
             state_dir,
-            memory_preserving: config.memory_preserving_sleep,
             arch: config.arch,
             egress_policy: config.egress_policy,
             restore_keeps_checkpoint: config.restore_keeps_checkpoint,
@@ -244,7 +238,6 @@ impl Runtime for FakeRuntime {
         RuntimeCapabilities {
             kind: RuntimeKind::Fake,
             version: "fake-1".into(),
-            memory_preserving_sleep: self.memory_preserving,
             nested_kvm: true,
             nested_state_qualified: false,
             project_snapshots: true,
@@ -349,9 +342,6 @@ impl Runtime for FakeRuntime {
         fail::fail_point!("fake::checkpoint_and_stop", |a| Err(
             RuntimeError::CheckpointFailed(injected(a))
         ));
-        if !self.memory_preserving {
-            return Err(RuntimeError::Unsupported("memory-preserving sleep".into()));
-        }
         let memory = memory_of(orb.id, checkpoint_generation);
         std::fs::write(memory_file(&self.state_dir, orb.id), memory)
             .map_err(|e| RuntimeError::Other(e.to_string()))?;

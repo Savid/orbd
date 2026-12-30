@@ -148,22 +148,6 @@ pub(crate) fn recipe_bases(json: &[u8]) -> Option<Vec<String>> {
     Some(Vec::new())
 }
 
-/// Where an orb's disk came from, by its `vm.json`; None if `json` is not a recipe of
-/// this runtime.
-pub(crate) fn recipe_origin(json: &[u8]) -> Option<super::vm::DiskOrigin> {
-    let r = serde_json::from_slice::<VmRecipe>(json).ok()?;
-    Some(super::vm::DiskOrigin {
-        project: match r.source {
-            DiskSource::ProjectSnapshot { key } => Some(key.0),
-            DiskSource::Image { .. } => None,
-        },
-        size: super::vm::OrbSize {
-            vcpus: r.vcpus,
-            memory_bytes: r.memory_bytes,
-        },
-    })
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 enum DiskSource {
@@ -271,10 +255,6 @@ pub struct FirecrackerRuntime {
     /// Builds each VMM's jail; None with `ORBD_VMM_JAIL=off` (or a non-root agent).
     jail: Option<Jailer>,
     locks: OrbLocks,
-    /// The Firecracker binary takes `discard` on drives (1.17 and later).
-    discard: bool,
-    /// Its drives' limits are safe to use (1.19 and later).
-    limits_disk: bool,
     /// Sleeps held in RAM (see [`hold`]), as their records say.
     held: std::sync::Mutex<std::collections::HashMap<OrbId, hold::Held>>,
     save_rate: super::vm::SaveRate,
@@ -359,14 +339,6 @@ impl FirecrackerRuntime {
         )
         .map_err(|e| other("network", &e))?;
         let cpu = CpuIdentity::host();
-        let discard = discard_supported(&firecracker.version);
-        if !discard {
-            tracing::warn!(firecracker = %firecracker.version, "this Firecracker predates drive discard (1.17): space guests free is not returned to the host");
-        }
-        let limits_disk = disk_limit_supported(&firecracker.version);
-        if !limits_disk && config.limits.disk_mib_s.is_some() {
-            tracing::warn!(firecracker = %firecracker.version, "ORBD_ORB_DISK_MIB_S has no effect on Firecracker orbs: before 1.19 a limited disk can hang");
-        }
         tracing::info!(firecracker = %firecracker.version, cpu = %cpu.model, jailed = jail.is_some(), "firecracker runtime ready");
         Ok(Self {
             config,
@@ -377,8 +349,6 @@ impl FirecrackerRuntime {
             cpu,
             jail,
             locks: OrbLocks::default(),
-            discard,
-            limits_disk,
             held: Default::default(),
             save_rate: Default::default(),
         })
@@ -841,9 +811,8 @@ impl FirecrackerRuntime {
                     is_root_device: true,
                     is_read_only: false,
                     // Space the guest frees (fstrim before every sleep) goes back to
-                    // the host. Only a boot configures drives: a restore keeps the
-                    // device its checkpoint was saved with, discard or not.
-                    discard: self.discard.then_some(true),
+                    // the host.
+                    discard: true,
                 },
                 t,
             )
@@ -880,8 +849,8 @@ impl FirecrackerRuntime {
             .await?;
             api.action("InstanceStart", t).await?;
             match self.config.limits.disk_bytes_per_sec() {
-                Some(limit) if self.limits_disk => api.limit_drive("rootfs", Some(limit), t).await,
-                _ => Ok(()),
+                Some(limit) => api.limit_drive("rootfs", Some(limit), t).await,
+                None => Ok(()),
             }
         };
         bounded(ctx, steps).await?.map_err(api_err)
@@ -1072,50 +1041,10 @@ impl FirecrackerRuntime {
 
     // --- save -------------------------------------------------------------------
 
-    /// Pauses the vCPUs with no guest I/O instruction left half done.
-    ///
-    /// Firecracker before 1.19 (firecracker#6254) can acknowledge a pause from a vCPU that
-    /// handled an MMIO or port I/O exit but did not re-enter KVM to finish the
-    /// instruction. The image has 1.19, where the first pause always does; agents outside
-    /// it may run an older one. A snapshot taken then runs that instruction again
-    /// on restore: a written console byte repeats, and a repeated read of the UART's
-    /// interrupt register loses the transmit interrupt the first read consumed, so the
-    /// guest's serial console never prints again. Firecracker logs each such vCPU;
-    /// resuming finishes the instruction, so pause again, after letting the guest's
-    /// burst of I/O (usually console output) go on for a moment, until none is caught.
     async fn pause(&self, orb: OrbId, ctx: &OpContext) -> Result<(), RuntimeError> {
-        // Firecracker logs the line at most 10 times in a burst; 5 attempts of 2 vCPUs fit.
-        const ATTEMPTS: usize = 5;
-        const RETRY_AFTER: Duration = Duration::from_millis(50);
-        const CAUGHT: &str = "Requested a vCPU run with immediate_exit enabled";
-        let log = self.orb_paths(orb).vmm_log;
-        let caught = || {
-            std::fs::read_to_string(&log)
-                .unwrap_or_default()
-                .matches(CAUGHT)
-                .count()
-        };
-        let api = self.api(orb);
-        let mut attempt = 1;
-        loop {
-            let before = caught();
-            bounded(ctx, api.set_state("Paused", API_TIMEOUT))
-                .await?
-                .map_err(api_err)?;
-            if caught() == before {
-                return Ok(());
-            }
-            if attempt == ATTEMPTS {
-                tracing::warn!(orb = %orb, "a vCPU paused mid-I/O {ATTEMPTS} times; saving anyway");
-                return Ok(());
-            }
-            tracing::info!(orb = %orb, attempt, "a vCPU paused mid-I/O; resuming to finish it");
-            bounded(ctx, api.set_state("Resumed", API_TIMEOUT))
-                .await?
-                .map_err(api_err)?;
-            bounded(ctx, tokio::time::sleep(RETRY_AFTER)).await?;
-            attempt += 1;
-        }
+        let paused = self.api(orb);
+        let paused = paused.set_state("Paused", API_TIMEOUT);
+        bounded(ctx, paused).await?.map_err(api_err)
     }
 
     /// pause (unless `held_since`: a held sleep, paused then and dated then) → snapshot into a fresh `<gen>.tmp` → disk
@@ -1442,12 +1371,10 @@ impl FirecrackerRuntime {
             return Err(e);
         }
         // The checkpoint has the limit its VM was saved with: the agent's may differ now.
-        if self.limits_disk {
-            let limit = self.config.limits.disk_bytes_per_sec();
-            if let Err(e) = api.limit_drive("rootfs", limit, API_TIMEOUT).await {
-                self.kill(orb.id, &proc).await?;
-                return Err(api_err(e));
-            }
+        let limit = self.config.limits.disk_bytes_per_sec();
+        if let Err(e) = api.limit_drive("rootfs", limit, API_TIMEOUT).await {
+            self.kill(orb.id, &proc).await?;
+            return Err(api_err(e));
         }
         crate::crash_point!("firecracker::restore::after_load");
         // From here the restored guest may run and write its disk: the checkpoint must
@@ -1502,7 +1429,6 @@ impl Runtime for FirecrackerRuntime {
         RuntimeCapabilities {
             kind: RuntimeKind::Firecracker,
             version: self.firecracker.version.clone(),
-            memory_preserving_sleep: true,
             nested_kvm: false,
             nested_state_qualified: false,
             project_snapshots: true,
@@ -1983,8 +1909,8 @@ impl Runtime for FirecrackerRuntime {
     }
 }
 
-/// `firecracker --version`'s first line, e.g. `Firecracker v1.19.0`.
-fn version(path: &Path) -> Result<String, String> {
+/// `firecracker --version`'s first line, e.g. `Firecracker v1.19.0`, if orbd can use it.
+pub(crate) fn version(path: &Path) -> Result<String, String> {
     let out = std::process::Command::new(path)
         .arg("--version")
         .output()
@@ -2001,25 +1927,13 @@ fn version(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
-    Ok(line)
-}
-
-/// Whether `firecracker --version` (`Firecracker v1.17.0`) takes `discard` on drives:
-/// 1.17 and later. Older ones refuse a drive with a field they do not know.
-fn discard_supported(version: &str) -> bool {
-    major_minor(version) >= (1, 17)
-}
-
-/// Whether limiting a drive is safe: 1.19 and later. Before (firecracker#6211), a request
-/// just over the limit could stop the drive for good.
-fn disk_limit_supported(version: &str) -> bool {
-    major_minor(version) >= (1, 19)
-}
-
-fn major_minor(version: &str) -> (u64, u64) {
-    let v = version.trim_start_matches("Firecracker v");
-    let mut parts = v.split(['.', '-']).map(|p| p.parse::<u64>().unwrap_or(0));
-    (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+    // Before 1.19 a limited drive could stop for good, and a pause leave a vCPU mid-I/O.
+    let mut parts = line["Firecracker v".len()..].split(['.', '-']);
+    let mut part = || parts.next().and_then(|p| p.parse::<u64>().ok());
+    match (part(), part()) >= (Some(1), Some(19)) {
+        true => Ok(line),
+        false => Err(format!("{line}: orbd needs 1.19 or later")),
+    }
 }
 
 fn api_err(e: api::ApiError) -> RuntimeError {
@@ -2077,6 +1991,19 @@ fn throttle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What orbd 0.6.0 wrote of an orb asleep is read, and written, as it is: such orbs still
+    /// wake with their programs.
+    #[test]
+    fn orbs_asleep_since_older_builds_are_read() {
+        fn same<T: Serialize + serde::de::DeserializeOwned>(json: &str) {
+            let read: T = serde_json::from_str(json).unwrap();
+            let wrote: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_value(read).unwrap(), wrote);
+        }
+        same::<VmRecipe>(include_str!("testdata/vm.json"));
+        same::<CheckpointManifest>(include_str!("testdata/manifest.json"));
+    }
 
     fn manifest(guest_boot_id: Option<String>) -> CheckpointManifest {
         CheckpointManifest {

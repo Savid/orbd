@@ -250,18 +250,11 @@ impl FirecrackerRuntime {
     }
 
     /// Gives a held VM the agent's disk limit, which may have changed since it started if
-    /// its VMM outlived an agent. That VMM may be an older Firecracker than the agent's.
-    /// Without the limit the orb still wakes.
+    /// its VMM outlived an agent. Without the limit the orb still wakes.
     async fn limit_held(&self, orb: OrbId, api: &super::api::Api) {
-        let limited = match api.info(super::API_TIMEOUT).await {
-            Ok(i) if !super::disk_limit_supported(&i.vmm_version) => return,
-            Ok(_) => {
-                let limit = self.config.limits.disk_bytes_per_sec();
-                api.limit_drive("rootfs", limit, super::API_TIMEOUT).await
-            }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = limited {
+        let limit = self.config.limits.disk_bytes_per_sec();
+        let limited = api.limit_drive("rootfs", limit, super::API_TIMEOUT);
+        if let Err(e) = limited.await {
             tracing::warn!(%orb, error = %e, "cannot set the disk limit of an orb waking from RAM");
         }
     }

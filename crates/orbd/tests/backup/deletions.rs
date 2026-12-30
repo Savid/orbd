@@ -279,7 +279,7 @@ fn an_old_database_clears_nothing() {
     store_open(&c);
     let j = (said(&j), c.dispatch("spawn", "amp-1", &[]));
     assert_ok(&j.1, &j.0);
-    assert!(said(&j.1).contains("restoring from memory checkpoint"));
+    assert!(said(&j.1).contains("the orb woke from memory, with its programs"));
 }
 
 /// Nobody has the orb after the coordinator was lost, and an operator said that all hosts are

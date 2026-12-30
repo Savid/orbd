@@ -36,9 +36,6 @@ orb_types:
 
 # Orbs that slept this long are deleted, with all work that was not pushed. 0: never.
 #idle_orb_ttl_days: 30
-# Each host keeps room to wake this many sleeping orbs, the largest. New orbs that would
-# need it go elsewhere or are refused. 0: new orbs may fill a host.
-#wake_room_orbs: 0
 # Disk that a host keeps free for each running orb to grow.
 #running_orb_disk_headroom_gib: 10
 # A personal access token with only the scope `amp.api:threads.meta:read`. With it,

@@ -11,7 +11,7 @@
 //! ```
 
 use crate::crypto::{ScopeKeys, TAG};
-use crate::{CHUNK, Damage, Id, MAX_DISK, PACK, data_name, disk};
+use crate::{CHUNK, Damage, Id, MAX_DISK, data_name, disk};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -313,9 +313,6 @@ fn body_len(b: &[u8]) -> Result<usize> {
     ensure!(n <= MAX_BODY, "a manifest of {n} bytes");
     Ok(n)
 }
-
-/// No pack is larger: it closes with the chunk that fills it.
-pub const MAX_PACK: usize = PACK + MAX_SEALED + crate::put::PACK_HEADER;
 
 #[cfg(test)]
 mod tests {

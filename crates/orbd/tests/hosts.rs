@@ -919,3 +919,13 @@ fn an_absurd_generation_does_not_stick() {
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
 }
+
+/// An agent that connects while the coordinator still starts is counted.
+#[test]
+fn an_agent_that_connects_during_the_start_is_counted() {
+    let mut c = Cluster::new(&[A], 4);
+    c.start_all();
+    c.kill_coordinator();
+    c.start_coordinator("coordinator::agents_served=1*sleep(3000)");
+    c.wait_connected(1);
+}

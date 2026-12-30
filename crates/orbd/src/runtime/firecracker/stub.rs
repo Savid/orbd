@@ -68,8 +68,6 @@ impl Host {
             cpu: CpuIdentity::host(),
             jail: None,
             locks: OrbLocks::default(),
-            discard: true,
-            limits_disk: true,
             held: Default::default(),
             save_rate: Default::default(),
         };
@@ -180,7 +178,7 @@ fn answer(c: UnixStream, id: &str, vm: &Mutex<Vm>, write: Duration) -> std::io::
     let mut said = "{}".to_owned();
     if head.starts_with("GET ") {
         let state = ["Running", "Paused"][usize::from(vm.lock().unwrap().paused)];
-        said = serde_json::json!({"id": id, "state": state, "vmm_version": "1"}).to_string();
+        said = serde_json::json!({"id": id, "state": state}).to_string();
     } else if head.starts_with("PATCH ") {
         let mut vm = vm.lock().unwrap();
         vm.paused = body["state"] == "Paused";

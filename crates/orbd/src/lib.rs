@@ -1,9 +1,9 @@
 //! orbd: a self-hosted backend for Amp orbs.
 //!
-//! * [`coordinator`] wraps `amp orb provider` (one per offering) and owns orb identity,
+//! * [`coordinator`] wraps `amp orb provider` (one per provider) and owns orb identity,
 //!   placement, admission and the durable command journal. Backend-neutral.
-//! * [`backend`] is the compute-backend seam; [`backend::fleet`] is the first backend
-//!   (agents dialling the coordinator over gRPC).
+//! * [`backend`] is the compute-backend seam; [`backend::fleet`] are the agents that
+//!   dial the coordinator over gRPC, [`backend::boat`] is the Boat API.
 //! * [`agent`] executes commands on a host with a [`runtime::Runtime`].
 
 #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]

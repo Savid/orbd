@@ -194,11 +194,7 @@ pub fn spawn_all(
     down: Down,
     shutdown: CancellationToken,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let children: Vec<_> = config
-        .providers
-        .iter()
-        .map(|p| (p.id.as_str(), &p.token_file))
-        .collect();
+    let children = config.providers();
     if children.is_empty() {
         return Ok(tokio::spawn(async move { shutdown.cancelled().await }));
     }
@@ -228,10 +224,10 @@ pub fn spawn_all(
     let mut specs = Vec::new();
     for (id, token_file) in children {
         specs.push(ChildSpec {
-            offering: id.to_owned(),
+            offering: id,
             amp_cli: config.amp_cli.clone(),
             amp_url: config.amp_url.clone(),
-            token_file: token_file.clone(),
+            token_file: token_file.to_owned(),
             wrapper: wrapper.clone(),
             settings: settings.clone(),
             socket: dispatch_socket.to_owned(),

@@ -431,13 +431,7 @@ mod tests {
         async fn new(age_hours: u64) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let db = db::Db::open(&dir.path().join("agent.sqlite")).unwrap();
-            let rt = FakeRuntime::new(
-                dir.path().to_path_buf(),
-                &FakeRuntimeConfig {
-                    memory_preserving_sleep: true,
-                    ..Default::default()
-                },
-            );
+            let rt = FakeRuntime::new(dir.path().to_path_buf(), &FakeRuntimeConfig::default());
             let host = Self {
                 dir,
                 db,

@@ -3,14 +3,12 @@
 //! response fields this client reads are declared here, so schema drift between
 //! `qapi`'s generated types and the host's QEMU (9.0 or newer) cannot break decoding.
 
-use futures::StreamExt;
-use qapi::futures::{QapiEvents, QapiService, QmpStreamTokio};
+use qapi::futures::{QapiService, QmpStreamTokio};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
 
 /// The greeting line [`open`] read, put back in front of the rest of the stream.
 type RawReader =
@@ -149,57 +147,6 @@ impl Channel {
     }
 }
 
-/// `blockdev-add` with QEMU's `BlockdevOptions` as JSON (a union too wide to type here).
-#[derive(Serialize)]
-#[serde(transparent)]
-struct BlockdevAdd(serde_json::Value);
-command!(BlockdevAdd, "blockdev-add", qapi::Empty);
-#[derive(Serialize)]
-struct BlockdevSnapshot {
-    node: String,
-    overlay: String,
-}
-command!(BlockdevSnapshot, "blockdev-snapshot", qapi::Empty);
-#[derive(Serialize)]
-struct BlockdevDel {
-    #[serde(rename = "node-name")]
-    node_name: String,
-}
-command!(BlockdevDel, "blockdev-del", qapi::Empty);
-#[derive(Serialize)]
-struct BlockdevBackup {
-    #[serde(rename = "job-id")]
-    job_id: String,
-    device: String,
-    target: String,
-    sync: &'static str,
-    #[serde(rename = "auto-dismiss")]
-    auto_dismiss: bool,
-}
-command!(BlockdevBackup, "blockdev-backup", qapi::Empty);
-
-#[derive(Serialize)]
-struct QueryJobs {}
-command!(QueryJobs, "query-jobs", Vec<JobInfo>);
-#[derive(Clone, Debug, Deserialize)]
-pub struct JobInfo {
-    pub id: String,
-    pub status: String,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-#[derive(Serialize)]
-struct JobDismiss {
-    id: String,
-}
-command!(JobDismiss, "job-dismiss", qapi::Empty);
-#[derive(Serialize)]
-struct JobCancel {
-    id: String,
-}
-command!(JobCancel, "job-cancel", qapi::Empty);
-
 #[derive(Serialize)]
 struct QueryStatus {}
 command!(QueryStatus, "query-status", StatusInfo);
@@ -302,14 +249,6 @@ const OFF_CAPABILITIES: &[&str] = &[
     "dirty-limit",
 ];
 
-/// A `MIGRATION` event: the migration's new `status` (QEMU's `MigrationStatus`, e.g.
-/// `active`, `completed`, `failed`). QEMU sends it only while the `events` migration
-/// capability is on ([`Qmp::enable_migration_events`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MigrationEvent {
-    pub status: String,
-}
-
 impl Qmp {
     /// Connects and negotiates, bounded by `timeout`. Events are discarded. With
     /// `server_uid`, the socket must be served by that uid (QEMU's, see
@@ -324,26 +263,6 @@ impl Qmp {
             let stream = neg.negotiate().await?;
             let (service, events) = stream.spawn_tokio();
             Ok::<_, std::io::Error>(Self { service, events })
-        };
-        match tokio::time::timeout(timeout, fut).await {
-            Ok(r) => Ok(r?),
-            Err(_) => Err(QmpError::Timeout),
-        }
-    }
-
-    /// Like [`Qmp::connect`], and delivers this session's `MIGRATION` events. Other
-    /// events are discarded; the receiver ends when the session does.
-    pub async fn connect_with_events(
-        path: &Path,
-        server_uid: Option<u32>,
-        timeout: Duration,
-    ) -> Result<(Self, mpsc::UnboundedReceiver<MigrationEvent>), QmpError> {
-        let fut = async {
-            let neg = open(path, server_uid).await?;
-            let (service, events) = neg.negotiate().await?.into_parts();
-            let (tx, rx) = mpsc::unbounded_channel();
-            let events = tokio::spawn(forward_events(events, tx));
-            Ok::<_, std::io::Error>((Self { service, events }, rx))
         };
         match tokio::time::timeout(timeout, fut).await {
             Ok(r) => Ok(r?),
@@ -436,81 +355,6 @@ impl Qmp {
         self.run(QueryMigrate {}).await
     }
 
-    /// Every migration capability this QEMU knows, with its state.
-    pub async fn query_migrate_capabilities(&self) -> Result<Vec<CapabilityState>, QmpError> {
-        self.run(QueryCapabilities {}).await
-    }
-
-    /// Turns on the `events` capability, so QEMU sends `MIGRATION` events (see
-    /// [`Qmp::connect_with_events`]). It does not change the migration stream.
-    pub async fn enable_migration_events(&self) -> Result<(), QmpError> {
-        self.run(SetCapabilities {
-            capabilities: vec![CapabilityState {
-                capability: "events".into(),
-                state: true,
-            }],
-        })
-        .await
-        .map(drop)
-    }
-
-    /// Adds a block node; `options` is QEMU's `BlockdevOptions` object.
-    pub async fn blockdev_add(&self, options: serde_json::Value) -> Result<(), QmpError> {
-        self.run(BlockdevAdd(options)).await.map(drop)
-    }
-
-    /// Makes the node `overlay` (added without a backing file) the active layer over
-    /// `node`, which becomes its read-only backing.
-    pub async fn blockdev_snapshot(&self, node: &str, overlay: &str) -> Result<(), QmpError> {
-        self.run(BlockdevSnapshot {
-            node: node.into(),
-            overlay: overlay.into(),
-        })
-        .await
-        .map(drop)
-    }
-
-    /// Removes a block node that no device or job uses.
-    pub async fn blockdev_del(&self, node: &str) -> Result<(), QmpError> {
-        self.run(BlockdevDel {
-            node_name: node.into(),
-        })
-        .await
-        .map(drop)
-    }
-
-    /// Starts a full point-in-time copy of `device` into the newly created, all-zero
-    /// `target`. The job remains after it concludes so its error can be observed with
-    /// [`Qmp::query_jobs`] before [`Qmp::job_dismiss`] removes it.
-    pub async fn blockdev_backup(
-        &self,
-        job: &str,
-        device: &str,
-        target: &str,
-    ) -> Result<(), QmpError> {
-        self.run(BlockdevBackup {
-            job_id: job.into(),
-            device: device.into(),
-            target: target.into(),
-            sync: "full",
-            auto_dismiss: false,
-        })
-        .await
-        .map(drop)
-    }
-
-    pub async fn query_jobs(&self) -> Result<Vec<JobInfo>, QmpError> {
-        self.run(QueryJobs {}).await
-    }
-
-    pub async fn job_dismiss(&self, id: &str) -> Result<(), QmpError> {
-        self.run(JobDismiss { id: id.into() }).await.map(drop)
-    }
-
-    pub async fn job_cancel(&self, id: &str) -> Result<(), QmpError> {
-        self.run(JobCancel { id: id.into() }).await.map(drop)
-    }
-
     /// Applies file-migration settings on either side of a save/restore and checks
     /// they took: `mapped-ram` (and `multifd` if asked) on, every other format-changing
     /// capability off, and `max_bandwidth` bytes/s (0: unlimited).
@@ -578,8 +422,6 @@ impl Qmp {
     }
 }
 
-/// Reads the session's messages: responses complete their commands inside `qapi`;
-/// `MIGRATION` events are forwarded, even when nobody listens any more.
 /// Connects and reads up to QEMU's greeting itself, then hands the session to `qapi`.
 /// A line before the greeting is logged and skipped rather than failing the session:
 /// a drain once lost an orb's checkpoint to a 133-byte non-greeting first line
@@ -626,36 +468,14 @@ async fn open(
     QmpStreamTokio::open_split(std::io::Cursor::new(greeting).chain(read), write).await
 }
 
-async fn forward_events(mut events: QapiEvents<Reader>, tx: mpsc::UnboundedSender<MigrationEvent>) {
-    // Ends this stream when the service drops, as `spawn_tokio` does.
-    if events.release().is_err() {
-        return;
-    }
-    while let Some(Ok(event)) = events.next().await {
-        if let qapi::qmp::Event::MIGRATION { data, .. } = event
-            && let Ok(serde_json::Value::String(status)) = serde_json::to_value(data.status)
-        {
-            let _ = tx.send(MigrationEvent { status });
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    /// A QMP server that answers every command with `{}` and sends a `MIGRATION` event
-    /// before answering `blockdev-snapshot`; returns that command's arguments.
-    async fn fake_qemu(listener: tokio::net::UnixListener) -> serde_json::Value {
-        fake_qemu_after(listener, b"").await
-    }
-
-    /// [`fake_qemu`], writing `before` ahead of its greeting.
-    async fn fake_qemu_after(
-        listener: tokio::net::UnixListener,
-        before: &[u8],
-    ) -> serde_json::Value {
+    /// A QMP server that writes `before` ahead of its greeting, and an event ahead of the
+    /// answer (`{}`) to each command; returns the commands it got, up to `stop`.
+    async fn fake_qemu(listener: tokio::net::UnixListener, before: &[u8]) -> Vec<String> {
         let (stream, _) = listener.accept().await.unwrap();
         let (r, mut w) = stream.into_split();
         w.write_all(before).await.unwrap();
@@ -666,42 +486,22 @@ mod tests {
         .await
         .unwrap();
         let mut lines = BufReader::new(r).lines();
+        let mut got = Vec::new();
         while let Some(line) = lines.next_line().await.unwrap() {
             let cmd: serde_json::Value = serde_json::from_str(&line).unwrap();
-            if cmd["execute"] == "blockdev-snapshot" {
-                w.write_all(
-                    br#"{"event":"MIGRATION","data":{"status":"completed"},"timestamp":{"seconds":1,"microseconds":0}}
+            got.push(cmd["execute"].as_str().unwrap().to_owned());
+            w.write_all(
+                br#"{"event":"STOP","timestamp":{"seconds":1,"microseconds":0}}
+{"return":{}}
 "#,
-                )
-                .await
-                .unwrap();
-                w.write_all(b"{\"return\":{}}\n").await.unwrap();
-                return cmd["arguments"].clone();
-            }
-            w.write_all(b"{\"return\":{}}\n").await.unwrap();
-        }
-        panic!("no blockdev-snapshot");
-    }
-
-    #[tokio::test]
-    async fn events_arrive_while_commands_complete() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("qmp.sock");
-        let server = tokio::spawn(fake_qemu(tokio::net::UnixListener::bind(&path).unwrap()));
-        let (qmp, mut events) = Qmp::connect_with_events(&path, None, Duration::from_secs(5))
+            )
             .await
             .unwrap();
-        qmp.blockdev_snapshot("disk0", "snap1").await.unwrap();
-        assert_eq!(
-            server.await.unwrap(),
-            serde_json::json!({"node": "disk0", "overlay": "snap1"})
-        );
-        assert_eq!(
-            events.recv().await,
-            Some(MigrationEvent {
-                status: "completed".into()
-            })
-        );
+            if got.last().unwrap() == "stop" {
+                return got;
+            }
+        }
+        panic!("no stop, only {got:?}");
     }
 
     /// n100 lost an orb's checkpoint to a non-greeting first line (`missing field QMP
@@ -712,15 +512,12 @@ mod tests {
         let path = dir.path().join("qmp.sock");
         let stray = b"{\"timestamp\": {\"seconds\": 1793912345, \"microseconds\": 12345}, \"event\": \"SHUTDOWN\", \"data\": {\"guest\": false, \"reason\": \"host-signal\"}}\r\n";
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let server = tokio::spawn(async move { fake_qemu_after(listener, stray).await });
+        let server = tokio::spawn(async move { fake_qemu(listener, stray).await });
         let qmp = Qmp::connect(&path, None, Duration::from_secs(5))
             .await
             .unwrap();
-        qmp.blockdev_snapshot("disk0", "snap1").await.unwrap();
-        assert_eq!(
-            server.await.unwrap(),
-            serde_json::json!({"node": "disk0", "overlay": "snap1"})
-        );
+        qmp.stop().await.unwrap();
+        assert_eq!(server.await.unwrap(), ["qmp_capabilities", "stop"]);
     }
 
     /// A line longer than [`MAX_LINE`] fails the session instead of being buffered,

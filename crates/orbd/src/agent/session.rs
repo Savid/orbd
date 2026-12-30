@@ -144,7 +144,8 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
             .map(|(c, store)| pb::RuntimeInfo {
                 kind: pb::RuntimeKind::from(c.kind) as i32,
                 version: c.version,
-                memory_preserving_sleep: c.memory_preserving_sleep,
+                // Every runtime can; a coordinator reads false as "disk only".
+                memory_preserving_sleep: true,
                 nested_kvm: c.nested_kvm && !sh.config.agent.refuse_nested_kvm,
                 nested_state_qualified: c.nested_state_qualified,
                 project_snapshots: c.project_snapshots,
@@ -335,6 +336,7 @@ async fn session_loop(
             .await;
     }
     super::copies::report(sh, None).await?;
+    crate::crash_point!("agent::session::before_heartbeat");
     sh.send_control(heartbeat(sh));
     super::maintenance::ask(sh);
     let every = Duration::from_millis(heartbeat_ms.max(50));
@@ -460,8 +462,8 @@ pub(super) fn refused_by_policy(
 }
 
 /// How many of the orbs here (`defs`, those `live` says are not deleted) have a type
-/// with `kvm` that this agent never starts or wakes (nested KVM off, the default since
-/// 0.4) until it runs with `ORBD_NESTED_KVM=true`.
+/// with `kvm` that this agent never starts or wakes (nested KVM off, the
+/// default) until it runs with `ORBD_NESTED_KVM=true`.
 pub(crate) fn kvm_orbs_held(
     agent: &crate::config::agent::AgentSection,
     defs: &[OrbDefinition],
@@ -785,7 +787,6 @@ mod tests {
         crate::runtime::RuntimeCapabilities {
             kind: RuntimeKind::Firecracker,
             version: "1".into(),
-            memory_preserving_sleep: true,
             nested_kvm: false,
             nested_state_qualified: false,
             project_snapshots: true,

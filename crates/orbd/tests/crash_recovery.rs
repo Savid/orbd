@@ -4,6 +4,7 @@
 
 mod common;
 use common::*;
+use sha2::Digest;
 use std::time::Duration;
 
 fn db(c: &Cluster) -> rusqlite::Connection {
@@ -397,9 +398,8 @@ fn a_spawn_queued_behind_a_delete_that_fails_sends_its_own() {
 }
 
 /// An orb that may still be in use is not deleted by its thread's next message: one paused
-/// since Amp's delete failed, one whose failed delete an operator asked for, and one whose
-/// delete an older version sent without recording who asked. The spawn is refused, says
-/// why, and the disk stays until a forced delete.
+/// since Amp's delete failed, and one whose failed delete an operator asked for. The spawn is
+/// refused, says why, and the disk stays until a forced delete.
 #[test]
 fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
     // The agent that returns late gets the delete, or before it the coordinator's cancel.
@@ -407,8 +407,7 @@ fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
     let injected = ["injected"; 2];
     for (case, why, causes) in [
         ("paused since", "it was paused after that", late),
-        ("operator", "did not come from Amp", injected),
-        ("unknown", "no record of who asked", injected),
+        ("operator", "nothing says that Amp asked", injected),
     ] {
         let failpoints = ["", "fake::delete=1*return"][usize::from(causes == injected)];
         let mut c = one_orb(failpoints);
@@ -429,21 +428,13 @@ fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
                 c.wait_connected(1);
                 delete.join().unwrap()
             }
-            "operator" => c.admin(&["orb", "delete", "amp-1", "--force"]),
-            _ => c.dispatch("delete", "amp-1", &[]),
+            _ => c.admin(&["orb", "delete", "amp-1", "--force"]),
         };
         assert_ne!(failed.code, 0, "{case}: delete fails");
-        match case {
-            "paused since" => {
-                assert!(c.only_orb("agent-a").running, "{}", failed.stderr);
-                assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
-                assert_eq!(c.only_orb("agent-a").counters.checkpoints, 1);
-            }
-            "unknown" => {
-                let sql = "UPDATE commands SET fingerprint = NULL WHERE fingerprint = 'amp'";
-                assert_eq!(db(&c).execute(sql, []).unwrap(), 1);
-            }
-            _ => {}
+        if case == "paused since" {
+            assert!(c.only_orb("agent-a").running, "{}", failed.stderr);
+            assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+            assert_eq!(c.only_orb("agent-a").counters.checkpoints, 1);
         }
         let before = c.only_orb("agent-a");
         for _ in 0..2 {
@@ -655,40 +646,6 @@ fn a_passing_refusal_for_room_retries_the_orb_where_it_is() {
     );
     assert_eq!(c.orb_id("amp-1"), first, "the same incarnation");
     assert!(c.fake_orb("agent-a", "amp-1").running);
-}
-
-/// An orb that its agent refused before it started takes the room kept for wakes there no
-/// more than a new one: its next spawn is refused with the reason, or places it anew.
-#[test]
-fn a_retried_orb_that_never_started_leaves_the_room_kept_for_wakes() {
-    let mut c = Cluster::new(&["agent-a"], 3);
-    let path = c.root().join("coordinator.yaml");
-    let yaml = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("wake_room_orbs: 1\n{yaml}")).unwrap();
-    c.start_coordinator("");
-    c.start_agent("agent-a", "agent::admit=1*off->3*return");
-    c.wait_connected(1);
-    assert_ok(&c.dispatch("spawn", "amp-s", &[]), "amp-s");
-    assert_ok(&c.dispatch("pause", "amp-s", &[]), "amp-s sleeps");
-    for orb in ["amp-1", "amp-2", "amp-3"] {
-        assert_ne!(c.dispatch("spawn", orb, &[]).code, 0, "{orb} refused once");
-    }
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "amp-1");
-    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "amp-2");
-    let refused = c.dispatch("spawn", "amp-3", &[]);
-    assert!(
-        refused
-            .stderr
-            .contains("InsufficientMemory: no host has capacity")
-            && refused.stderr.contains("agent-a: keeps room to wake"),
-        "{}",
-        refused.stderr
-    );
-    c.start_agent_with("spare", "", &[("ORBD_OVERFLOW", "true")]);
-    c.wait_connected(2);
-    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "amp-3 placed anew");
-    assert!(c.fake_orb("spare", "amp-3").running);
-    assert_ok(&c.dispatch("spawn", "amp-s", &[]), "amp-s wakes");
 }
 
 /// A spawn sent to an agent that is then removed for good ends (failed: the agent will
@@ -1099,4 +1056,91 @@ fn a_sleep_that_must_not_lose_processes_lets_the_orb_run_on() {
     assert!(outcome.contains(r#""Ok""#), "{outcome}");
     assert!(!c.only_orb("agent-a").running);
     assert_eq!((states(&c), booked(&c)), (vec!["asleep".into()], 0));
+}
+
+/// Orbs that old builds ran in Docker containers: the rows of deleted ones stay for good, and stop
+/// neither the coordinator nor the agent. One that is not deleted does not start.
+#[test]
+fn rows_of_docker_orbs_are_read_and_nothing_starts_them() {
+    let mut c = Cluster::new(&["agent-a"], 4);
+    c.start_all();
+    for orb in ["amp-deleted", "amp-retired", "amp-there", "amp-1"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
+        assert_ok(&c.dispatch("pause", orb, &[]), orb);
+    }
+    for orb in ["amp-deleted", "amp-retired"] {
+        assert_ok(&c.dispatch("delete", orb, &[]), orb);
+    }
+    assert_ok(&c.dispatch("spawn", "amp-retired", &[]), "a new orb");
+    c.kill_agent("agent-a");
+    c.kill_coordinator();
+    let d = db(&c);
+    let triggers: Vec<(String, String)> = d
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'orbs'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (name, _) in &triggers {
+        d.execute(&format!("DROP TRIGGER {name}"), []).unwrap();
+    }
+    let old: Vec<[String; 4]> = d
+        .prepare(
+            "SELECT id, spec_json, spec_digest, amp_orb_id FROM orbs
+             WHERE amp_orb_id IN ('amp-deleted', 'amp-there')
+                OR (amp_orb_id = 'amp-retired' AND retired_ms IS NOT NULL)",
+        )
+        .unwrap()
+        .query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(old.len(), 3);
+    let (fake, docker) = (r#""runtime":"fake""#, r#""runtime":"docker""#);
+    let file = c.root().join("agents/agent-a/state/agent.sqlite");
+    let to_docker = |values: [String; 5]| {
+        let sql = "UPDATE receipts SET orb_json = replace(replace(orb_json, ?2, ?3), ?4, ?5)
+                   WHERE orb_id = ?1";
+        let agent = rusqlite::Connection::open(&file).unwrap();
+        assert!(agent.execute(sql, values).unwrap() > 0);
+    };
+    let mut there = None;
+    for [id, spec, digest, thread] in old {
+        let spec = spec.replace(fake, docker);
+        let new = hex::encode(sha2::Sha256::digest(&spec));
+        let sql = "UPDATE orbs SET spec_json = ?2, spec_digest = ?3 WHERE id = ?1";
+        assert_eq!(d.execute(sql, [&id, &spec, &new]).unwrap(), 1);
+        let on_agent = [id, fake.into(), docker.into(), digest, new];
+        if thread == "amp-there" {
+            there = Some(on_agent);
+        } else {
+            to_docker(on_agent);
+        }
+    }
+    for (_, sql) in &triggers {
+        d.execute(sql, []).unwrap();
+    }
+    drop(d);
+
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "another orb");
+    assert_ok(&c.admin(&["status"]), "status");
+    let list = c.admin(&["orb", "list"]).stdout;
+    assert!(list.contains("amp-there"), "{list}");
+    let refused = c.dispatch("spawn", "amp-there", &[]);
+    assert_eq!(refused.code, 1, "{}", refused.stdout);
+    let why = "this orb ran in a Docker container, and orbd no longer runs those: it cannot start";
+    assert!(refused.stderr.contains(why), "{}", refused.stderr);
+
+    // Its agent does not start either, and says what to do.
+    c.kill_agent("agent-a");
+    to_docker(there.unwrap());
+    c.start_agent("agent-a", "");
+    c.wait_agent_crash("agent-a", Duration::from_secs(20));
+    let log = std::fs::read_to_string(c.root().join("agent-agent-a.log")).unwrap();
+    let why = "runs on docker, and this build has no Docker runtime: start the build that ran the \
+               orb, delete it there, then update";
+    assert!(log.contains(why), "{log}");
+    assert!(!log.contains("enable that runtime"), "{log}");
 }

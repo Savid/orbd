@@ -264,7 +264,7 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        migrate(&mut conn, path, schema, version)?;
+        init(&mut conn, path, schema, version)?;
         conn.execute_batch(always)?;
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
@@ -303,7 +303,7 @@ pub(crate) fn test_connection() -> Connection {
     conn
 }
 
-fn migrate(conn: &mut Connection, path: &Path, schema: &str, version: i64) -> Result<()> {
+fn init(conn: &mut Connection, path: &Path, schema: &str, version: i64) -> Result<()> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     match current {
         v if v == version => Ok(()),

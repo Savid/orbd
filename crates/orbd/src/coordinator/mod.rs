@@ -140,10 +140,8 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
         crate::telemetry::init_metrics(listen).context("starting metrics listener")?;
     }
 
-    let mut offerings: HashMap<OfferingId, Offering> = HashMap::new();
-    for o in &config.offerings {
-        offerings.insert(o.id.clone(), o.to_offering()?);
-    }
+    let offerings = config.offerings()?.into_iter();
+    let offerings: HashMap<OfferingId, Offering> = offerings.map(|o| (o.id.clone(), o)).collect();
 
     // Start the agent fleet.
     let (core_tx, core_rx) = mpsc::channel::<core::Msg>(4096);
@@ -207,7 +205,6 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
 
     let offerings_arc = Arc::new(offerings.clone());
     let policy = core::Policy {
-        wake_room_orbs: config.wake_room_orbs,
         running_orb_disk_headroom: config.running_orb_disk_headroom_gib.saturating_mul(GIB),
         idle_orb_ttl: (config.idle_orb_ttl_days > 0).then(|| {
             std::time::Duration::from_secs(config.idle_orb_ttl_days.saturating_mul(86_400))
@@ -216,7 +213,6 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     tracing::info!(
         running_orb_disk_headroom_gib = config.running_orb_disk_headroom_gib,
         idle_orb_ttl_days = config.idle_orb_ttl_days,
-        wake_room_orbs = config.wake_room_orbs,
         "placement policy"
     );
     let live = db.call(|c| store::live_orbs_created(c)).await?;
@@ -295,13 +291,8 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
                 service::DispatchService {
                     core: core_tx,
                     offerings: offerings_arc,
-                    providers: Arc::new(
-                        config
-                            .providers
-                            .iter()
-                            .map(|p| (p.id.clone(), p.orb_types.clone()))
-                            .collect(),
-                    ),
+                    providers: config.providers().into_iter().map(|(id, _)| id).collect(),
+                    orb_types: config.orb_types.iter().map(|t| t.id.clone()).collect(),
                     key,
                 },
             ),

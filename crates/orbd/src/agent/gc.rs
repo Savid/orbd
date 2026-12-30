@@ -267,9 +267,7 @@ struct Meta {
 
 /// Reads a project snapshot's `meta.json`. A missing or unparsable one says nothing
 /// (no lineage); any other error is Err, and the snapshot is only collected once idle.
-/// Snapshots published before parents and sizes were recorded take them from their
-/// source orb's recipe while that orb is here.
-fn read_meta(state: &Path, dir: &Path) -> std::io::Result<Meta> {
+fn read_meta(dir: &Path) -> std::io::Result<Meta> {
     let bytes = match std::fs::read(dir.join("meta.json")) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Meta::default()),
@@ -279,36 +277,16 @@ fn read_meta(state: &Path, dir: &Path) -> std::io::Result<Meta> {
         return Ok(Meta::default());
     };
     let str_of = |k: &str| meta.get(k).and_then(|v| v.as_str()).map(str::to_owned);
-    let origin = || {
-        let orb = str_of("source_orb").filter(|o| crate::model::OrbId::parse(o).is_ok())?;
-        let json = std::fs::read(state.join("orbs").join(orb).join("vm.json")).ok()?;
-        crate::runtime::qemu::recipe_origin(&json)
-            .or_else(|| crate::runtime::firecracker::recipe_origin(&json))
-    };
-    let recorded_size = meta
-        .get("size")
-        .and_then(|v| serde_json::from_value::<OrbSize>(v.clone()).ok());
-    let (parent, size) = match (meta.get("parent"), recorded_size) {
-        (Some(p), Some(size)) => (p.as_str().map(str::to_owned), Some(size)),
-        (recorded, size) => {
-            let o = origin();
-            (
-                match recorded {
-                    Some(p) => p.as_str().map(str::to_owned),
-                    None => o.as_ref().and_then(|o| o.project.clone()),
-                },
-                size.or(o.map(|o| o.size)),
-            )
-        }
-    };
     Ok(Meta {
         lineage: str_of("lineage"),
-        parent,
+        parent: str_of("parent"),
         created: meta
             .get("created_unix_ms")
             .and_then(|v| v.as_u64())
             .map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
-        size,
+        size: meta
+            .get("size")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
     })
 }
 
@@ -350,7 +328,7 @@ fn doomed_projects(
                 continue;
             }
         };
-        let meta = match read_meta(state, &path) {
+        let meta = match read_meta(&path) {
             Ok(m) => Some(m),
             Err(e) => {
                 tracing::warn!(key, error = %e, "garbage collection: unreadable meta.json");
@@ -799,54 +777,6 @@ mod tests {
             doomed(state, None, &recorded),
             of(&[("p", Why::Superseded), ("p-dead-child", Why::Superseded)]),
             "with lineages not known, nothing is dead: c8 supersedes its parent"
-        );
-    }
-
-    /// Snapshots published before parents and sizes were recorded take them from their
-    /// source orb's recipe (Firecracker or QEMU); a recorded parent, null for an image,
-    /// wins. A QEMU orb built on a superseded snapshot keeps it.
-    #[test]
-    fn parents_and_sizes_come_from_the_source_orb_when_not_recorded() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path();
-        let image = || child(None, SIZE);
-        let fc = orb(state, 1, firecracker_recipe("projects/fc-parent"));
-        snapshot(state, "fc-parent", image(), 40 * HOUR, Some(30 * HOUR));
-        snapshot(
-            state,
-            "fc-child",
-            serde_json::json!({"lineage": "new", "source_orb": fc}),
-            29 * HOUR,
-            Some(HOUR),
-        );
-        let other = orb(state, 2, firecracker_recipe("projects/not-a-parent"));
-        snapshot(state, "not-a-parent", image(), 40 * HOUR, Some(30 * HOUR));
-        snapshot(
-            state,
-            "recorded-image",
-            serde_json::json!({"lineage": "new", "parent": null, "source_orb": other}),
-            29 * HOUR,
-            Some(HOUR),
-        );
-        let q = orb(state, 3, qemu_recipe(state, "projects/q-parent"));
-        snapshot(state, "q-parent", image(), 40 * HOUR, Some(30 * HOUR));
-        snapshot(
-            state,
-            "q-child",
-            serde_json::json!({"lineage": "new", "source_orb": q}),
-            29 * HOUR,
-            Some(HOUR),
-        );
-        let meta = read_meta(state, &state.join("projects/q-child")).unwrap();
-        assert_eq!(
-            (meta.parent.as_deref(), meta.size),
-            (Some("q-parent"), Some(SIZE))
-        );
-        let recorded = ["fc-child", "recorded-image", "q-child"];
-        assert_eq!(
-            doomed(state, Some(&["new"]), &recorded),
-            of(&[("fc-parent", Why::Superseded)]),
-            "q-parent is a QEMU orb's base"
         );
     }
 }

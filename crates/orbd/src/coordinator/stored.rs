@@ -279,7 +279,7 @@ impl Core {
         // The one first that an operator named.
         hosts.sort_by_key(|(last, ..)| *last);
         for (_, at, loses) in hosts {
-            match self.room_at(orb, &at, starts, report).await? {
+            match self.room_at(orb, &at, starts).await? {
                 Ok(c) => {
                     report.loses = loses;
                     return Ok(Ok(c));

@@ -1,5 +1,4 @@
-//! `Wake`: clock, network/DNS, credentials, and (re)starting Amp's bootstrap. Mirrors
-//! the Docker runtime's exec-based bootstrap (`crates/orbd/src/runtime/docker/guest.rs`).
+//! `Wake`: clock, network/DNS, credentials, and (re)starting Amp's bootstrap.
 
 use crate::cmd::{self, check, run};
 use crate::files::{create_dirs_owned, user_ids, write_atomic};

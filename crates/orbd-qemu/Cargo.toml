@@ -11,7 +11,6 @@ publish.workspace = true
 [dependencies]
 orbd-vm.workspace = true
 fail.workspace = true
-futures.workspace = true
 nix.workspace = true
 qapi.workspace = true
 serde.workspace = true

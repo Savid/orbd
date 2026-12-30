@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 pub enum RuntimeKind {
     /// Test runtime with durable fake state and failpoints.
     Fake,
-    /// Systemd container; routing tests only (pause loses processes).
+    /// Containers. Nothing runs them: it is only read, in the rows of orbs that old builds had.
     Docker,
     /// QEMU q35 VM with nested KVM and memory-preserving sleep.
     Qemu,
@@ -61,7 +61,7 @@ impl Resources {
 pub enum ExecutionTarget {
     /// Agent fleet backend: an agent's local runtime.
     Fleet { runtime: RuntimeKind },
-    /// API backend (E2B, exe.dev, ...): a backend-specific profile. Not implemented yet.
+    /// API backend (Boat): a backend-specific profile.
     Provider { profile: BackendProfileId },
 }
 
@@ -160,7 +160,9 @@ pub struct SpecTemplate {
     pub pause_policy: PausePolicy,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One place where the orbs of an orb type can run (see
+/// [`crate::config::coordinator::OrbTypeConfig::places`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offering {
     pub id: OfferingId,
     pub amp_endpoint: AmpEndpointId,
@@ -168,11 +170,9 @@ pub struct Offering {
     pub spec: SpecTemplate,
     /// Offerings that take a new orb, in order, when this offering's hosts cannot.
     /// An orb lives where it was placed: a spilled orb resumes on the spill target.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spill_to: Vec<OfferingId>,
     /// Whose hosts take its new orbs. Not part of an orb: one that exists belongs to the pool
     /// of the host it is on, whatever its type says now.
-    #[serde(default)]
     pub pool: super::PoolId,
 }
 

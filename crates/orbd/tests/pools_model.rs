@@ -60,10 +60,6 @@ impl World {
         let mut c = Cluster::new(&[], 1);
         c.patient();
         c.serve_orb_types("    pool: spot\n");
-        let path = c.root().join("coordinator.yaml");
-        let yaml = std::fs::read_to_string(&path).unwrap();
-        let yaml = format!("wake_room_orbs: {}\n{yaml}", seed % 2);
-        std::fs::write(&path, yaml).unwrap();
         c.start_coordinator("");
         let mut w = Self {
             c,

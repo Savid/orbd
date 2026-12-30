@@ -23,8 +23,7 @@ pub enum Location {
         agent_id: AgentId,
     },
     /// API backend allocation. The provider's resource id is bound later in
-    /// executor-owned state ([`ExternalBinding`]), because placement is committed
-    /// before the provider is called.
+    /// executor-owned state, because placement is committed before the provider is called.
     External {
         backend_id: BackendId,
         scope: BackendScopeId,
@@ -93,16 +92,6 @@ pub struct MemoryReport {
 /// never hands out a host's reserve; below it every new or waking orb is refused.
 pub fn disk_reserve(total_bytes: u64) -> u64 {
     (10 * super::GIB).max(total_bytes / 20)
-}
-
-/// Executor-owned binding of an external allocation to the provider's resource id.
-/// An unknown binding after a lost create response requires reconciliation; it is never
-/// permission to allocate again.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
-pub enum ExternalBinding {
-    Unbound,
-    Bound { external_ref: String },
 }
 
 /// Coordinator record for one orb.

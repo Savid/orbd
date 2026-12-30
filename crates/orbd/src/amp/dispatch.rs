@@ -257,6 +257,9 @@ async fn attempt(job: &mut Job, deadline: Instant, prog: &mut Progress) -> Attem
                 if let Some(good) = cli_verdict(&r, spawn) {
                     cli_check(good, &job.request.amp_orb_id);
                 }
+                if let Some(how) = woke(&r) {
+                    say(how);
+                }
                 say(format!(
                     "result {:?}{}: {}",
                     pb::DispatchStatus::try_from(r.status).unwrap_or_default(),
@@ -271,6 +274,21 @@ async fn attempt(job: &mut Job, deadline: Instant, prog: &mut Progress) -> Attem
             }
             None => {}
         }
+    }
+}
+
+/// Whether an orb that was there already kept its programs. The agent's log says it too, but may
+/// get lost.
+fn woke(r: &pb::DispatchResult) -> Option<&'static str> {
+    let Some(pb::command_outcome::Result::Spawned(s)) = r.outcome.as_ref()?.result.as_ref() else {
+        return None;
+    };
+    match pb::StartKind::try_from(s.start) {
+        Ok(pb::StartKind::MemoryRestore) => Some("the orb woke from memory, with its programs"),
+        Ok(pb::StartKind::ExistingDiskColdBoot) => {
+            Some("the orb booted from its disk, without the programs it had")
+        }
+        _ => None,
     }
 }
 
