@@ -1010,6 +1010,9 @@ service Orbs {
   // ABORTED or UNAVAILABLE) leaves it where it is, and says where. The move goes on if the
   // caller goes away. Takes the orb's id as PauseOrb does.
   rpc MoveOrb(MoveOrbRequest) returns (MoveOrbResponse);
+  // One step of emptying a closed agent: stores what is at rest there, has its copies of what is
+  // in the store deleted, and says what of each orb is still there. Ask again until there is none.
+  rpc DrainAgent(DrainAgentRequest) returns (DrainAgentResponse);
   // Gives an unfinished move up: the orb stays where it is.
   rpc CancelMove(CancelMoveRequest) returns (MoveOrbResponse);
   // Says that the orb is on that agent, which has it while the coordinator does not know it, or
@@ -1386,6 +1389,34 @@ message MoveOrbRequest {
   bool lose_processes = 3;
   // Also to an agent of another pool.
   bool change_pool = 5;
+}
+
+message DrainAgentRequest {
+  string agent_id = 1;
+  // As in MoveOrbRequest.
+  bool lose_processes = 2;
+  // Amp ids of orbs that are to be left alone, as they could not leave.
+  repeated string stay = 3;
+}
+
+message DrainAgentResponse {
+  // False: it was opened, or there is none, and nothing was done.
+  bool closed = 1;
+  bool connected = 2;
+  // None: nothing can wake there any more.
+  repeated DrainOrb orbs = 3;
+}
+
+message DrainOrb {
+  string amp_orb_id = 1;
+  // On the agent's disk; 0 if it has not said.
+  uint64 bytes = 2;
+  // One of these, but for an orb that is left alone. What it waits for:
+  string waits = 3;
+  // Why it cannot leave:
+  string stays = 4;
+  // It runs, and this moves it. Only for one at a time.
+  optional MoveOrbRequest move = 5;
 }
 
 message CancelMoveRequest {

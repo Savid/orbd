@@ -563,7 +563,7 @@ impl Core {
 
     /// The hosts that may have `orb`, which is in the store as `s` (None: that cannot be read, and
     /// none can fetch it), and those that have a copy.
-    async fn hosts_for(
+    pub(super) async fn hosts_for(
         &self,
         orb: &OrbRecord,
         s: Option<&Stored>,
@@ -642,7 +642,7 @@ impl Core {
     }
 
     /// Whether there are hosts that have not been heard of since this process started.
-    fn may_come(&self, backend: &BackendId, target: &ExecutionTarget) -> bool {
+    pub(super) fn may_come(&self, backend: &BackendId, target: &ExecutionTarget) -> bool {
         let hosts = self.backends.get(backend).map(|b| b.orb_hosts(target));
         let mut hosts = hosts.unwrap_or_default().into_iter();
         hosts.any(|(_, h)| !h.removed && !h.connected && h.runs.is_none())

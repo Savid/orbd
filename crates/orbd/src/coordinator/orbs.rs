@@ -247,6 +247,17 @@ impl Orbs for OrbsService {
         .await
     }
 
+    async fn drain_agent(
+        &self,
+        request: Request<pb::DrainAgentRequest>,
+    ) -> Result<Response<pb::DrainAgentResponse>, Status> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let msg = Msg::DrainAgent(request.into_inner(), reply);
+        let gone = || Status::unavailable("the coordinator stopped or failed meanwhile");
+        self.core.send(msg).await.map_err(|_| gone())?;
+        Ok(Response::new(answer.await.map_err(|_| gone())?))
+    }
+
     async fn cancel_move(
         &self,
         request: Request<pb::CancelMoveRequest>,

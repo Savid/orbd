@@ -145,6 +145,23 @@ enum AgentCommand {
         #[command(flatten)]
         coordinator: CoordinatorArgs,
     },
+    /// Close an agent and empty it, e.g. before its host gets new disks. Orbs that run are moved to
+    /// other agents, one after the other, with their programs; those at rest are stored, and wake
+    /// elsewhere. Then its copies of them are deleted, so that none can wake there. Needs the store
+    /// (`backup:` in the coordinator's configuration). Nothing is lost for it: an orb that cannot
+    /// leave stays, and the reason is said. Ctrl-C (with `docker exec -it`) stops it after the
+    /// present move; run it again to go on. The agent stays closed until `orbd agent open`, which
+    /// also ends this.
+    #[command(after_help = orbd::cli::EXIT_CODES_HELP)]
+    Drain {
+        agent_id: String,
+        /// Also empty it of orbs whose programs no other agent can restore: they are lost, and
+        /// the orbs boot from their disks. No files are lost.
+        #[arg(long)]
+        lose_processes: bool,
+        #[command(flatten)]
+        coordinator: CoordinatorArgs,
+    },
     /// Say that every host that has orbs is connected again, after the coordinator's state was
     /// lost and a new one set up with the same backup store. Until then it makes no new orbs
     /// (`orbd status` says so): a thread's orb may be on a host that is not back yet. Also after
@@ -642,6 +659,17 @@ fn main() -> anyhow::Result<()> {
             ..
         } => run_cli(&rt, false, async {
             orbd::cli::status::agent_close(&socket(&coordinator)?, &agent_id).await
+        }),
+        Command::Agent {
+            manage:
+                Some(AgentCommand::Drain {
+                    agent_id,
+                    lose_processes,
+                    coordinator,
+                }),
+            ..
+        } => run_cli(&rt, false, async {
+            orbd::cli::drain::drain(&socket(&coordinator)?, &agent_id, lose_processes).await
         }),
         Command::Agent {
             manage: Some(AgentCommand::ConfirmHosts { coordinator }),

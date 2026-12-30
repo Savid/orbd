@@ -97,6 +97,11 @@ pub enum Msg {
         change_pool: bool,
         reply: super::hosts::OrbReply,
     },
+    /// `orbd agent drain` (see `super::draining`).
+    DrainAgent(
+        pb::DrainAgentRequest,
+        oneshot::Sender<pb::DrainAgentResponse>,
+    ),
     /// `orbd orb move --cancel`.
     CancelMove {
         amp_orb_id: AmpOrbId,
@@ -185,7 +190,7 @@ pub struct Core {
     /// Orbs that agents list and this database does not know, or has elsewhere.
     pub(super) unknown_orbs: HashMap<(Location, OrbId), super::found::Unknown>,
     /// The hosts that have listed all their orbs since this process started.
-    listed: HashSet<Location>,
+    pub(super) listed: HashSet<Location>,
     /// The hosts that are being asked for that list, now or again after a failure.
     listing: HashMap<Location, tokio::task::AbortHandle>,
     pub(super) backups: Option<crate::backend::fleet::backup::Handle>,
@@ -441,6 +446,12 @@ impl Core {
                         .await;
                 }
             }
+            Msg::DrainAgent(ask, reply) => match self.drain(ask).await {
+                Ok(r) => drop(reply.send(r)),
+                Err(err) => {
+                    tracing::error!(error = %format!("{err:#}"), "draining an agent failed");
+                }
+            },
             Msg::MoveOrb {
                 amp_orb_id,
                 to,

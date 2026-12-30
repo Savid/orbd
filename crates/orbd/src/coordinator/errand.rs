@@ -123,7 +123,7 @@ fn asleep(orb: &OrbRecord) -> bool {
     )
 }
 
-fn runs(orb: &OrbRecord) -> bool {
+pub(super) fn runs(orb: &OrbRecord) -> bool {
     matches!(
         orb.observation.state,
         OrbState::Known {
@@ -132,7 +132,7 @@ fn runs(orb: &OrbRecord) -> bool {
     )
 }
 
-fn at_rest(orb: &OrbRecord) -> bool {
+pub(super) fn at_rest(orb: &OrbRecord) -> bool {
     let stopped = matches!(
         orb.observation.state,
         OrbState::Known {
@@ -332,13 +332,8 @@ impl Core {
                         source.refused
                     ));
                 };
-                let used = self.backend_of(&orb.location);
-                let used = used.and_then(|b| b.orb_disk(&orb.location));
-                let used = used.and_then(|d| d.get(&orb.id).copied());
-                let memory = orb.spec.template.resources.memory_bytes;
-                let bytes = used.unwrap_or_default().allocated_bytes;
                 let keeps = runs(orb) || asleep(orb);
-                let bytes = bytes.saturating_add(if keeps { memory } else { 0 });
+                let bytes = self.bytes_to_move(orb, keeps);
                 (Some(s.needs), keeps.then_some(s.memory), bytes)
             }
         };
@@ -365,6 +360,23 @@ impl Core {
                 r.message
             )),
         }
+    }
+
+    /// How far the move of `orb` is, if it is on its way.
+    pub(super) fn on_its_way(&self, orb: OrbId) -> Option<String> {
+        let e = self.errands.get(&orb)?;
+        let phase = Some(e.phase).filter(|p| !p.is_empty());
+        Some(format!("to {}: {}", name(&e.to), phase.unwrap_or("begins")))
+    }
+
+    /// What an orb that is on an agent takes on another one, about.
+    pub(super) fn bytes_to_move(&self, orb: &OrbRecord, with_memory: bool) -> u64 {
+        let used = self.backend_of(&orb.location);
+        let used = used.and_then(|b| b.orb_disk(&orb.location));
+        let used = used.and_then(|d| d.get(&orb.id).copied());
+        let memory = orb.spec.template.resources.memory_bytes;
+        let bytes = used.unwrap_or_default().allocated_bytes;
+        bytes.saturating_add(if with_memory { memory } else { 0 })
     }
 
     /// Whether `orb` may go to `to` at all.

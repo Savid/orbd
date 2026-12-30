@@ -676,6 +676,10 @@ pub(crate) fn doubt(c: &Connection, id: OrbId) -> Result<Option<Doubt>> {
         return doubt("the store has no record of it", false);
     };
     if word.at == At::Agent(String::new()) {
+        // As `say_place` has it until the store answers; no command has this number.
+        if word.generation == 0 {
+            return doubt("the store is being told where it is", true);
+        }
         return doubt("what the store says of where it is cannot be read", false);
     }
     let Some(o) = store::get_orb(c, id)? else {

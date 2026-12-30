@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 const RESEND: Duration = Duration::from_secs(60);
 /// How long the store may take to show what it has.
 const PROOF: Duration = Duration::from_secs(120);
+/// And how long what it did not show then counts for an operator who asks again.
+const AFRESH: Duration = Duration::from_secs(10);
 
 /// How long nothing is tried again of an orb that the store did not show whole.
 fn again() -> Duration {
@@ -224,6 +226,35 @@ impl Core {
             out.insert(at, n);
         }
         Ok(out)
+    }
+
+    /// The copies that `agent` has of `orbs` are to go now, or once nothing is under way with
+    /// them: those that stay, and why.
+    pub(super) async fn let_go(
+        &mut self,
+        agent: &str,
+        orbs: &[OrbId],
+    ) -> Result<HashMap<OrbId, String>> {
+        let kept = self.kept().await?;
+        let mut stay = HashMap::new();
+        for id in orbs {
+            let its = kept.iter().find(|k| k.agent == agent && k.orb.id == *id);
+            let Some(k) = its else {
+                continue;
+            };
+            match self.freeing.unproven.get(id) {
+                // What an earlier try found may be over.
+                Some((asked, why)) if asked.elapsed() < AFRESH => {
+                    stay.insert(*id, why.clone());
+                    continue;
+                }
+                _ => drop(self.freeing.unproven.remove(id)),
+            }
+            if k.outdated || self.can_go(k, None) {
+                self.free(k).await?;
+            }
+        }
+        Ok(stay)
     }
 
     /// `k` is to go: asks the store first, and again before each time that its host is told.

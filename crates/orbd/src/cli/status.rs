@@ -517,9 +517,12 @@ pub async fn agent_list(socket: &Path, json: bool) -> Result<String, CliError> {
     Ok(out)
 }
 
-/// `orbd agent close`: closes it, and says which orb types have no agent now and what is still on
-/// it.
-pub async fn agent_close(socket: &Path, id: &str) -> Result<String, CliError> {
+/// Closes the agent: what is on it, and in words that it is closed, and which orb types have no
+/// agent now.
+pub(super) async fn close(
+    socket: &Path,
+    id: &str,
+) -> Result<(pb::CloseAgentResponse, String), CliError> {
     let r = admin_client(socket)
         .await?
         .close_agent(pb::CloseAgentRequest {
@@ -556,6 +559,12 @@ pub async fn agent_close(socket: &Path, id: &str) -> Result<String, CliError> {
             types.join(", ")
         );
     }
+    Ok((r, out))
+}
+
+/// `orbd agent close`: closes it, and says what is still on it.
+pub async fn agent_close(socket: &Path, id: &str) -> Result<String, CliError> {
+    let (r, mut out) = close(socket, id).await?;
     let list = |out: &mut String, what: &str, lines: &[String]| {
         *out += what;
         for l in lines {
