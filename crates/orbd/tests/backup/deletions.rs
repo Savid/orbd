@@ -2,11 +2,6 @@
 //! any doubt.
 use super::*;
 
-/// Clears every second what nothing needed for two.
-const TIMES: &str = "coordinator::clear::times=return(1/2)";
-/// Longer than any of these takes to delete what it may.
-const NAP: Duration = Duration::from_secs(8);
-
 fn last_full(store: &Store) -> String {
     let names = store.names("records/").into_iter();
     names.filter(|n| n.ends_with("-full")).max().unwrap()
@@ -93,7 +88,7 @@ fn a_lost_record_is_written_again() {
     wait_until(LONG, "the record", || {
         of("records").iter().any(|n| n.ends_with("-full"))
     });
-    std::thread::sleep(NAP);
+    std::thread::sleep(CLEARED);
     assert_eq!(of("data"), data);
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
 }
@@ -121,7 +116,7 @@ fn damage_that_is_found_as_a_copy_goes() {
     });
     keep_no_copies(&c);
     restart(&mut c, AGAIN, 1);
-    std::thread::sleep(Duration::from_secs(4));
+    std::thread::sleep(A_WHILE);
     let check = c.admin_bg(&["orb", "check-backup", "--all"]);
     wait_until(LONG, "the damage to its disk to be known", || {
         let status = c.admin(&["status"]).stdout;
@@ -131,7 +126,7 @@ fn damage_that_is_found_as_a_copy_goes() {
     s.with(|s| s.hold = None);
     let j = check.join().unwrap();
     assert_eq!(j.code, 6, "{}", said(&j));
-    std::thread::sleep(NAP);
+    std::thread::sleep(CLEARED);
     assert!(has_orb(&c, A, id), "the whole copy");
     s.with(|s| s.fail_data = false);
     wait_until(LONG, "its copy to go once the store has it all", || {
@@ -184,7 +179,7 @@ fn memory_stays_while_a_wake_is_open() {
     let job = c.dispatch_bg("spawn", "amp-1", &[]);
     wait_until(LONG, "the wake", || info(&c)["agent_id"] == A);
     wait_until(LONG, "A found silent", || c.connected_agents() == Some(1));
-    std::thread::sleep(NAP);
+    std::thread::sleep(CLEARED);
     assert_eq!(tasks(&store).len(), 2);
     c.signal_agent(A, "CONT");
     assert_ok(&job.join().unwrap(), "spawn");
@@ -218,7 +213,7 @@ fn a_whole_record_that_a_listing_lacked() {
     store_open(&c);
     s.with(|s| s.hide = None);
     assert_ok(&c.admin(&["agent", "confirm-hosts"]), "confirm-hosts");
-    std::thread::sleep(NAP);
+    std::thread::sleep(CLEARED);
     assert!(store.names("records/").contains(&whole));
     let l = c.admin(&["orb", "backups"]).stdout;
     assert!(l.contains("amp-1"), "it was read in: {l}");
@@ -242,7 +237,7 @@ fn a_database_from_before_a_deleted_orb_was_restored() {
     c.start_coordinator(TIMES);
     c.wait_connected(2);
     store_open(&c);
-    std::thread::sleep(NAP);
+    std::thread::sleep(CLEARED);
     assert!(!store.deleted(&c));
     let data = store.names("data/").len();
     assert!(data >= 2, "its disk: {data}");
@@ -269,7 +264,7 @@ fn an_old_database_clears_nothing() {
     c.start_coordinator(TIMES);
     c.wait_connected(2);
     store_open(&c);
-    std::thread::sleep(NAP);
+    std::thread::sleep(CLEARED);
     c.kill_coordinator();
     put_db_back(&c, &newer);
     c.kill_agent(A);
@@ -294,7 +289,7 @@ fn an_orb_that_nobody_claims_stays() {
     wipe(&mut c, TIMES);
     store_open(&c);
     assert_ok(&c.admin(&["agent", "confirm-hosts"]), "confirm-hosts");
-    std::thread::sleep(NAP);
+    std::thread::sleep(CLEARED);
     assert_eq!(store.names("data/"), data);
 }
 
@@ -312,7 +307,7 @@ fn a_fetch_replaces_an_older_copy() {
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     stored_on(&c, B);
     let s = store.fake.as_ref().unwrap();
-    s.with(|s| s.slow_get = Duration::from_secs(2));
+    s.with(|s| s.slow_get = Duration::from_secs(1));
     c.start_agent(A, "");
     c.wait_connected(2);
     assert_ok(&to(&c, A), "move");
@@ -326,4 +321,54 @@ fn a_fetch_replaces_an_older_copy() {
     let began = last("coordinator.log", "an agent fetches an orb").unwrap();
     let gone = last("agent-agent-a.log", "deleted this host's copy");
     assert!(gone.is_none_or(|at| at < began));
+}
+
+/// The store hears of an orb's use only while the delete runs: it hears of that too, and the
+/// thread starts over at once. Earlier builds gave the use the number of the delete.
+#[test]
+fn a_use_that_the_store_hears_of_during_the_delete() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    wait_backup(&c);
+    let old = c.orb_id("amp-1");
+    c.kill_agent(A);
+    c.start_agent(A, "fake::delete::delay=return(600000)");
+    c.wait_connected(1);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail_marks = true);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let delete = c.dispatch_bg("delete", "amp-1", &[]);
+    c.wait_open_command("amp-1");
+    // It forgets what it was about to say.
+    c.kill_coordinator();
+    s.with(|s| s.fail_marks = false);
+    c.start_coordinator("");
+    used_on(&c, &store, A);
+    let mut used = store.place(&c);
+    c.kill_agent(A);
+    c.start_agent(A, "");
+    assert_ok(&delete.join().unwrap(), "delete");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "a new orb");
+    assert_ne!(c.orb_id("amp-1"), old);
+    let deleted = |c: &Cluster| {
+        wait_until(LONG, "that it is deleted, in the store", || {
+            store.deleted(c)
+        });
+    };
+    deleted(&c);
+
+    c.kill_coordinator();
+    used["generation"] = store.place(&c)["generation"].clone();
+    let key = std::fs::read_to_string(c.root().join("coordinator/backup.key")).unwrap();
+    let key: [u8; 32] = hex::decode(key.trim()).unwrap().try_into().unwrap();
+    let of_it = format!("records/orb-{old}/");
+    let last = store.names(&of_it).into_iter().max().unwrap();
+    let last: u64 = last[of_it.len()..][..12].parse().unwrap();
+    let name = format!("{of_it}{:012}-{}-place", last + 1, "ab".repeat(16));
+    let plain = serde_json::to_vec(&used).unwrap();
+    let sealed = orbd_store::crypto::seal_record(&key, &name, &plain).unwrap();
+    s.with(|s| s.objects.insert(name, sealed.into()));
+    assert!(!store.deleted(&c));
+    c.start_coordinator("");
+    deleted(&c);
 }

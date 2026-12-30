@@ -14,6 +14,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const OFFERING: &str = "fake-2vcpu-2gb";
+pub const WAITS: u32 = 5;
+/// The budget of a job that works for 6 s: with [`WAITS`], 8 s more are kept for what follows.
+pub const SOON: [(&str, &str); 1] = [("ORBD_DISPATCH_BUDGET_MS", "14000")];
 pub const TOKEN: &str = "orb-token-value-that-must-never-be-logged";
 
 /// A TCP port no other cluster has, of this test process or another, while the socket is
@@ -79,6 +82,8 @@ pub struct Cluster {
     agent_configs: BTreeMap<String, PathBuf>,
     /// Agents run this `orbd` instead of the one under test (e.g. an older release).
     pub agent_bin: Option<PathBuf>,
+    /// orbd's waits and intervals are this many times shorter than usual (`orbd::wait`).
+    pub waits: u32,
 }
 
 pub struct Job {
@@ -188,6 +193,7 @@ orb_types:
             pools: BTreeMap::new(),
             agent_configs: BTreeMap::new(),
             agent_bin: None,
+            waits: if runtime == "fake" { WAITS } else { 1 },
         }
     }
 
@@ -250,6 +256,10 @@ orb_types:
         self.dir.path()
     }
 
+    fn failpoints(&self, more: &str) -> String {
+        format!("waits=return({});{more}", self.waits)
+    }
+
     fn spawn_orbd(&self, args: &[&str], log: &str, failpoints: &str) -> Child {
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -273,7 +283,7 @@ orb_types:
         cmd.args(args)
             .env("RUST_LOG", "info,orbd=debug")
             .env("NO_COLOR", "1")
-            .env("FAILPOINTS", failpoints)
+            .env("FAILPOINTS", self.failpoints(failpoints))
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -377,7 +387,7 @@ orb_types:
             .env("ORBD_CAPACITY_MEMORY_MIB", (2048 * n).to_string())
             .env("RUST_LOG", "info,orbd=debug")
             .env("NO_COLOR", "1")
-            .env("FAILPOINTS", failpoints)
+            .env("FAILPOINTS", self.failpoints(failpoints))
             .envs(self.agent_env.iter().cloned())
             .envs(self.pools.get(id).map(|p| ("ORBD_POOL", p)))
             .stdin(Stdio::null())
@@ -823,11 +833,17 @@ impl Drop for Cluster {
     }
 }
 
-pub fn wait_until(timeout: Duration, what: &str, mut f: impl FnMut() -> bool) {
+/// Waits for `what`. A busy machine needs longer than any test expects, so nothing fails before a
+/// minute: a test in which the time matters uses [`wait_within`].
+pub fn wait_until(timeout: Duration, what: &str, f: impl FnMut() -> bool) {
+    wait_within(timeout.max(Duration::from_secs(60)), what, f);
+}
+
+pub fn wait_within(timeout: Duration, what: &str, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {
         assert!(start.elapsed() < timeout, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

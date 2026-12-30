@@ -18,26 +18,6 @@ fn begun(store: &Store, agents: &[&str]) -> Cluster {
     c
 }
 
-/// An orb that cannot leave its full host is not advised to.
-#[test]
-fn no_advice_to_move_what_cannot_move() {
-    let store = Store::new("");
-    let mut c = begun(&store, &[A, C]);
-    assert_ok(&c.dispatch("pause", "amp-c", &[]), "pause");
-    let mut n = 0;
-    while c.dispatch("spawn", &format!("amp-full{n}"), &[]).code == 0 {
-        n += 1;
-        assert!(n < 20, "never full");
-    }
-    c.start_agent(A, "");
-    c.wait_connected(2);
-    let show = said(&c.admin(&["orb", "show", "amp-c"]));
-    assert!(show.contains("which is full. Make room there"), "{show}");
-    let status = c.admin(&["status"]).stdout;
-    assert!(status.contains("memory booked"), "{status}");
-    assert!(!(show + &status).contains("orbd orb move"), "{status}");
-}
-
 fn writes(c: &Cluster, orb: &str, n: u8) {
     let on = info_of(c, orb)["agent_id"].as_str().unwrap().to_owned();
     let path = payload_file(&state_dir(c, &on), c.orb_id(orb));

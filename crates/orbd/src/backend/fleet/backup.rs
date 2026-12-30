@@ -917,6 +917,10 @@ fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
         "SELECT 1 FROM commands WHERE orb_id = ?1 AND status <> 'terminal' AND accepted_ms IS NULL
             AND json_extract(action_json, '$.kind') IN ('spawn', 'resume') AND created_ms > ?2",
     )?;
+    let mut deleting = c.prepare_cached(
+        "SELECT 1 FROM commands WHERE orb_id = ?1 AND status <> 'terminal'
+            AND json_extract(action_json, '$.kind') = 'delete'",
+    )?;
     let mut overruled = c.prepare_cached("SELECT 1 FROM overruled WHERE orb_id = ?1")?;
     let now = unix_ms_now();
     let before = now.saturating_sub(MARK_AFTER.as_millis() as u64) as i64;
@@ -928,7 +932,14 @@ fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
         };
         let at = At::of(&orb);
         let ours = match at {
-            At::Deleted => orb.last_issued_generation > last.generation,
+            // Or it heard only of the use before. One that was restored since is not at the agent
+            // that deleted it, or has had later commands, or was put there after the delete.
+            At::Deleted => {
+                orb.last_issued_generation > last.generation
+                    || last.known
+                        && last.at == At::Agent(host(&orb.location))
+                        && last.at_ms <= orb.observation.observed_at_unix_ms
+            }
             _ => last.known,
         };
         // The store knows of something later than this database, as that a deleted orb was
@@ -948,7 +959,9 @@ fn unsaid(c: &Connection) -> Result<Vec<Unsaid>> {
                     _ => now,
                 },
                 at,
-                generation: orb.last_issued_generation,
+                // A delete under way is still to be heard of, as a later one.
+                generation: orb.last_issued_generation
+                    - u64::from(deleting.exists([id.to_string()])?),
                 elsewhere,
             });
         }
@@ -1123,7 +1136,7 @@ impl Backups {
             None => String::new(),
         };
         Ok(Self {
-            remote: Remote::new(bucket, 0, PATIENCE, &ca)?,
+            remote: Remote::new(bucket, 0, crate::wait(PATIENCE), &ca)?,
             key_file: c
                 .key_file
                 .clone()
@@ -1679,13 +1692,13 @@ impl Backups {
 
     /// Waits a while as long as agents fetch orbs, unless `orb` is about to be moved.
     async fn let_fetches_pass(&self, orb: OrbId) {
-        let until = Instant::now() + GIVE_WAY;
+        let until = Instant::now() + crate::wait(GIVE_WAY);
         loop {
             {
                 let now = self.now();
                 let mut all = now.restores.values();
-                let busy =
-                    all.any(|(_, got)| got.elapsed() < FETCHING) && !now.hurried.contains(&orb);
+                let busy = all.any(|(_, got)| got.elapsed() < crate::wait(FETCHING))
+                    && !now.hurried.contains(&orb);
                 if !busy || Instant::now() >= until {
                     return;
                 }
@@ -1989,7 +2002,7 @@ impl Inner {
     async fn count_backups(&self, b: &Backups) {
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(COUNT) => {}
+                _ = tokio::time::sleep(crate::wait(COUNT)) => {}
                 _ = self.shutdown.cancelled() => return,
             }
             let read = self.db.call(|c| {
@@ -2028,7 +2041,7 @@ impl Inner {
             let mut clearing = clear::Clearing::default();
             while b.is_open() {
                 tokio::select! {
-                    _ = tokio::time::sleep(TICK) => {}
+                    _ = tokio::time::sleep(crate::wait(TICK)) => {}
                     _ = self.shutdown.cancelled() => return,
                 }
                 if !b.is_open() {
@@ -2074,7 +2087,7 @@ impl Inner {
 
     /// Tries until the store is open. False: the coordinator stops.
     async fn open_store(&self, b: &Backups) -> bool {
-        let mut wait = Duration::from_secs(5);
+        let mut wait = crate::wait(Duration::from_secs(5));
         loop {
             let ask = b.now().use_bucket.take();
             let r = tokio::select! {
@@ -2520,7 +2533,7 @@ impl Inner {
         };
         let id = hex::encode(manifest.id);
         let ending = format!("-{id}-{}", if r.complete { "full" } else { "part" });
-        let like = format!("%{ending}");
+        let (like, by) = (format!("%{ending}"), self.location(agent));
         // It was, and the answer got lost, or this process ended before it was all written down.
         let done: Option<(Row, bool)> = self
             .db
@@ -2530,6 +2543,10 @@ impl Inner {
                     return Ok(None);
                 };
                 let settled = store::get_orb(c, r.orb)?.is_some_and(|o| r.is_current(&o));
+                if settled {
+                    // An agent that was not answered has said since that it has no copy.
+                    crate::coordinator::add_copy(c, r.orb, &by, &r.version)?;
+                }
                 Ok(Some((r, settled)))
             })
             .await

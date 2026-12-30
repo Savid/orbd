@@ -259,15 +259,15 @@ const fn secs(s: u64) -> Duration {
 async fn a_write_that_comes_too_late_costs_no_processes() {
     let _one = ONE_AT_A_TIME.lock().await;
     let host = Host::new();
-    let mut orb = host.runs(7, "1", secs(6));
+    let mut orb = host.runs(7, "1", secs(3));
     let began = Instant::now();
-    let r = host.sleep(&orb, Sleep::OrRunOn, secs(3)).await;
+    let r = host.sleep(&orb, Sleep::OrRunOn, secs(3) / 2).await;
     assert!(matches!(r, Err(RuntimeError::DeadlineExceeded)), "{r:?}");
-    assert!(began.elapsed() >= secs(6), "returned during the write");
+    assert!(began.elapsed() >= secs(3), "returned during the write");
     assert_eq!(orb.pauses(), 1);
     host.assert_runs_on(&mut orb).await;
 
-    let r = host.sleep(&orb, Sleep::OrRunOn, secs(4)).await;
+    let r = host.sleep(&orb, Sleep::OrRunOn, secs(2)).await;
     let why = r.unwrap_err().to_string();
     assert!(why.contains("would come too late"), "{why}");
     assert_eq!(orb.pauses(), 1);
@@ -280,29 +280,28 @@ async fn a_write_that_comes_too_late_costs_no_processes() {
 async fn a_write_that_hangs_keeps_no_other_orb_waiting() {
     let _one = ONE_AT_A_TIME.lock().await;
     let host = Host::new();
-    let mut moved = host.runs(7, "1", secs(14));
+    let mut moved = host.runs(7, "1", secs(5));
     let mut other = host.runs(8, "1", Duration::ZERO);
     let began = Instant::now();
-    let pause = |after: u64, work: u64| {
+    let pause = |after: Duration, work: Duration| {
         let (host, other) = (&host, &other);
         async move {
-            tokio::time::sleep(secs(after)).await;
-            (
-                host.sleep(other, Sleep::Write, secs(work)).await,
-                began.elapsed(),
-            )
+            tokio::time::sleep(after).await;
+            (host.sleep(other, Sleep::Write, work).await, began.elapsed())
         }
     };
-    // As both have the same time in all, and it begins a second later.
-    let (hung, (paused, at)) =
-        tokio::join!(host.sleep(&moved, Sleep::OrRunOn, secs(8)), pause(1, 6));
+    // As both have the same time in all, and it begins half a second later.
+    let (hung, (paused, at)) = tokio::join!(
+        host.sleep(&moved, Sleep::OrRunOn, secs(4)),
+        pause(secs(1) / 2, secs(3))
+    );
     paused.unwrap();
-    assert!(at < secs(7), "{at:?}");
+    assert!(at < secs(4), "{at:?}");
     assert!(
         matches!(hung, Err(RuntimeError::DeadlineExceeded)),
         "{hung:?}"
     );
-    assert!(began.elapsed() >= secs(14));
+    assert!(began.elapsed() >= secs(5));
     host.assert_runs_on(&mut moved).await;
     assert!(other.process.wait().is_ok());
     let seen = host.rt.inspect(other.def.id).await.unwrap();

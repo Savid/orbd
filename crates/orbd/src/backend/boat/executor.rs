@@ -549,7 +549,7 @@ impl Ctx {
 
     /// [`SPARE_WAIT`], or less where that would leave too little for the rest.
     fn spare_wait(&self) -> Duration {
-        SPARE_WAIT.min(self.remaining() / 4)
+        crate::wait(SPARE_WAIT).min(self.remaining() / 4)
     }
 
     /// The orb's files are gone: refuses to start it empty in their place.
@@ -738,7 +738,7 @@ impl Executor {
                 // A few tries, so that one lost answer does not count as an outage.
                 for _ in 0..3 {
                     match e.api.probe().await {
-                        Err(e) if e.unanswered() => tokio::time::sleep(POLL).await,
+                        Err(e) if e.unanswered() => tokio::time::sleep(crate::wait(POLL)).await,
                         _ => break,
                     }
                 }
@@ -747,7 +747,7 @@ impl Executor {
                     tracing::warn!(error = %format!("{err:#}"), "looking at Boat's sandboxes");
                 }
                 drop(e);
-                tokio::time::sleep(if down { WATCH_DOWN } else { WATCH }).await;
+                tokio::time::sleep(crate::wait(if down { WATCH_DOWN } else { WATCH })).await;
             }
         });
     }
@@ -1629,9 +1629,9 @@ impl Executor {
             let had_disk = b.had_disk(r, found.as_ref());
             let Some(sb) = found else {
                 if (b.sandbox_id.is_some() || had_disk)
-                    && wrong.get_or_insert_with(Instant::now).elapsed() < MISSING_WAIT
+                    && wrong.get_or_insert_with(Instant::now).elapsed() < crate::wait(MISSING_WAIT)
                 {
-                    ctx.sleep(POLL).await?;
+                    ctx.sleep(crate::wait(POLL)).await?;
                     continue;
                 }
                 if had_disk {
@@ -1712,7 +1712,7 @@ impl Executor {
                         self.record_start(op, &mut start, StartKind::ExistingDiskColdBoot)
                             .await?;
                     }
-                    ctx.sleep(POLL).await?;
+                    ctx.sleep(crate::wait(POLL)).await?;
                 }
                 "archived" if sb.data_expired_at.is_some() => return Err(expired(ctx, &sb)),
                 // It provably never ran, so nothing is lost with it.
@@ -1732,9 +1732,10 @@ impl Executor {
                 "error"
                     if had_disk
                         && !resumed
-                        && wrong.get_or_insert_with(Instant::now).elapsed() < ERROR_WAIT =>
+                        && wrong.get_or_insert_with(Instant::now).elapsed()
+                            < crate::wait(ERROR_WAIT) =>
                 {
-                    ctx.sleep(POLL).await?;
+                    ctx.sleep(crate::wait(POLL)).await?;
                 }
                 "archived" | "error" if !resumed && had_disk => {
                     if sb.state == "error" {
@@ -1763,7 +1764,7 @@ impl Executor {
                     }
                     resumed = true;
                 }
-                "archived" => ctx.sleep(POLL).await?,
+                "archived" => ctx.sleep(crate::wait(POLL)).await?,
                 "error" => {
                     return Err(failed(
                         FailureCode::BackendFailure,
@@ -1917,13 +1918,15 @@ impl Executor {
                         ProcessDisposition::NotApplicable,
                     ));
                 }
-                None if missing.get_or_insert_with(Instant::now).elapsed() >= MISSING_WAIT => {
+                None if missing.get_or_insert_with(Instant::now).elapsed()
+                    >= crate::wait(MISSING_WAIT) =>
+                {
                     ctx.log(&format!("Boat has no sandbox {id} any more"));
                     self.owe_stop(orb).await?;
                     return Ok(paused(observed(None, had_disk), ProcessDisposition::Lost));
                 }
                 Some("archiving") => {}
-                _ if stop_sent.is_none_or(|t| t.elapsed() >= STOP_RESEND) => {
+                _ if stop_sent.is_none_or(|t| t.elapsed() >= crate::wait(STOP_RESEND)) => {
                     ctx.log(&format!(
                         "stopping Boat sandbox {id} (Boat keeps its disk, not its processes)"
                     ));
@@ -1939,7 +1942,7 @@ impl Executor {
                 }
                 _ => {}
             }
-            ctx.sleep(POLL).await?;
+            ctx.sleep(crate::wait(POLL)).await?;
             found = self
                 .call(ctx, "reading the Boat sandbox", || self.api.get(&id))
                 .await?;

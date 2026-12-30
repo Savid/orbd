@@ -406,7 +406,7 @@ fn random_orbs_through_the_store() {
     let seeds = AtomicU64::new(from.parse().unwrap());
     let to: u64 = to.parse().unwrap();
     std::thread::scope(|s| {
-        for _ in 0..2 {
+        for _ in 0..6 {
             s.spawn(|| {
                 loop {
                     let seed = seeds.fetch_add(1, SeqCst);

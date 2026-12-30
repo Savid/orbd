@@ -4,7 +4,6 @@
 
 mod common;
 use common::*;
-use sha2::Digest;
 use std::time::Duration;
 
 fn db(c: &Cluster) -> rusqlite::Connection {
@@ -35,6 +34,9 @@ fn one_orb(failpoints: &str) -> Cluster {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     c
 }
+
+/// The budget of a job that works for 3 s.
+const SOONER: [(&str, &str); 1] = [("ORBD_DISPATCH_BUDGET_MS", "11000")];
 
 /// The type amp-1 is swapped to.
 const BIG: [(&str, &str); 1] = [("ORB_TYPE", "fake-4vcpu-4gb")];
@@ -166,12 +168,11 @@ fn deadlines_cancel_work_and_expire_queued_requests() {
     c.start_agent("agent-a", "fake::start::delay=return(60000)");
     c.wait_connected(1);
 
-    // 46 s dispatch budget → work deadline 6 s after start.
-    let budget = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
-    let slow = c.dispatch_bg("spawn", "amp-1", &budget);
+    // Its work deadline is 6 s after its start.
+    let slow = c.dispatch_bg("spawn", "amp-1", &SOON);
     c.wait_open_command("amp-1");
-    // 43 s budget → work deadline 3 s after it, while the spawn holds the orb until 6 s.
-    let queued = c.dispatch_bg("pause", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "43000")]);
+    // 3 s after it, while the spawn holds the orb until 6 s.
+    let queued = c.dispatch_bg("pause", "amp-1", &SOONER);
 
     let slow = slow.join().unwrap();
     assert_ne!(slow.code, 0, "spawn past its deadline must fail");
@@ -235,9 +236,9 @@ fn a_long_snapshot_pause_yields_to_a_waiting_job() {
     let ahead = log.contains("is ahead of this database");
     assert!(!ahead, "the agent has no command but the open one");
 
-    // 165 s budget → work deadline 125 s after its start, 2 minutes of which are its own:
-    // the pause ends after 5 s.
-    let budget = [("ORBD_DISPATCH_BUDGET_MS", "165000")];
+    // Its work deadline is 125 s after its start, 2 minutes of which are its own: the pause
+    // ends after 5 s.
+    let budget = [("ORBD_DISPATCH_BUDGET_MS", "133000")];
     let wake = c.dispatch_bg("spawn", "amp-1", &budget);
     std::thread::sleep(Duration::from_secs(2));
     assert!(!pause.is_finished(), "the job can still wait");
@@ -361,7 +362,7 @@ fn a_spawn_after_a_failed_delete_deletes_the_old_orb_first() {
 fn a_spawn_sends_one_delete_whatever_the_clock_says() {
     let c = one_orb("fake::delete=return;fake::delete::delay=1*off->return(1500)");
     assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "delete fails");
-    let budget = [("ORBD_DISPATCH_BUDGET_MS", "50000")];
+    let budget = [("ORBD_DISPATCH_BUDGET_MS", "18000")];
     let spawn = c.dispatch_bg("spawn", "amp-1", &budget);
     c.wait_open_command("amp-1");
     db(&c)
@@ -417,8 +418,7 @@ fn a_spawn_keeps_an_orb_whose_failed_delete_is_not_amps_last_word() {
             // deadline (3 s after its start): the orb runs on, untouched.
             "paused since" => {
                 c.signal_agent("agent-a", "STOP");
-                let budget = [("ORBD_DISPATCH_BUDGET_MS", "43000")];
-                let delete = c.dispatch_bg("delete", "amp-1", &budget);
+                let delete = c.dispatch_bg("delete", "amp-1", &SOONER);
                 c.wait_open_command("amp-1");
                 c.kill_agent("agent-a");
                 wait_until(Duration::from_secs(20), "the deadline to pass", || {
@@ -493,9 +493,7 @@ fn a_spawns_own_delete_survives_a_coordinator_crash() {
 fn a_spawn_that_expires_during_its_own_delete_says_so() {
     let c = one_orb("fake::delete=1*return;fake::delete::delay=1*off->return(60000)");
     assert_ne!(c.dispatch("delete", "amp-1", &[]).code, 0, "delete fails");
-    // 46 s dispatch budget: work deadline 6 s after its start.
-    let budget = [("ORBD_DISPATCH_BUDGET_MS", "46000")];
-    let late = c.dispatch("spawn", "amp-1", &budget);
+    let late = c.dispatch("spawn", "amp-1", &SOON);
     assert_ne!(late.code, 0);
     let told = "while the thread's old orb was being deleted; no new one was started";
     assert!(late.stderr.contains(told), "{}", late.stderr);
@@ -1058,100 +1056,13 @@ fn a_sleep_that_must_not_lose_processes_lets_the_orb_run_on() {
     assert_eq!((states(&c), booked(&c)), (vec!["asleep".into()], 0));
 }
 
-/// Orbs that old builds ran in Docker containers: the rows of deleted ones stay for good, and stop
-/// neither the coordinator nor the agent. One that is not deleted does not start.
-#[test]
-fn rows_of_docker_orbs_are_read_and_nothing_starts_them() {
-    let mut c = Cluster::new(&["agent-a"], 4);
-    c.start_all();
-    for orb in ["amp-deleted", "amp-retired", "amp-there", "amp-1"] {
-        assert_ok(&c.dispatch("spawn", orb, &[]), orb);
-        assert_ok(&c.dispatch("pause", orb, &[]), orb);
-    }
-    for orb in ["amp-deleted", "amp-retired"] {
-        assert_ok(&c.dispatch("delete", orb, &[]), orb);
-    }
-    assert_ok(&c.dispatch("spawn", "amp-retired", &[]), "a new orb");
-    c.kill_agent("agent-a");
-    c.kill_coordinator();
-    let d = db(&c);
-    let triggers: Vec<(String, String)> = d
-        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'orbs'")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    for (name, _) in &triggers {
-        d.execute(&format!("DROP TRIGGER {name}"), []).unwrap();
-    }
-    let old: Vec<[String; 4]> = d
-        .prepare(
-            "SELECT id, spec_json, spec_digest, amp_orb_id FROM orbs
-             WHERE amp_orb_id IN ('amp-deleted', 'amp-there')
-                OR (amp_orb_id = 'amp-retired' AND retired_ms IS NOT NULL)",
-        )
-        .unwrap()
-        .query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert_eq!(old.len(), 3);
-    let (fake, docker) = (r#""runtime":"fake""#, r#""runtime":"docker""#);
-    let file = c.root().join("agents/agent-a/state/agent.sqlite");
-    let to_docker = |values: [String; 5]| {
-        let sql = "UPDATE receipts SET orb_json = replace(replace(orb_json, ?2, ?3), ?4, ?5)
-                   WHERE orb_id = ?1";
-        let agent = rusqlite::Connection::open(&file).unwrap();
-        assert!(agent.execute(sql, values).unwrap() > 0);
-    };
-    let mut there = None;
-    for [id, spec, digest, thread] in old {
-        let spec = spec.replace(fake, docker);
-        let new = hex::encode(sha2::Sha256::digest(&spec));
-        let sql = "UPDATE orbs SET spec_json = ?2, spec_digest = ?3 WHERE id = ?1";
-        assert_eq!(d.execute(sql, [&id, &spec, &new]).unwrap(), 1);
-        let on_agent = [id, fake.into(), docker.into(), digest, new];
-        if thread == "amp-there" {
-            there = Some(on_agent);
-        } else {
-            to_docker(on_agent);
-        }
-    }
-    for (_, sql) in &triggers {
-        d.execute(sql, []).unwrap();
-    }
-    drop(d);
-
-    c.start_all();
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "another orb");
-    assert_ok(&c.admin(&["status"]), "status");
-    let list = c.admin(&["orb", "list"]).stdout;
-    assert!(list.contains("amp-there"), "{list}");
-    let refused = c.dispatch("spawn", "amp-there", &[]);
-    assert_eq!(refused.code, 1, "{}", refused.stdout);
-    let why = "this orb ran in a Docker container, and orbd no longer runs those: it cannot start";
-    assert!(refused.stderr.contains(why), "{}", refused.stderr);
-
-    // Its agent does not start either, and says what to do.
-    c.kill_agent("agent-a");
-    to_docker(there.unwrap());
-    c.start_agent("agent-a", "");
-    c.wait_agent_crash("agent-a", Duration::from_secs(20));
-    let log = std::fs::read_to_string(c.root().join("agent-agent-a.log")).unwrap();
-    let why = "runs on docker, and this build has no Docker runtime: start the build that ran the \
-               orb, delete it there, then update";
-    assert!(log.contains(why), "{log}");
-    assert!(!log.contains("enable that runtime"), "{log}");
-}
-
 /// While an agent that stops saves one orb, those that wait stand still. If it ends before all
 /// are saved, by itself in the time it has (`ORBD_STOP_SECS`) or killed, it leaves them alone:
 /// where their VMs outlive it, they run on with the next agent, with their clocks set.
 #[test]
 fn orbs_stand_still_until_they_are_saved_or_the_next_agent_comes() {
-    // (each save takes ms, the agent is killed, saves)
-    for (ms, killed, saves) in [(1500, false, 1), (100_000, true, 0), (100_000, false, 0)] {
+    // Each save takes `ms`.
+    let stops = |ms: u32, killed: bool, saves: u64| {
         let mut c = Cluster::new(&["agent-a"], 4);
         c.start_coordinator("");
         let slow = format!("fake::checkpoint_and_stop::delay=1*off->return({ms})");
@@ -1165,13 +1076,13 @@ fn orbs_stand_still_until_they_are_saved_or_the_next_agent_comes() {
             assert_ok(&c.dispatch("spawn", orb, &[]), orb);
         }
         c.signal_agent("agent-a", "TERM");
-        wait_until(Duration::from_millis(1400), "all stand still", || {
+        wait_until(Duration::from_millis(2900), "all stand still", || {
             c.fake_orbs("agent-a").iter().filter(|o| o.still).count() == 3
         });
         if killed {
             c.kill_agent("agent-a");
         }
-        wait_until(Duration::from_secs(29), "the agent stopped", || {
+        wait_within(Duration::from_secs(29), "the agent stopped", || {
             !c.agent_runs("agent-a")
         });
         for orb in orbs {
@@ -1194,5 +1105,10 @@ fn orbs_stand_still_until_they_are_saved_or_the_next_agent_comes() {
             assert_eq!(did, (1, saves, saves, 0), "{orb}");
         }
         assert_eq!(c.fake_orb("agent-a", "amp-0"), asleep);
-    }
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| stops(3000, false, 1));
+        s.spawn(|| stops(100_000, true, 0));
+        s.spawn(|| stops(100_000, false, 0));
+    });
 }

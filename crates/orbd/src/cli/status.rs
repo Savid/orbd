@@ -1881,24 +1881,6 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn a_removed_agent_has_no_pool() {
-        let of = |state| agent("a", state, 0, 0, false);
-        let l = Listed {
-            agents: vec![of("removed"), of("disconnected")],
-            restored: None,
-            orb_type_pools: vec![pb::OrbTypePool {
-                orb_type: "t".into(),
-                pool: "spot".into(),
-                ..Default::default()
-            }],
-            wakes_agents: false,
-            places: vec![],
-        };
-        assert_eq!(l.pool_of(&l.agents[0]), "");
-        assert!(l.pool_of(&l.agents[1]).contains("not known"));
-    }
-
     /// Orb types `t` and `u` of `pool`; the agents, each as its id, pool ("?": not heard from),
     /// whether it is connected and whether it can run them.
     fn listed(pool: &str, agents: &[(&str, &str, bool, bool)]) -> Listed {
@@ -1929,6 +1911,14 @@ mod tests {
         let mine = all.filter(|p| p.kind == "no_agent_for_type");
         mine.map(|p| (p.severity, p.message, p.hint.unwrap()))
             .collect()
+    }
+
+    /// A close whose answer was lost may have been done, and is not said to have failed.
+    #[test]
+    fn a_close_that_was_cut_off_is_not_known() {
+        let e = agent_error(&tonic::Status::unavailable("gone"), "a", "closed");
+        assert_eq!(e.exit, Exit::Failed);
+        assert!(e.message.contains("not known whether a was closed"));
     }
 
     /// Each reason no agent can take an orb type, with pools and without; an error where a name

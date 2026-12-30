@@ -46,6 +46,15 @@ macro_rules! crash_point {
     };
 }
 
+/// How long to wait where that is `usual`: `FAILPOINTS="waits=return(<n>)"` divides it by `n`,
+/// as tests cannot wait for minutes.
+pub(crate) fn wait(usual: std::time::Duration) -> std::time::Duration {
+    #[cfg(feature = "failpoints")]
+    fail::fail_point!("waits", |n| usual
+        / n.and_then(|n| n.parse().ok()).unwrap_or(1));
+    usual
+}
+
 /// Applies `FAILPOINTS="name=actions;name2=actions"` (feature `failpoints` only).
 pub fn configure_failpoints() {
     #[cfg(feature = "failpoints")]

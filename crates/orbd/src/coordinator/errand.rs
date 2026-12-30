@@ -725,7 +725,7 @@ impl Core {
         let Some(e) = self.errands.get_mut(&orb.id) else {
             return Ok(None);
         };
-        if e.told.is_none_or(|t| t.elapsed() > TELL) {
+        if e.told.is_none_or(|t| t.elapsed() > crate::wait(TELL)) {
             e.told = Some(Instant::now());
             let m = format!("the orb moves to {}: {}", name(&e.to), e.phase);
             self.send_progress(head.invocation_id, m);

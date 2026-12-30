@@ -33,7 +33,13 @@ impl Deadlines {
     pub fn from_remaining(budget: JobBudget, now_ms: u64, remaining_ms: u64) -> Self {
         let whole = budget.dispatch.as_millis() as u64;
         let used = whole.saturating_sub(remaining_ms);
-        Self::from_start(budget, now_ms.saturating_sub(used))
+        let mut d = Self::from_start(budget, now_ms.saturating_sub(used));
+        // What is kept for the cleanup and the answer.
+        let end = d.dispatch_ms;
+        let kept = |from| crate::wait(std::time::Duration::from_millis(end - from));
+        d.cleanup_ms = end - kept(d.cleanup_ms).as_millis() as u64;
+        d.work_ms = end - kept(d.work_ms).as_millis() as u64;
+        d
     }
 }
 

@@ -230,7 +230,9 @@ impl Core {
     async fn free(&mut self, k: &Kept) -> Result<()> {
         let key = (k.orb.id, k.agent.clone());
         match self.freeing.going.get(&key) {
-            Some(g) if g.step != Step::Told || g.since.elapsed() < RESEND => return Ok(()),
+            Some(g) if g.step != Step::Told || g.since.elapsed() < crate::wait(RESEND) => {
+                return Ok(());
+            }
             _ => {}
         }
         let at = at_agent(&k.orb, &k.agent);

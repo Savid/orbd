@@ -542,20 +542,6 @@ fn without_kernel_messages(console: &str) -> String {
     out
 }
 
-/// What CI's QEMU guest printed: kernel lines landing inside the security check's.
-#[test]
-fn kernel_messages_are_taken_out() {
-    let console = "security: net.core.bpf_jit_harde[    1.801470] e2scrub_all (153) used \
-                   greatest stack depth: 12288 bytes left\nn=2\nsecurity: user-m[    1.831064] \
-                   ptrace attach of \"sh\" was attempted by \"sh\"\nem-parent=denied\n\
-                   [    2.000000] a whole kernel line\nsecurity: lsm=[x] kept\n";
-    assert_eq!(
-        without_kernel_messages(console),
-        "security: net.core.bpf_jit_harden=2\nsecurity: user-mem-parent=denied\n\
-         security: lsm=[x] kept\n"
-    );
-}
-
 /// The guest kernel's hardening, as `orbd-test-security` reports it on the console
 /// (`security: <name>=<value>`): the LSMs, the sysctls of guest/rootfs/etc/sysctl.d, and
 /// what `user` may do without capabilities.
@@ -1623,6 +1609,70 @@ fn disk_limits_apply_to_boots_and_wakes() {
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }
 
+/// The guest's services with watchdogs (3 minutes: journald, udevd) neither restart nor time
+/// out across a wake from RAM after longer than that, and the kernel reports no lockup or stall.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn a_long_hold_trips_no_watchdog() {
+    if runtime() != "firecracker" {
+        eprintln!("NOTICE: sleeps are held in RAM on Firecracker only; skipped");
+        return;
+    }
+    let mut c = cluster(1);
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "20");
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let one = orb_dir(&c);
+    wait_marker(&one);
+    wait_progress(&one, (0, 0));
+    let pid = vmm_pid(&one).expect("a VMM");
+
+    let watchdogs = |orb: &Path| -> String {
+        printed(orb)
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("watchdog-check ").map(str::to_owned))
+            .unwrap_or_default()
+    };
+    wait_until(Duration::from_secs(60), "a watchdog check", || {
+        !watchdogs(&one).is_empty()
+    });
+    let held_from = watchdogs(&one);
+    let mark = console(&one).len();
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause (held)");
+    std::thread::sleep(Duration::from_secs(200));
+    let before = counts(&one);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake after a long hold");
+    assert_eq!(vmm_pid(&one), Some(pid));
+    wait_progress(&one, before);
+    // Past the watchdogs' return (10 s after the wake) and a few checks.
+    std::thread::sleep(Duration::from_secs(40));
+    let after = watchdogs(&one);
+    eprintln!("watchdogs before the hold: {held_from}; after: {after}");
+    assert_eq!(
+        after, held_from,
+        "a service with a watchdog restarted or timed out"
+    );
+    let console_after = console(&one);
+    let console_after = since(&console_after, mark);
+    for bad in [
+        "soft lockup",
+        "self-detected stall",
+        "rcu_sched detected stall",
+        "RCU stall",
+    ] {
+        assert!(
+            !console_after.contains(bad),
+            "{bad} after a long hold:\n{}",
+            tail(console_after)
+        );
+    }
+    assert_continuous(&one);
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+}
+
 /// Firecracker holds sleeps in RAM: a pause leaves the VM paused with its memory and
 /// writes no checkpoint, and a wake resumes it in place with its processes; a pause that
 /// publishes a project snapshot holds too, its disk copied from the paused VM. The held
@@ -1831,51 +1881,6 @@ fn held_sleeps_wake_in_place_and_are_written_when_needed() {
         assert_continuous(&one);
     }
     let pid = vmm_pid(&one).expect("a VMM");
-
-    // A long hold: the guest's services with watchdogs (3 minutes: journald, udevd)
-    // neither restart nor time out across a wake from RAM after longer than that, and
-    // the kernel reports no lockup or stall.
-    let watchdogs = |orb: &Path| -> String {
-        printed(orb)
-            .lines()
-            .rev()
-            .find_map(|l| l.strip_prefix("watchdog-check ").map(str::to_owned))
-            .unwrap_or_default()
-    };
-    wait_until(Duration::from_secs(60), "a watchdog check", || {
-        !watchdogs(&one).is_empty()
-    });
-    let held_from = watchdogs(&one);
-    let mark = console(&one).len();
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause (held)");
-    std::thread::sleep(Duration::from_secs(200));
-    let before = counts(&one);
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake after a long hold");
-    assert_eq!(vmm_pid(&one), Some(pid));
-    wait_progress(&one, before);
-    // Past the watchdogs' return (10 s after the wake) and a few checks.
-    std::thread::sleep(Duration::from_secs(40));
-    let after = watchdogs(&one);
-    eprintln!("watchdogs before the hold: {held_from}; after: {after}");
-    assert_eq!(
-        after, held_from,
-        "a service with a watchdog restarted or timed out"
-    );
-    let console_after = console(&one);
-    let console_after = since(&console_after, mark);
-    for bad in [
-        "soft lockup",
-        "self-detected stall",
-        "rcu_sched detected stall",
-        "RCU stall",
-    ] {
-        assert!(
-            !console_after.contains(bad),
-            "{bad} after a long hold:\n{}",
-            tail(console_after)
-        );
-    }
-    assert_continuous(&one);
 
     // The hold runs out: the checkpoint is written.
     c.kill_agent("agent-a");

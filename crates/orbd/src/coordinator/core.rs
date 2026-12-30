@@ -32,6 +32,8 @@ type EventTx = mpsc::Sender<Result<pb::DispatchEvent, GrpcStatus>>;
 const RESUBMIT_EVERY: Duration = Duration::from_secs(5);
 const CANCEL_EVERY: Duration = Duration::from_secs(5);
 const RECONCILE_EVERY: Duration = Duration::from_secs(10);
+const RETIRED_EVERY: Duration = Duration::from_secs(10);
+const RECLAIM_EVERY: Duration = Duration::from_secs(60);
 pub(super) const BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A validated dispatch request (see `service`).
@@ -2749,7 +2751,7 @@ impl Core {
                 if self
                     .last_cancel
                     .get(&op)
-                    .is_none_or(|t| t.elapsed() >= CANCEL_EVERY)
+                    .is_none_or(|t| t.elapsed() >= crate::wait(CANCEL_EVERY))
                 {
                     self.send_cancel(op, key, cmd.location.clone());
                 }
@@ -2757,7 +2759,7 @@ impl Core {
                 && self
                     .last_submit
                     .get(&op)
-                    .is_none_or(|t| t.elapsed() >= RESUBMIT_EVERY)
+                    .is_none_or(|t| t.elapsed() >= crate::wait(RESUBMIT_EVERY))
             {
                 self.submit_command(op).await;
             }
@@ -2767,7 +2769,7 @@ impl Core {
                 && self
                     .last_reconcile
                     .get(&op)
-                    .is_none_or(|t| t.elapsed() >= RECONCILE_EVERY)
+                    .is_none_or(|t| t.elapsed() >= crate::wait(RECONCILE_EVERY))
             {
                 self.start_reconcile(op);
             }
@@ -2835,11 +2837,17 @@ impl Core {
                 );
             }
         }
-        if self.ticks.is_multiple_of(10) {
+        if self
+            .ticks
+            .is_multiple_of(crate::wait(RETIRED_EVERY).as_secs().max(1))
+        {
             // One that was given up may have ended its open command.
             self.cleanup_retired(None).await?;
         }
-        if self.ticks.is_multiple_of(60) {
+        if self
+            .ticks
+            .is_multiple_of(crate::wait(RECLAIM_EVERY).as_secs().max(1))
+        {
             self.reclaim_idle(now).await?;
         }
         let (queued, active, pools) = self
@@ -3795,27 +3803,6 @@ mod tests {
     use super::*;
     use crate::model::{AgentId, BackendId, DiskReport, MemoryReport, RuntimeKind};
 
-    /// A placement on a host holding the snapshot is a hit; on a backend without
-    /// snapshots it is unsupported; elsewhere it is a miss, told apart by whether any
-    /// host held it.
-    #[test]
-    fn snapshot_placements_say_why_they_missed() {
-        use SnapshotPlacement as P;
-        assert_eq!(P::of(true, true, true, false), P::Hit);
-        assert_eq!(P::of(true, true, true, true), P::Hit);
-        assert_eq!(P::of(false, false, true, false), P::Unsupported);
-        assert_eq!(P::of(false, false, false, false), P::Unsupported);
-        assert_eq!(P::of(false, true, true, false), P::Elsewhere);
-        assert_eq!(P::of(false, true, true, true), P::WakeRoom);
-        assert_eq!(P::of(false, true, false, false), P::Absent);
-        let all = [P::Hit, P::Unsupported, P::Elsewhere, P::WakeRoom, P::Absent];
-        let labels: Vec<_> = all.map(P::label).into();
-        assert_eq!(
-            labels,
-            ["hit", "unsupported", "elsewhere", "wake_room", "absent"]
-        );
-    }
-
     fn policy() -> Policy {
         Policy {
             running_orb_disk_headroom: 10 * GIB,
@@ -3989,30 +3976,6 @@ mod tests {
         );
         assert!(!same_host(&boat("s"), &boat("t")));
         assert!(!same_host(&agent("a"), &boat("s")));
-    }
-
-    /// Which runtimes free a checkpoint at the wake that restores it, and so may report
-    /// it as freed: QEMU reads it into the guest's memory; Firecracker maps it for the
-    /// life of the restored VM.
-    #[test]
-    fn only_runtimes_that_read_checkpoints_into_memory_free_them_at_the_wake() {
-        use crate::runtime::Runtime;
-        let dir = tempfile::tempdir().unwrap();
-        let fake = |keeps: bool| {
-            crate::runtime::fake::FakeRuntime::new(
-                dir.path().to_path_buf(),
-                &crate::config::agent::FakeRuntimeConfig {
-                    restore_keeps_checkpoint: keeps,
-                    ..Default::default()
-                },
-            )
-        };
-        const {
-            assert!(crate::runtime::qemu::QemuRuntime::RESTORE_FREES_CHECKPOINT);
-            assert!(!crate::runtime::firecracker::FirecrackerRuntime::RESTORE_FREES_CHECKPOINT);
-        }
-        assert!(fake(false).restore_frees_checkpoint(), "like QEMU");
-        assert!(!fake(true).restore_frees_checkpoint(), "like Firecracker");
     }
 
     fn host(

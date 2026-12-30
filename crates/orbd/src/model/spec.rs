@@ -212,3 +212,13 @@ impl OrbSpec {
 
 pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * MIB;
+
+#[cfg(test)]
+mod tests {
+    /// The rows of deleted orbs that ran in containers stay, and stop neither process.
+    #[test]
+    fn a_retired_runtime_is_still_read() {
+        let docker: super::RuntimeKind = serde_json::from_str(r#""docker""#).unwrap();
+        assert_eq!(docker, super::RuntimeKind::Docker);
+    }
+}

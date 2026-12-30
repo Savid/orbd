@@ -4,6 +4,11 @@ name: build
 
 on:
   workflow_call:
+    inputs:
+      darwin:
+        description: Build the macOS binaries too.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -76,6 +81,7 @@ jobs:
 
   # macOS agents (Apple Silicon): orbd, and orbd-netgroup for runtime.qemu.network_group.
   darwin:
+    if: inputs.darwin
     runs-on: macos-15
     timeout-minutes: 30
     steps:

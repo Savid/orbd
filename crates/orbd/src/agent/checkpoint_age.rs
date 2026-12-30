@@ -547,33 +547,22 @@ mod tests {
         }
     }
 
-    /// A young checkpoint is kept.
+    /// Kept if young, however old if the guest did not sync its disk before it (it may not
+    /// cold-boot cleanly), and if saved hours ahead of the clock, which was wrong then.
     #[tokio::test]
-    async fn keeps_a_checkpoint_younger_than_the_max_age() {
+    async fn keeps_a_checkpoint_that_is_not_due() {
         let h = Host::new(11).await;
         assert!(h.check().await.is_none());
         h.assert_kept("11 h old").await;
-    }
-
-    /// A checkpoint saved without the guest syncing its disk is kept however old: its
-    /// disk may not cold-boot cleanly.
-    #[tokio::test]
-    async fn keeps_an_unsynced_checkpoint() {
-        let h = Host::new(48).await;
+        h.runtime_sleeps_on(3, unix_ms_now() + 3 * HOUR_MS);
+        assert!(h.check().await.is_none());
+        h.assert_kept("saved 3 h ahead").await;
+        h.runtime_sleeps_on(3, unix_ms_now() - 48 * HOUR_MS);
         let mut st = h.fake();
         st.checkpoints_unsynced = vec![3];
         h.set_fake(st);
         assert!(h.check().await.is_none());
         h.assert_kept("unsynced").await;
-    }
-
-    /// A save time hours ahead of the clock means a clock was wrong: kept.
-    #[tokio::test]
-    async fn keeps_a_checkpoint_saved_in_the_future() {
-        let h = Host::new(0).await;
-        h.runtime_sleeps_on(3, unix_ms_now() + 3 * HOUR_MS);
-        assert!(h.check().await.is_none());
-        h.assert_kept("saved 3 h ahead").await;
     }
 
     /// Checked again on the actor: an orb a wake has claimed since the sweep looked (an

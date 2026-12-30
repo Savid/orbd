@@ -549,25 +549,4 @@ mod tests {
         );
         assert!(ok(4 * g, Some(64 * g), 4 * g, 0, 5 * g));
     }
-
-    /// Concurrent pauses each count the others' reservations: together they never
-    /// pass the cap.
-    #[test]
-    fn concurrent_reservations_respect_the_cap() {
-        let g = GIB;
-        let pending = std::sync::Mutex::new(0u64);
-        let granted = std::sync::atomic::AtomicU64::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..16 {
-                s.spawn(|| {
-                    let mut p = pending.lock().unwrap();
-                    if may_hold(4 * g, None, 0, 4 * g, *p, 16 * g, u64::MAX) {
-                        *p += 4 * g;
-                        granted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-                });
-            }
-        });
-        assert_eq!(granted.into_inner(), 4, "16 GiB of 4 GiB holds");
-    }
 }

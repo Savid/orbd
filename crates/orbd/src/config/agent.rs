@@ -926,17 +926,15 @@ mod tests {
     };
     use std::time::Duration;
 
-    /// Checkpoints are kept for as long as an orb sleeps unless a max age is set; 0
-    /// (e.g. compose's `${VAR:-0}`) means unset.
+    /// Compose's `${VAR:-0}` is no age or time of 0.
     #[test]
-    fn sleep_holds_default_on_and_zero_turns_them_off() {
-        let s = AgentSection::new("/s".into());
-        assert_eq!(s.sleep_hold, Some(Duration::from_secs(5 * 60)));
+    fn zero_turns_ages_and_holds_off() {
+        assert_eq!(AgentSection::checkpoint_max_age_hours(Some(0)), None);
+        let hours = AgentSection::checkpoint_max_age_hours(Some(12));
+        assert_eq!(hours, Some(Duration::from_secs(12 * 3600)));
         assert_eq!(AgentSection::sleep_hold_minutes(Some(0)), None);
-        assert_eq!(
-            AgentSection::sleep_hold_minutes(Some(7)),
-            Some(Duration::from_secs(420))
-        );
+        let minutes = AgentSection::sleep_hold_minutes(Some(7));
+        assert_eq!(minutes, Some(Duration::from_secs(420)));
     }
 
     #[test]
@@ -959,19 +957,6 @@ mod tests {
         assert!(e.contains("ORBD_ORB_DISK_MIB_S"), "{e}");
         let e = OrbLimits::new(None, Some(10_000), None).unwrap_err();
         assert!(e.contains("ORBD_ORB_NETWORK_MIB_S"), "{e}");
-    }
-
-    #[test]
-    fn checkpoint_max_age_is_off_unless_set() {
-        assert_eq!(AgentSection::default().checkpoint_max_age, None);
-        assert_eq!(AgentSection::new("/s".into()).checkpoint_max_age, None);
-        assert_eq!(AgentSection::checkpoint_max_age_hours(None), None);
-        assert_eq!(AgentSection::checkpoint_max_age_hours(Some(0)), None);
-        assert_eq!(
-            AgentSection::checkpoint_max_age_hours(Some(12)),
-            Some(Duration::from_secs(12 * 3600))
-        );
-        assert!(AgentSection::checkpoint_max_age_hours(Some(u64::MAX)).is_some());
     }
 
     #[test]

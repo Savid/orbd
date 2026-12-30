@@ -245,7 +245,7 @@ pub async fn run(config: CoordinatorConfig, shutdown: CancellationToken) -> Resu
     );
     core.backups = Some(admin.backups());
     if config.backup.is_some() {
-        core.hold_jobs = Some(std::time::Instant::now() + core::HOLD_JOBS);
+        core.hold_jobs = Some(std::time::Instant::now() + crate::wait(core::HOLD_JOBS));
         let begin = |c: &mut _| store::expect_hosts(c, crate::model::unix_ms_now());
         db_for_admin.call(begin).await?;
     }

@@ -125,7 +125,7 @@ impl Trip {
         }
         let begun = *self.begun.get_or_insert_with(Instant::now);
         let last = got.map_or(begun, |g| g.max(begun));
-        self.still = (last.elapsed() > STILL).then_some(last);
+        self.still = (last.elapsed() > crate::wait(STILL)).then_some(last);
         self.doubted &= self.still.is_some();
     }
 }
@@ -344,11 +344,11 @@ impl Core {
         }
         let s = match store.stored(orb.id, v).await {
             Ok(s) => s,
-            Err(_) if self.pulls.started.elapsed() < SETTLE => return Ok(Ok(())),
+            Err(_) if self.pulls.started.elapsed() < crate::wait(SETTLE) => return Ok(Ok(())),
             Err(e) => return away(format!("{e:#}")),
         };
         let host = self.orb_host(to, orb);
-        if !host.connected && self.pulls.started.elapsed() < SETTLE {
+        if !host.connected && self.pulls.started.elapsed() < crate::wait(SETTLE) {
             return Ok(Ok(()));
         }
         let Some(can) = host.store.filter(|h| h.needs == s.record.needs) else {
@@ -451,7 +451,7 @@ impl Core {
         if self
             .told_store
             .get(&inv)
-            .is_some_and(|t| t.elapsed() < TELL)
+            .is_some_and(|t| t.elapsed() < crate::wait(TELL))
         {
             return;
         }
@@ -498,7 +498,7 @@ impl Core {
         let Some(t) = self.pulls.trips.get_mut(&orb) else {
             return;
         };
-        if t.told.is_some_and(|t| t.elapsed() < TELL) {
+        if t.told.is_some_and(|t| t.elapsed() < crate::wait(TELL)) {
             return;
         }
         t.told = Some(Instant::now());
@@ -563,7 +563,7 @@ impl Core {
                     && self.closed(at).is_none()
                     && fits(h)
                     && restores(h)
-                    && h.away.is_some_and(|a| a < RESTART)
+                    && h.away.is_some_and(|a| a < crate::wait(RESTART))
             })
         };
         let unknown = || {
@@ -604,7 +604,7 @@ impl Core {
 
     /// Whether this process has only just started, and may not know much yet.
     pub(super) fn settling(&self) -> bool {
-        self.pulls.started.elapsed() < SETTLE
+        self.pulls.started.elapsed() < crate::wait(SETTLE)
     }
 
     /// The host that is to have the orb, and whether it can restore its memory. None: to be
@@ -926,7 +926,7 @@ impl Core {
     }
 
     pub(super) async fn tick_trips(&mut self) -> Result<()> {
-        let settling = self.pulls.started.elapsed() < SETTLE;
+        let settling = self.pulls.started.elapsed() < crate::wait(SETTLE);
         let ids: Vec<OrbId> = self.pulls.trips.keys().copied().collect();
         for id in ids {
             let orb = self.db.call(move |c| store::get_orb(c, id)).await?;
@@ -950,20 +950,21 @@ impl Core {
             } else if !host.connected {
                 (t.ordered, t.shown) = (None, None);
                 let since = t.away.get_or_insert_with(Instant::now).elapsed();
-                if since > GONE && !settling {
+                if since > crate::wait(GONE) && !settling {
                     self.end_trip(id, Some("it went away".into())).await?;
                 }
             } else {
                 t.away = None;
                 t.look(store.as_ref().and_then(|s| s.progress(t.id).1));
-                let in_vain = t.urgent && t.still.is_some_and(|s| s.elapsed() > IN_VAIN);
+                let in_vain =
+                    t.urgent && t.still.is_some_and(|s| s.elapsed() > crate::wait(IN_VAIN));
                 if in_vain && !t.doubted && t.shown != Some(false) && !sent {
                     t.doubted = true;
                     let at = name(&t.at);
                     self.prove(&orb, at).await?;
                 }
                 let t = self.pulls.trips.get(&id);
-                if t.is_some_and(|t| t.ordered.is_none_or(|o| o.elapsed() > RESEND)) {
+                if t.is_some_and(|t| t.ordered.is_none_or(|o| o.elapsed() > crate::wait(RESEND))) {
                     self.order_trip(&orb).await?;
                 }
             }

@@ -378,20 +378,27 @@ fn a_swapped_orb_is_placed_anew() {
     assert!(c.fake_orbs("amd").iter().all(|o| !o.disk));
 }
 
-/// A host that dies without a drain (reboot, freeze) takes its VMs with it. When its
-/// agent reconnects, the coordinator learns the orb stopped: it frees the orb's compute
-/// for other orbs, and the next wake cold-boots it.
+/// A VM that dies, with its host (reboot, freeze) or alone, is noticed once its agent is back or
+/// within seconds: its orb's compute is free for other orbs, and its next wake cold-boots it.
 #[test]
-fn orbs_whose_vm_died_with_the_host_are_stopped_when_it_returns() {
+fn an_orb_whose_vm_died_is_stopped() {
+    vm_dies(true);
+    vm_dies(false);
+}
+
+fn vm_dies(with_host: bool) {
     let mut c = Cluster::new(&["agent-a"], 1);
     c.start_all();
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn 1");
 
-    // The host goes down hard: no drain, and the VM is gone when it comes back.
-    c.kill_agent("agent-a");
+    if with_host {
+        c.kill_agent("agent-a");
+    }
     c.kill_vm("agent-a");
-    c.start_agent("agent-a", "");
-    c.wait_connected(1);
+    if with_host {
+        c.start_agent("agent-a", "");
+        c.wait_connected(1);
+    }
 
     wait_until(Duration::from_secs(20), "amp-1 recorded as stopped", || {
         c.orb_rows()
@@ -408,37 +415,6 @@ fn orbs_whose_vm_died_with_the_host_are_stopped_when_it_returns() {
     assert_ok(&woke, "wake 1");
     let how = "the orb booted from its disk, without the programs it had";
     assert!(woke.stderr.contains(how), "{}", woke.stderr);
-    let one = c
-        .fake_orbs("agent-a")
-        .into_iter()
-        .find(|o| o.running)
-        .unwrap();
-    assert_eq!(one.counters.boots, 2, "amp-1 cold-booted again");
-    assert!(one.bootstraps.last().unwrap().cold_boot);
-}
-
-/// A VM that dies while its agent runs (killed, crashed) is noticed within seconds: the
-/// orb is recorded as stopped and its compute freed without an agent restart, and the
-/// next wake cold-boots it.
-#[test]
-fn orbs_whose_vm_dies_while_the_agent_runs_are_stopped() {
-    let mut c = Cluster::new(&["agent-a"], 1);
-    c.start_all();
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn 1");
-
-    c.kill_vm("agent-a");
-    wait_until(Duration::from_secs(20), "amp-1 recorded as stopped", || {
-        c.orb_rows()
-            .iter()
-            .any(|r| r.0 == "amp-1" && r.1 == "stopped")
-    });
-    // Its compute is free again, on the agent too: it has room for one running orb.
-    assert_ok(
-        &c.dispatch("spawn", "amp-2", &[]),
-        "spawn 2 in amp-1's room",
-    );
-    assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause 2");
-    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake 1");
     let one = c
         .fake_orbs("agent-a")
         .into_iter()

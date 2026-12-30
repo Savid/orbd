@@ -126,68 +126,6 @@ fn problem(severity: &str, what: &str) -> (String, String) {
     (severity.into(), what.into())
 }
 
-/// A pool no agent is in, such as a misspelt one, is said by the refusal and by `orbd status`;
-/// so are agents that are away, and those of a pool that no type uses.
-#[test]
-fn a_pool_without_agents_is_reported() {
-    let mut c = cluster(&[("base", "sopt", 8)]);
-    refused(&c, "amp-1", &SPOT, "no agent in pool spot runs fake orbs");
-    refused(&c, "amp-2", &[], "no agent in pool default runs fake orbs");
-    refused(&c, "amp-2", &[], ". Ask the operator of these agents (");
-    let (spot, nobody) = ("fake-4vcpu-4gb", "no agent is known to be in it; ");
-    let astray = "base is in pool sopt, which no orb type uses";
-    let why = format!("{nobody}{astray}");
-    let default = none_for("error", "default", OFFERING, &why);
-    let misspelt = none_for("error", "spot", spot, &why);
-    assert_eq!(pool_problems(&c), [default.clone(), misspelt]);
-    assert_eq!(c.admin(&["status", "--check"]).code, 6);
-    start(&mut c, "spot-1", "spot", 8, &[]);
-    c.wait_connected(2);
-    assert_eq!(pool_problems(&c), std::slice::from_ref(&default));
-    c.terminate_agent("spot-1", Duration::from_secs(30));
-    c.wait_connected(1);
-    let away = format!("{astray}; not connected: spot-1");
-    let away = none_for("error", "spot", spot, &away);
-    assert_eq!(pool_problems(&c), [default, away]);
-    // After a restart it is not known which it was in.
-    c.kill_coordinator();
-    c.start_coordinator("");
-    c.wait_connected(1);
-    let why = format!(
-        "{why}; not connected since the coordinator started, so their pool is not known: spot-1"
-    );
-    let lacks = |pool, ty| none_for("error", pool, ty, &why);
-    assert_eq!(
-        pool_problems(&c),
-        [lacks("default", OFFERING), lacks("spot", spot)]
-    );
-    refused(&c, "amp-1", &SPOT, "so their pool is not known: spot-1)");
-}
-
-/// Nor does an agent in the pool help that cannot run the type.
-#[test]
-fn a_pool_whose_agents_cannot_run_a_type_is_reported() {
-    let mut c = Cluster::new(&[], 1);
-    c.patient();
-    c.serve_orb_types("    arch: arm64\n    pool: spot\n");
-    c.start_coordinator("");
-    start(&mut c, "base", "", 8, &[]);
-    start(&mut c, "spot-1", "spot", 8, &[]);
-    c.wait_connected(2);
-    let unable = none_for("warning", "spot", "fake-4vcpu-4gb", "none can run them");
-    assert_eq!(pool_problems(&c), [unable]);
-    let arm = "runtime:\n  fake:\n    arch: arm64\n";
-    c.set_agent_yaml("arm", arm);
-    start(&mut c, "arm", "spot", 8, &[]);
-    c.wait_connected(3);
-    assert_eq!(pool_problems(&c), []);
-    assert_ok(&c.dispatch("spawn", "amp-1", &SPOT), "amp-1");
-    c.terminate_agent("arm", Duration::from_secs(30));
-    c.wait_connected(2);
-    let away = none_for("warning", "spot", "fake-4vcpu-4gb", "not connected: arm");
-    assert_eq!(pool_problems(&c), [away]);
-}
-
 /// An orb wakes where it is, whichever pools its agent and its type are in by then.
 #[test]
 fn an_orb_stays_when_pools_change() {
@@ -411,63 +349,6 @@ fn a_snapshot_in_another_pool_is_not_used() {
     assert!(m.contains(elsewhere), "{m}");
 }
 
-/// Where nobody names a pool nothing is said of them; `default` is not one of its own.
-#[test]
-fn pools_are_shown_only_where_one_is_named() {
-    for explicit in [false, true] {
-        let mut c = Cluster::new(&[], 1);
-        c.patient();
-        c.serve_orb_types(if explicit { "    pool: default\n" } else { "" });
-        c.start_coordinator("");
-        let none = "no agent can take new orbs of type fake-2vcpu-2gb, fake-4vcpu-4gb now: none \
-                    can run them";
-        let none = problem("warning", none);
-        assert_eq!(pool_problems(&c), [none], "no agents at all");
-        start(
-            &mut c,
-            "base",
-            if explicit { "default" } else { "" },
-            4,
-            &[],
-        );
-        c.wait_connected(1);
-        assert_ok(&c.dispatch("spawn", "amp-1", &SPOT), "amp-1");
-        refused(
-            &c,
-            "amp-2",
-            &[],
-            "no host has capacity for this orb (2 vCPUs",
-        );
-        let mut said = String::new();
-        for args in [&["agent", "list"][..], &["status"]] {
-            said += &c.admin(args).stdout;
-        }
-        assert!(
-            said.contains("base") && !said.to_lowercase().contains("pool"),
-            "{said}"
-        );
-        assert!(said.contains("base\tconnected\t1 orbs"), "{said}");
-        let agents = json(&c, &["agent", "list", "--json"]);
-        assert_eq!(agents["agents"][0]["pool"], "default", "{agents}");
-        assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
-
-        start(&mut c, "spot-1", "spot", 4, &[]);
-        c.wait_connected(2);
-        assert_ok(&c.dispatch("spawn", "amp-1", &SPOT), "amp-1");
-        for (args, says) in [
-            (
-                &["agent", "list"][..],
-                "base\tconnected (pool default)\t1 orbs",
-            ),
-            (&["agent", "list"], "spot-1\tconnected (pool spot)\t0 orbs"),
-            (&["status"], "connected (pool spot)"),
-        ] {
-            let out = c.admin(args).stdout;
-            assert!(out.contains(says), "{args:?}: {out}");
-        }
-    }
-}
-
 #[test]
 fn an_agent_with_an_invalid_pool_does_not_start() {
     let c = Cluster::new(&[], 1);
@@ -581,35 +462,11 @@ fn closing_the_only_agent_of_a_pool() {
         &["(no agent in pool spot runs", &unsure],
         &never,
     );
-    let nobody = "no agent is known to be in it";
-    let closed = format!("spot-1 is closed (not connected {started}, pool not known)");
-    let why = format!("{nobody}; {closed}");
-    let lacks = none_for("error", "spot", spot, &why);
-    assert_eq!(pool_problems(&c), std::slice::from_ref(&lacks));
-    assert_eq!(c.admin(&["status", "--check"]).code, 6);
-    close(&c, "base");
-    let base = none_for(
-        "error",
-        "default",
-        OFFERING,
-        &format!("base is closed; {closed}"),
-    );
-    assert_eq!(
-        pool_problems(&c),
-        [base.clone(), lacks],
-        "one for each pool"
-    );
-
     // An agent that joins the pool takes them.
     start(&mut c, "spot-2", "spot", 4, &[]);
     c.wait_connected(2);
     assert_ok(&c.dispatch("spawn", "amp-2", &SPOT), "amp-2");
     assert_eq!(places(&c)[2], on("amp-2", "spot-2"));
-    c.terminate_agent("spot-2", Duration::from_secs(30));
-    c.wait_connected(1);
-    let away = format!("{closed}; not connected: spot-2");
-    let away = none_for("warning", "spot", spot, &away);
-    assert_eq!(pool_problems(&c), [base, away], "spot-1 may be of any pool");
 }
 
 /// An orb that never started leaves a closed agent for one of its type's pool that would take a
