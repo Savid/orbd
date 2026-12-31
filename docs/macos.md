@@ -21,8 +21,10 @@ An Apple Silicon Mac can run arm64 orbs, in QEMU. Run the coordinator on a machi
 
 4. [Block your network](#block-your-network-with-pf). Without that, no orb starts.
 
-5. Run `orbd agent` as your own user, e.g. from a LaunchAgent. Set `ORBD_JOIN`, `ORBD_STATE_DIR` to a
-   directory of yours, and `ORBD_AGENT_CONFIG` to the file below. Set the plist's `ExitTimeOut` to 60.
+5. Run `orbd agent` as your own user, e.g. from a LaunchAgent. Set `ORBD_JOIN` to a
+   [token for a new host](setup.md#add-a-host), `ORBD_STATE_DIR` to a directory of yours,
+   `ORBD_AGENT_CONFIG` to the file below, and [`ORBD_IMAGE_ALLOW`](security.md#limit-the-images). Set
+   the plist's `ExitTimeOut` to 60.
 
 6. Add an orb type with `arch: arm64` to `orbd.yaml`.
 
@@ -64,7 +66,7 @@ macOS cannot give an orb a network of its own. So orbs run with a group of their
 
 ## Check it
 
-`orbd doctor -c <config file>` checks the tools and that `pf` blocks the group. The agent checks that too,
+`orbd doctor -c <config-file>` checks the tools and that `pf` blocks the group. The agent checks that too,
 and starts orbs only while it holds.
 
 It cannot check that your rules cover your whole network. This must fail:

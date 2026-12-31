@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# End to end check of orbd's container image as deployed (see the README): a coordinator
-# container and a zero-config agent container (the README's flags, not --privileged)
-# joined with `orbd join-token`, jobs sent through the coordinator's dispatch socket with
-# `orbd dispatch` (as `amp orb provider` runs them), then a real `docker stop` / `docker
-# start` of the agent with a running QEMU orb and a running Firecracker orb.
+# End to end check of orbd's container image as deployed: a coordinator and an agent container
+# from examples/compose.yaml (not --privileged), joined with `orbd join-token`, jobs sent
+# through the coordinator's dispatch socket with `orbd dispatch` (as `amp orb provider` runs
+# them), then a real `docker stop` / `docker start` of the agent with a running QEMU orb and a
+# running Firecracker orb.
 #
 #   container-e2e.sh IMAGE ROOTFS
 #
@@ -133,25 +133,44 @@ images:
 EOF
 chmod 0644 "$work"/*.yaml
 
-docker network create "$id" >/dev/null
-docker run -d --name "$coord" --network "$id" -v "$coord:/var/lib/orbd" \
-    -v "$work/orbd.yaml:/etc/orbd/orbd.yaml:ro" "$image" coordinator >/dev/null
+# No --privileged. SYS_ADMIN is for the jails' and sandboxes' namespaces and mounts, which Docker's
+# AppArmor profile would deny; NET_ADMIN for taps and nftables; a writable /proc/sys (systempaths)
+# for forwarding.
+# The containers as users start them, from examples/compose.yaml, but with names of their own, no
+# published port, and the test's image and root disk.
+cp "$(dirname "$0")/../../../examples/compose.yaml" "$work/"
+mkdir "$work/tokens"
+cat >"$work/compose.override.yaml" <<EOF
+services:
+  coordinator: { image: "$image", container_name: "$coord", ports: !reset [] }
+  agent:
+    image: "$image"
+    container_name: "$agent"
+    volumes:
+      - $work/agent.yaml:/etc/orbd/agent.yaml:ro
+      - $rootfs:/fixture/rootfs.ext4:ro
+volumes: { orbd: { name: "$coord" }, orbd-agent: { name: "$agent" } }
+networks: { default: { name: "$id" } }
+EOF
+compose() { docker compose -p "$id" --project-directory "$work" "$@" >/dev/null || fail "compose $*"; }
+compose up -d coordinator
 wait_for 30 "the dispatch socket" docker exec "$coord" test -S /var/lib/orbd/dispatch.sock
 coord_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$coord")
 token=$(docker exec "$coord" orbd join-token agent-1)
-# Exactly the documented agent flags (README): no --privileged. SYS_ADMIN is for the jails'
-# and sandboxes' namespaces and mounts, which Docker's AppArmor profile would deny; NET_ADMIN
-# for taps and nftables; a writable /proc/sys (systempaths) for forwarding. The QEMU orb type
-# gives its orb /dev/kvm, which agents allow only with ORBD_NESTED_KVM=true. Sleeps are
-# written at once (no hold in RAM) so a paused orb has no VMM; the KVM gates cover holds.
-docker run -d --name "$agent" --network "$id" --stop-timeout 300 -e ORBD_STOP_SECS=300 \
-    --cap-add SYS_ADMIN --cap-add NET_ADMIN --device /dev/kvm --device /dev/net/tun \
-    --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
-    -v "$agent:/var/lib/orbd" -v "$work/agent.yaml:/etc/orbd/agent.yaml:ro" \
-    -v "$rootfs:/fixture/rootfs.ext4:ro" -e "ORBD_JOIN=$token" -e ORBD_DISK_RESERVE_GIB=2 \
-    -e ORBD_AGENT_CONFIG=/etc/orbd/agent.yaml -e ORBD_GUEST_NETWORK=10.200.0.0/24 \
-    -e "ORBD_EGRESS_ALLOW=tcp:$coord_ip:7443," -e ORBD_NESTED_KVM=true \
-    -e ORBD_SLEEP_HOLD_MINUTES=0 "$image" agent >/dev/null
+# The QEMU orb type gives its orb /dev/kvm, which agents allow only with ORBD_NESTED_KVM=true.
+# Sleeps are written at once (no hold in RAM) so a paused orb has no VMM; the KVM gates cover
+# holds.
+cat >"$work/.env" <<EOF
+ORBD_JOIN=$token
+ORBD_IMAGE_ALLOW=$orb_image
+ORBD_DISK_RESERVE_GIB=2
+ORBD_AGENT_CONFIG=/etc/orbd/agent.yaml
+ORBD_GUEST_NETWORK=10.200.0.0/24
+ORBD_EGRESS_ALLOW=tcp:$coord_ip:7443,
+ORBD_NESTED_KVM=true
+ORBD_SLEEP_HOLD_MINUTES=0
+EOF
+compose up -d agent
 wait_for 60 "the agent to connect" connected
 agent_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$agent")
 echo "== agent-1 connected ($agent_ip)"
@@ -206,8 +225,11 @@ for rt in $runtimes; do
     echo "== $rt after wake: counter pid=$p n=${n[$rt]}"
 done
 
-# docker stop: SIGTERM, then SIGKILL after --stop-timeout. The agent must drain (save
+# docker stop: SIGTERM, then SIGKILL after stop_grace_period. The agent must drain (save
 # the running orbs) and exit by itself.
+for c in "$coord" "$agent"; do # their restart policy would hide a crash
+    [ "$(docker inspect -f '{{.RestartCount}}' "$c")" = 0 ] || fail "$c was restarted"
+done
 t=$SECONDS
 docker stop "$agent" >/dev/null
 echo "== docker stop took $((SECONDS - t))s"

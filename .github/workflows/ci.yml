@@ -319,8 +319,8 @@ jobs:
         env:
           GATES: ${{ matrix.gates }}
         run: |
-          # The README's agent flags (no --privileged), plus SYS_PTRACE for the gates
-          # themselves: they inspect jailed VMMs through /proc/<pid>/root.
+          # The agent's flags in examples/compose.yaml (no --privileged), plus SYS_PTRACE for
+          # the gates themselves: they inspect jailed VMMs through /proc/<pid>/root.
           previous=
           if [ "${{ matrix.part }}" = rest ]; then
             previous="-e ORBD_KVM_PREVIOUS_AGENT=$PWD/previous/orbd -e ORBD_KVM_PREVIOUS_GUEST=$PWD/previous/orbd-guest"
@@ -337,7 +337,7 @@ jobs:
       - if: matrix.suite == 'qemu' && matrix.part == 'rest'
         name: Root-only unit tests in the image
         # The VMM and DNS codec jails, the disk tools and image sandbox as deployed: root in the image with
-        # the README's agent flags. ORBD_TEST_JAIL=1 turns a skipped test into a failure.
+        # the agent's flags. ORBD_TEST_JAIL=1 turns a skipped test into a failure.
         # Docker's default seccomp refuses pivot_root, so the jail takes its fallback
         # there; seccomp=unconfined runs its pivot_root path too.
         run: |

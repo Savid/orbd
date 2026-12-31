@@ -25,59 +25,47 @@ Amp is a coding agent, and an orb is the computer that one of its threads works 
 
 ## Quick start
 
-You need an x86_64 Linux machine with Docker, `/dev/kvm`, 16 GB of memory and 50 GB of free disk.
+You need an x86_64 Linux machine with Docker Compose 2.24 or later, `/dev/kvm`, 16 GB of memory and 50 GB
+of free disk.
 
 **1. In Amp,** open **Settings → Orbs** and add an orb provider. Copy its token, shown only once.
 Add the orb type `2vcpu-4gb` to the provider and make it the default.
 
-**2. Save the token:** paste it into the file that this opens.
+**2. Get the files,** and paste the token into the last one, which this opens:
 
 ```sh
-mkdir -p orbd/tokens && cd orbd && install -m 600 /dev/null tokens/provider && nano tokens/provider
+mkdir -p orbd/tokens && cd orbd
+url=https://raw.githubusercontent.com/samcm/orbd/main/examples
+curl -fsSL $url/compose.yaml -o compose.yaml $url/one-host.yaml -o orbd.yaml
+touch tokens/provider && chmod 600 tokens/provider && nano tokens/provider
 ```
 
-**3. Start the coordinator:**
+**3. Start the coordinator,** and with a token from it the agent:
 
 ```sh
-cat > orbd.yaml <<'EOF'
-config_version: v2
-public_url: https://orbd:7443
-provider: { token_file: /etc/orbd/tokens/provider }
-orb_types:                               # the same names as in Amp
-  - { id: 2vcpu-4gb, vcpus: 2, memory_mib: 4096, disk_gib: 40 }
-EOF
-docker network create orbd
-docker run -d --name orbd --network orbd --restart unless-stopped -p 7443:7443 \
-  -v orbd:/var/lib/orbd -v "$PWD/orbd.yaml:/etc/orbd/orbd.yaml:ro" \
-  -v "$PWD/tokens:/etc/orbd/tokens:ro" ghcr.io/samcm/orbd coordinator
+docker compose up -d coordinator
+token=$(docker exec orbd orbd join-token host-1) && echo "ORBD_JOIN=$token" >> .env
+docker compose up -d
 ```
 
-**4. Start the agent:**
-
-```sh
-token=$(docker exec orbd orbd join-token host-1) &&
-docker run -d --name orbd-agent --network orbd --restart unless-stopped \
-  --stop-timeout 300 -e ORBD_STOP_SECS=300 \
-  --cap-add SYS_ADMIN --cap-add NET_ADMIN --device /dev/kvm --device /dev/net/tun \
-  --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
-  -v orbd-agent:/var/lib/orbd -e ORBD_JOIN="$token" \
-  -e ORBD_IMAGE_ALLOW='us-central1-docker.pkg.dev/amp-prod-0/amp-orb/*' ghcr.io/samcm/orbd agent
-```
-
-**5. Wait for Amp's image,** several GB. The log is silent meanwhile. Then check:
+**4. Wait for Amp's image,** several GB. The log is silent meanwhile. Then check:
 
 ```sh
 docker logs -f orbd-agent       # until "image ready", then Ctrl-C
 docker exec orbd orbd status    # host-1 is connected, no problems
 ```
 
-**6. In Amp,** start a thread with **Orb → Self-Hosted** and your provider.
+If not, see [Find out what is wrong](docs/operations.md#find-out-what-is-wrong).
+
+**5. In Amp,** start a thread with **Orb → Self-Hosted** and your provider.
 
 **Push work that matters, and never delete the two volumes:** `orbd-agent` holds your orbs, `orbd`
 the keys and records.
 
 ## Documentation
 
+- [Examples](examples/README.md): a complete `orbd.yaml` for each common setup, and what a coding agent
+  needs to know
 - [Setup](docs/setup.md): more hosts, orb types, `/dev/kvm`, disks, reboots
 - [Operations](docs/operations.md): repair, move, update, back up
 - [Security](docs/security.md): what an orb can reach

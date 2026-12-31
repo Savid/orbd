@@ -1,0 +1,7 @@
+# orbd.yaml for one machine. Orbs sleep on its disk.
+config_version: v2
+public_url: https://orbd:7443
+provider: { token_file: /etc/orbd/tokens/provider }
+
+orb_types:                             # the same names as in Amp
+  - { id: 2vcpu-4gb, vcpus: 2, memory_mib: 4096, disk_gib: 40 }

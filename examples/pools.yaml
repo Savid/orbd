@@ -1,0 +1,16 @@
+# orbd.yaml for servers that take all orbs, and a desktop that helps when they are full. The desktop
+# has ORBD_POOL=desktop in its .env.
+config_version: v2
+public_url: https://orbd:7443
+extra_urls: [https://192.0.2.10:7443]  # CHANGE: this machine's address, for the others
+provider: { token_file: /etc/orbd/tokens/provider }
+
+pools:
+  default: { overflow: desktop }       # without this line, the desktop gets only its own type
+
+orb_types:                             # the same names as in Amp
+  - { id: 2vcpu-4gb, vcpus: 2, memory_mib: 4096, disk_gib: 40 }
+  - { id: desktop-8vcpu-16gb, vcpus: 8, memory_mib: 16384, disk_gib: 80, pool: desktop }
+
+# With an object store, add `backup:` from several-hosts.yaml. Without one, an orb that started on the
+# desktop always wakes there.

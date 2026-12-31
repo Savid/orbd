@@ -48,21 +48,21 @@ it stays away, the orb starts from its disk. If there is one and it is full, an 
 [pool overflows](setup.md#steer-orbs-with-pools) goes on in the other pool, or else starts from its disk,
 in its own pool first. Without such a pool the wake is refused, and the refusal says what you can do.
 
-Hosts trust the memory that other hosts stored. An agent with `-e ORBD_FOREIGN_MEMORY=refuse` does not:
+Hosts trust the memory that other hosts stored. An agent with `ORBD_FOREIGN_MEMORY=refuse` does not:
 there, orbs of other hosts start from their disks.
 
 ## What stays on its host
 
 - Orbs that run, and those that fell asleep in the last minutes
 - Orbs with `/dev/kvm`, orbs on Macs, and orbs on Boat
-- Orbs that started on an agent with `-e ORBD_STORE=off`
+- Orbs that started on an agent with `ORBD_STORE=off`
 
 These are lost with their host. Until they are stored, they wake only there, and not while it is full. An
 orb that is stored and runs again loses what it did since.
 
 ## Hosts on a slow network
 
-`-e ORBD_STORE_UPLOAD_MBIT=260` and `-e ORBD_STORE_DOWNLOAD_MBIT=170` limit what an agent sends and
+`ORBD_STORE_UPLOAD_MBIT=260` and `ORBD_STORE_DOWNLOAD_MBIT=170` limit what an agent sends and
 fetches, all its orbs together. Waking an orb there can then take longer than Amp waits. The fetch goes
 on, and the next message finds it further along or done.
 

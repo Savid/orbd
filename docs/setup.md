@@ -2,6 +2,15 @@
 
 What comes after the [quick start](../README.md#quick-start).
 
+## Change `orbd.yaml`
+
+Edit it, then restart the coordinator. Running orbs go on.
+
+```sh
+docker restart orbd
+docker exec orbd orbd status    # if it cannot connect after some seconds, see `docker logs orbd`
+```
+
 ## Check a host
 
 ```sh
@@ -15,41 +24,50 @@ docker exec orbd-agent orbd doctor
 
 ## Add an orb type
 
-Add a line to `orb_types` in `orbd.yaml`, and the same name in Amp. Then run `docker restart orbd`.
+Add a line to `orb_types` in [`orbd.yaml`](#change-orbdyaml), and the same name in Amp.
 All fields are in [`orbd.example.yaml`](../orbd.example.yaml).
 
 An orb keeps its type. To change it, [swap the orb](operations.md#change-an-orbs-size-or-type).
 
 ## Add a host
 
-Give the coordinator an address that the other host can reach, in `orbd.yaml`:
+Give the coordinator an address that the other host can reach, in [`orbd.yaml`](#change-orbdyaml):
 
 ```yaml
 extra_urls: [https://192.0.2.10:7443]    # the first host's address
 ```
 
-Restart it, and make a token for the new host:
+Then make a token for the new host, with that address:
 
 ```sh
-docker restart orbd
 docker exec orbd orbd join-token host-2 --url https://192.0.2.10:7443
 ```
 
-On the new host, run step 4 of the quick start with `token='<this token>' &&` as its first line, and
-without `--network orbd`.
-Then `docker exec orbd orbd agent list` shows both.
+On the new host, start only the agent. Its [settings](#change-an-agents-settings), such as `ORBD_POOL`, go
+into `.env` before the last line:
+
+```sh
+mkdir -p orbd && cd orbd
+curl -fsSLO https://raw.githubusercontent.com/samcm/orbd/main/examples/compose.yaml
+echo 'ORBD_JOIN=<this token>' >> .env
+docker compose up -d agent
+```
+
+Then `docker exec orbd orbd agent list` shows both. If not, see `docker logs orbd-agent` on the new host.
+If it dials an address that it cannot reach, add `ORBD_COORDINATOR_URL=https://192.0.2.10:7443` to `.env`,
+and run the last line again.
 
 Give each host a name of its own. After you remove a host, its name cannot be used again.
 
 ## Change an agent's settings
 
-They are environment variables, listed by `orbd agent --help`. Run
-`docker stop orbd-agent && docker rm orbd-agent`, then its `docker run` with the new `-e`, but without
-`ORBD_JOIN`.
+They are environment variables, listed by `docker exec orbd-agent orbd agent --help`. Add them to `.env`
+next to `compose.yaml` on its host, one `NAME=value` per line, and run `docker compose up -d agent` there.
+Running orbs are saved and go on.
 
 ## Allow `/dev/kvm`
 
-Set `kvm: true` on an orb type. Start the agents that may run it with `-e ORBD_NESTED_KVM=true`.
+Set `kvm: true` on an orb type. Set `ORBD_NESTED_KVM=true` on the agents that may run it.
 
 This [opens more of the host's kernel](security.md#keep-host-kernels-current) to orbs. These orbs stay
 on their host: they do not go to the [store](store.md) and cannot be moved.
@@ -59,7 +77,7 @@ on their host: they do not go to the [store](store.md) and cannot be moved.
 New orbs go to the host with the most room, but not to one that is much busier than another. The same
 goes for orbs that wake from the [store](store.md) on another host. `orbd status` shows how busy each is.
 
-- **Pool:** an orb type with `pool: spot` goes only to hosts with `-e ORBD_POOL=spot`. The name is yours
+- **Pool:** an orb type with `pool: spot` goes only to hosts with `ORBD_POOL=spot`. The name is yours
   to choose. Hosts and types without one are in the pool `default`.
 - **Overflow:** with `pools: { default: { overflow: desktop } }` in `orbd.yaml`, orbs of pool `default` go
   to hosts of pool `desktop` when none of their own can take them. Those that wake from the store do too,
@@ -76,7 +94,8 @@ stay where they are.
 New orbs then share space with the image and start faster. On ext4, each is a full copy. Do this for a new
 agent. One that has orbs loses them, so [empty it](operations.md#empty-a-host) first.
 
-- Mount an XFS disk, and start the agent with `-v /srv/orbd:/var/lib/orbd` instead of the volume.
+- Mount an XFS disk, and write `/srv/orbd:/var/lib/orbd` in `compose.yaml` instead of
+  `orbd-agent:/var/lib/orbd`.
 - On btrfs, use a subvolume. Run `chattr +C` on it while it is empty. Never defragment or snapshot it.
 - Turn on `fstrim.timer`, and `allow-discards` on LUKS. Otherwise freed space does not reach the drive.
 
@@ -99,14 +118,16 @@ An agent that stops saves the memory of its running orbs, one after the other. O
 lose their programs, but keep their files. The quick start allows 5 minutes. An SSD that writes 80 MB/s
 needs about 13 seconds per GiB.
 
-To allow more, raise `--stop-timeout` and `ORBD_STOP_SECS` to the same number of seconds. Keep Docker's
+To allow more, [set](#change-an-agents-settings) `ORBD_STOP_SECS=900`, for example. Keep Docker's
 `TimeoutStopSec` above it.
 
 ## Metrics and alerts
 
-Set `metrics_listen: 0.0.0.0:9464` in `orbd.yaml`, and `-e ORBD_METRICS_LISTEN=0.0.0.0:9465` for an agent.
+Set `metrics_listen: 0.0.0.0:9464` in `orbd.yaml`, and `ORBD_METRICS_LISTEN=0.0.0.0:9465` for an agent.
 Both serve Prometheus metrics at `/metrics`, **without a password**. So publish the port only where your
-Prometheus reaches it: run the containers again with, for example, `-p 127.0.0.1:9464:9464`.
+Prometheus reaches it, in `compose.yaml`: `ports: ["7443:7443", "127.0.0.1:9464:9464"]` for the
+coordinator, and `ports: ["127.0.0.1:9465:9465"]` for the agent. Then run `docker compose up -d`,
+on hosts without the coordinator `docker compose up -d agent`.
 
 For alerts, run `docker exec orbd orbd status --check`. If something is wrong, it does not exit with 0.
 

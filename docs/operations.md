@@ -63,7 +63,7 @@ Running orbs go on without it. None starts, wakes or sleeps until it is back.
 1. Make sure that the old coordinator stays off.
 2. Unpack the copy on another machine. Start the coordinator there at the same `public_url`, but without
    `provider:`.
-3. If its address changed, start the agents with `-e ORBD_COORDINATOR_URL=<url>`, and list it in
+3. If its address changed, start the agents with `ORBD_COORDINATOR_URL=<url>`, and list it in
    `extra_urls`.
 4. Once all agents are connected, follow `orbd status`. With a store, wait until it no longer says that
    orbs are not backed up. Then put `provider:` back and restart. **Not earlier:** a message to an orb
@@ -140,14 +140,14 @@ have others: then it runs orbs from the other hosts only from their files.
 after the other:
 
 ```sh
-docker pull ghcr.io/samcm/orbd                   # on every machine
-docker stop orbd && docker rm orbd               # then its `docker run` again
-docker stop orbd-agent && docker rm orbd-agent   # then its `docker run` again, without ORBD_JOIN
+docker compose pull
+docker compose up -d coordinator    # only on its machine
+docker compose up -d agent          # then the next host, once `orbd status` shows this one connected
 ```
 
-- **Always `docker stop` an agent.** `docker rm -f` and `docker kill` lose the programs of its running
-  orbs.
-- **Never delete the volumes.**
+- **Never `docker rm -f`, `docker kill` or `docker compose kill` an agent.** Its running orbs lose their
+  programs.
+- **Never delete the volumes,** e.g. with `docker compose down -v`.
 
 ## Back up the coordinator
 

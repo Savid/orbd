@@ -1,4 +1,5 @@
-//! `orbd.example.yaml` and the pages in `docs/` cannot go stale unnoticed.
+//! `orbd.example.yaml`, the `orbd.yaml` files in `examples/`, and the commands, agent settings and
+//! links in the pages cannot go stale unnoticed. `container-e2e.sh` runs `examples/compose.yaml`.
 
 use orbd::config::coordinator::CoordinatorConfig;
 use std::path::{Path, PathBuf};
@@ -119,6 +120,102 @@ fn the_example_has_every_setting() {
     }
 }
 
+/// The files in `dir`, as `dir/name`.
+fn files(dir: &str) -> Vec<String> {
+    let all = std::fs::read_dir(root().join(dir)).unwrap();
+    all.map(|f| format!("{dir}/{}", f.unwrap().file_name().to_str().unwrap()))
+        .collect()
+}
+
+#[test]
+fn the_examples_load() {
+    let mut loaded = 0;
+    for f in files("examples") {
+        if f.ends_with(".yaml") && f != "examples/compose.yaml" {
+            load(&read(&f)).unwrap_or_else(|e| panic!("{f}: {e}"));
+            loaded += 1;
+        }
+    }
+    assert!(loaded > 0);
+}
+
+/// The Markdown pages that users read.
+fn pages() -> Vec<String> {
+    let mut pages = vec!["README.md".into(), "guest/README.md".into()];
+    pages.push("examples/README.md".into());
+    pages.extend(files("docs"));
+    pages
+}
+
+#[test]
+fn the_commands_and_agent_settings_in_the_pages_exist() {
+    let orbd = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_orbd"))
+            .args(args)
+            .arg("--help")
+            .output()
+            .unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.success(), text(&out.stdout) + &text(&out.stderr))
+    };
+    let known = orbd(&["agent"]).1;
+    let mut commands = 0;
+    for page in pages() {
+        let text = read(&page);
+        // In a line of a code block, or between backticks: `orbd ...`, or `docker exec orbd orbd ...`.
+        let mut code = false;
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                code = !code;
+                continue;
+            }
+            let parts = if code {
+                vec![line]
+            } else {
+                line.split('`').skip(1).step_by(2).collect()
+            };
+            for part in parts {
+                let part = part.split(" #").next().unwrap().trim();
+                let part = match part.split_once("docker exec ") {
+                    Some((_, exec)) => {
+                        let c = exec.split_once(" orbd ").map_or("", |(_, c)| c);
+                        c.strip_prefix("orbd ").unwrap_or(c) // after `-it orbd`
+                    }
+                    None => part.strip_prefix("orbd ").unwrap_or(""),
+                };
+                let args: Vec<&str> = part
+                    .split([')', '|', '&'])
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .filter(|a| *a != "…")
+                    .collect();
+                if !args.is_empty() {
+                    let (ok, out) = orbd(&args);
+                    assert!(ok, "{page}: orbd {part}: {out}");
+                    commands += 1;
+                }
+            }
+        }
+    }
+    assert!(commands > 20, "only {commands} commands found");
+    for page in pages().into_iter().chain(files("examples")) {
+        let text = read(&page);
+        for name in text.split(|c: char| !(c.is_ascii_uppercase() || c == '_')) {
+            let agents = name.starts_with("ORBD_") && name != "ORBD_CONFIG";
+            let has = |end| known.contains(&format!("[env: {name}{end}"));
+            assert!(!agents || has("]") || has("="), "{page}: {name}");
+        }
+        // What the pages download is there: `url=` in the README is that of examples/.
+        for (url, dir) in [("$url/", "examples/"), ("/samcm/orbd/main/", "")] {
+            for file in text.split(url).skip(1) {
+                let file = file.split_whitespace().next().unwrap();
+                assert!(root().join(dir).join(file).exists(), "{page}: {file}");
+            }
+        }
+    }
+}
+
 /// The anchors GitHub gives a page's headings.
 fn anchors(page: &str) -> Vec<String> {
     let mut code = false;
@@ -139,11 +236,7 @@ fn anchors(page: &str) -> Vec<String> {
 
 #[test]
 fn links_between_the_pages_lead_somewhere() {
-    let mut pages = vec!["README.md".to_owned(), "guest/README.md".to_owned()];
-    for f in std::fs::read_dir(root().join("docs")).unwrap() {
-        pages.push(format!("docs/{}", f.unwrap().file_name().to_str().unwrap()));
-    }
-    for page in pages {
+    for page in pages() {
         for link in read(&page).split("](").skip(1) {
             let link = link.split(')').next().unwrap();
             if link.starts_with("https://") {

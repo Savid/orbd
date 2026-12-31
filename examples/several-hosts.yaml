@@ -1,0 +1,18 @@
+# orbd.yaml for several machines with an object store: a sleeping orb wakes on any of them.
+# Without a store, leave out `backup:`. Orbs then wake only on the machine where they started.
+config_version: v2
+public_url: https://orbd:7443
+extra_urls: [https://192.0.2.10:7443]  # CHANGE: this machine's address, for the others
+provider: { token_file: /etc/orbd/tokens/provider }
+
+orb_types:                             # the same names as in Amp
+  - { id: 2vcpu-4gb, vcpus: 2, memory_mib: 4096, disk_gib: 40 }
+
+backup:
+  endpoint: http://192.0.2.20:8333     # CHANGE: as every machine reaches it, without the bucket
+  region: us-east-1                    # CHANGE for AWS; others mostly take this
+  # CHANGE: exists, is empty, and is only for orbd. After the first start, run once:
+  # docker exec orbd orbd orb backups --use-bucket
+  bucket: orbs
+  access_key_id: orbd                  # CHANGE
+  secret_access_key_file: /etc/orbd/tokens/s3    # save the secret as tokens/s3 before the first start

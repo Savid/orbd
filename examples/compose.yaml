@@ -1,0 +1,36 @@
+# The same file for every Linux machine: the first runs both services, others only the agent
+# (`docker compose up -d agent`). An agent's settings, and nothing else, go into the file .env next to
+# this one, a NAME=value per line; `docker exec orbd-agent orbd agent --help` lists them.
+name: orbd
+
+services:
+  coordinator:
+    image: ghcr.io/samcm/orbd
+    container_name: orbd
+    command: coordinator
+    restart: unless-stopped
+    ports: ["7443:7443"]
+    volumes:
+      - orbd:/var/lib/orbd
+      - ./orbd.yaml:/etc/orbd/orbd.yaml:ro
+      - ./tokens:/etc/orbd/tokens:ro
+
+  agent:
+    image: ghcr.io/samcm/orbd
+    container_name: orbd-agent
+    command: agent
+    restart: unless-stopped
+    stop_grace_period: ${ORBD_STOP_SECS:-300}s
+    cap_add: [SYS_ADMIN, NET_ADMIN]
+    devices: [/dev/kvm, /dev/net/tun]
+    security_opt: [apparmor=unconfined, systempaths=unconfined]
+    env_file: [{ path: .env, required: false }]
+    environment:                       # defaults, which .env can change
+      ORBD_STOP_SECS: ${ORBD_STOP_SECS:-300}
+      ORBD_IMAGE_ALLOW: ${ORBD_IMAGE_ALLOW:-us-central1-docker.pkg.dev/amp-prod-0/amp-orb/*}
+    volumes:
+      - orbd-agent:/var/lib/orbd
+
+volumes:
+  orbd: { name: orbd }                 # the keys and records
+  orbd-agent: { name: orbd-agent }     # the orbs

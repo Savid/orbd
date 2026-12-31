@@ -6,10 +6,10 @@ orb's files. This page is about Linux hosts. For Macs, see [macOS](macos.md).
 ## What an orb can reach
 
 An orb reaches the internet. It cannot reach private networks, a tailnet, IPv6, other orbs, the agent or
-cloud metadata. To open something private, start the agent with a list:
+cloud metadata. To open something private, give the agent [a list](setup.md#change-an-agents-settings):
 
 ```sh
--e ORBD_EGRESS_ALLOW='tcp:192.0.2.20:5432,udp:10.0.0.0/8:8000-8100'
+ORBD_EGRESS_ALLOW=tcp:192.0.2.20:5432,udp:10.0.0.0/8:8000-8100
 ```
 
 **The host's public address counts as internet.** Put a firewall before services that listen there.
@@ -60,8 +60,9 @@ These types run only on Linux hosts, never on Macs or Boat.
 
 ## Limit the images
 
-Each project in Amp names the image of its orbs, and your hosts download and unpack it. If you do not set
-`ORBD_IMAGE_ALLOW`, any image runs. The quick start allows only Amp's own.
+Each project in Amp names the image of its orbs, and your hosts download and unpack it. The
+[Compose file](../examples/compose.yaml) allows only Amp's own. To allow others, set `ORBD_IMAGE_ALLOW` to
+the whole list, Amp's included. An agent started without it, as on a Mac, runs any image.
 
 ## Keep host kernels current
 
