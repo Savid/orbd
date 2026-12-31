@@ -662,7 +662,8 @@ fn large_memory_goes_soon() {
     });
     assert_eq!(store.names(&of_it).len(), all);
     // Nobody is to wake the orb from what may be gone in part.
-    assert_eq!(tasks_of_memory(&c, "length(sealed) = 0"), [memory.clone()]);
+    let without = tasks_of_memory(&c, "length(sealed) = 0");
+    assert_eq!(without, std::slice::from_ref(memory));
     s.with(|s| s.keeps_all = false);
     c.wait_coordinator_crash(LONG);
     let left = store.names(&of_it).len();
