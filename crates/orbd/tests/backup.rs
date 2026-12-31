@@ -989,6 +989,7 @@ fn what_was_found_during_a_restore_does_not_count() {
     // One look at it ends while the store is told of the restore, and another begins between that
     // and when the database knows.
     let slow = "coordinator::backup::prove=1*sleep(4000);coordinator::backup::said=1*sleep(3000)";
+    c.patient(); // these hold up threads that may be the ones that hear the agent
     restart(&mut c, slow, 1);
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
     wait_until(LONG, "that it is deleted, in the store", || {
@@ -2032,6 +2033,12 @@ fn a_store_that_is_not_as_it_was() {
     assert!(log.contains("a request to the backup store failed"));
     s.with(|s| s.fail_data = false);
     wait_backup(&c);
+    // The agent knows it too. Else it asks the next coordinator, which has nothing of it, and that
+    // one tries again only after minutes.
+    wait_until(LONG, "the agent to hear of its second backup", || {
+        let log = std::fs::read_to_string(c.root().join("agent-agent-a.log")).unwrap();
+        log.matches("orb backed up").count() == 2
+    });
 
     c.kill_coordinator();
     s.with(|s| s.objects.clear());
