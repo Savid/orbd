@@ -726,6 +726,8 @@ fn the_day_begins_anew_though_the_next_try_finds_nothing() {
         s.log.clear();
         s.slow_put = Duration::from_secs(2);
     });
+    let failed = |c: &Cluster| c_log(c).matches("there are no backups").count();
+    let before = failed(&c);
     c.start_coordinator(SOON);
     let has = |what: String| s.with(|s| s.log.contains(&what));
     // It is not there. Then it is written, and to be read again.
@@ -741,9 +743,7 @@ fn the_day_begins_anew_though_the_next_try_finds_nothing() {
         s.hold = None;
         s.slow_put = Duration::ZERO;
     });
-    wait_until(LONG, "the try to fail", || {
-        c_log(&c).contains("there are no backups")
-    });
+    wait_until(LONG, "the try to fail", || failed(&c) > before);
     assert!(s.with(|s| s.objects.contains_key(&lost)));
     s.with(|s| s.fail = None);
     c.wait_connected(1);
