@@ -36,7 +36,7 @@ const KEEP: Duration = Duration::from_secs(24 * 3600);
 /// How long the store keeps what says that an orb was deleted, before it is not needed.
 const KEEP_WORD: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Requests at a time.
-const AT_ONCE: usize = 16;
+pub(super) const AT_ONCE: usize = 16;
 /// How many objects go before the coordinator looks after the backups again.
 const IN_A_ROW: usize = 200;
 
@@ -61,16 +61,19 @@ pub(super) struct Clearing {
     left: BTreeMap<OrbId, Vec<String>>,
     /// What no listing showed to be needed, since the one from then.
     since: HashMap<String, Instant>,
+    /// What was listed of project snapshots from when on, still to be looked at.
+    snapshots: Option<(Vec<String>, u64)>,
 }
 
 impl Clearing {
     /// Until the next listing.
     pub(super) fn give_up(&mut self) {
         self.left.clear();
+        self.snapshots = None;
         self.listed.get_or_insert_with(Instant::now);
     }
     pub(super) fn is_done(&self) -> bool {
-        self.left.is_empty()
+        self.left.is_empty() && self.snapshots.is_none()
     }
 }
 
@@ -253,10 +256,15 @@ impl Inner {
         if state.left.is_empty() && state.listed.is_none_or(|t| t.elapsed() >= every) {
             state.listed = Some(Instant::now());
             let mut sizes: HashMap<String, u64> = HashMap::new();
+            let (mut snapshots, began) = (Vec::new(), unix_ms_now());
             for what in ["records/", "data/"] {
                 for (name, size) in b.remote.list(what).await? {
                     let scope = name[what.len()..].split('/').next().unwrap_or_default();
                     *sizes.entry(format!("{what}{scope}")).or_default() += size;
+                    if name.starts_with("data/snap-") {
+                        snapshots.push(name);
+                        continue;
+                    }
                     // Nothing else is orbd's.
                     let id = scope.strip_prefix("orb-").map(OrbId::parse);
                     if let Some(Ok(orb)) = id {
@@ -265,6 +273,7 @@ impl Inner {
                 }
             }
             b.now().sizes = sizes;
+            state.snapshots = Some((snapshots, began));
             let there: HashSet<&String> = state.left.values().flatten().collect();
             state.since.retain(|n, _| there.contains(n));
         }
@@ -349,6 +358,11 @@ impl Inner {
                 true => drop(b.data_of(&format!("orb-{orb}")).await?),
                 false => drop(state.left.insert(orb, left)),
             }
+        }
+        if state.left.is_empty()
+            && let Some((listed, at)) = state.snapshots.take()
+        {
+            b.clear_snapshots(&self.db, &listed, at).await?;
         }
         Ok(())
     }

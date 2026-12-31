@@ -95,6 +95,8 @@ pub struct PlacementCandidate {
     pub load: Option<crate::model::LoadReport>,
     /// True when the location already holds the requested project snapshot.
     pub has_project_snapshot: bool,
+    /// It could fetch it from the store.
+    pub can_fetch_snapshot: bool,
     /// The pool it is in; None if that is not known.
     pub pool: Option<PoolId>,
 }

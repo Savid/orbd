@@ -75,6 +75,7 @@ async fn collect(sh: &Arc<Shared>) {
     };
     let found = {
         let (state, images) = (state.clone(), sh.images.clone());
+        let stored = (sh.snapshots.stored(), sh.config.agent.snapshot_cache);
         tokio::task::spawn_blocking(move || {
             let in_use = orb_bases(&state)?;
             let lineages = images
@@ -83,6 +84,7 @@ async fn collect(sh: &Arc<Shared>) {
             let doomed = doomed_projects(
                 &state,
                 &in_use,
+                &stored,
                 lineages.as_ref(),
                 &recorded,
                 SystemTime::now(),
@@ -167,20 +169,22 @@ async fn collect(sh: &Arc<Shared>) {
             .map(|p| p.key.clone())
             .collect::<Vec<_>>()
     };
-    for why in [Why::Idle, Why::Superseded, Why::DeadLineage] {
+    for why in [Why::Idle, Why::Stored, Why::Superseded, Why::DeadLineage] {
         metrics::counter!("orbd_project_snapshots_deleted_total", "reason" => why.label())
             .increment(projects.iter().filter(|p| p.why == why).count() as u64);
     }
     if !projects.is_empty() || !images.is_empty() {
         tracing::info!(
             projects = ?projects_for(Why::Idle),
+            stored_projects = ?projects_for(Why::Stored),
             superseded_projects = ?projects_for(Why::Superseded),
             dead_lineage_projects = ?projects_for(Why::DeadLineage),
             images = ?images.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
             "deleted project snapshots and images no orb is built on: unused for {}h, \
-             superseded and unused for {}h, or of a lineage no image here has and unused \
+             in the store and unused for {}h, superseded and unused for {}h, or of a lineage no image here has and unused \
              for {}h",
             IDLE.as_secs() / 3600,
+            sh.config.agent.snapshot_cache.as_secs() / 3600,
             SUPERSEDED_IDLE.as_secs() / 3600,
             DEAD_IDLE.as_secs() / 3600,
         );
@@ -220,6 +224,8 @@ fn orb_bases(state: &Path) -> Result<HashSet<String>, String> {
 enum Why {
     /// Unused for [`IDLE`].
     Idle,
+    /// In the store, and unused for `ORBD_SNAPSHOT_CACHE_HOURS`.
+    Stored,
     /// Superseded and unused for [`SUPERSEDED_IDLE`].
     Superseded,
     /// Of a lineage no image here has, and unused for [`DEAD_IDLE`].
@@ -230,6 +236,7 @@ impl Why {
     fn label(self) -> &'static str {
         match self {
             Why::Idle => "idle",
+            Why::Stored => "stored",
             Why::Superseded => "superseded",
             Why::DeadLineage => "dead_lineage",
         }
@@ -254,20 +261,20 @@ struct Trashed {
 
 /// What a project snapshot's `meta.json` says about it.
 #[derive(Debug, Default, PartialEq)]
-struct Meta {
+pub(super) struct Meta {
     /// The image lineage it descends from.
-    lineage: Option<String>,
+    pub lineage: Option<String>,
     /// The snapshot its source orb's disk was created from (None: an image, or not known).
-    parent: Option<String>,
+    pub parent: Option<String>,
     /// When it was published.
-    created: Option<SystemTime>,
+    pub created: Option<SystemTime>,
     /// Its source orb's size (None: not known).
-    size: Option<OrbSize>,
+    pub size: Option<OrbSize>,
 }
 
 /// Reads a project snapshot's `meta.json`. A missing or unparsable one says nothing
 /// (no lineage); any other error is Err, and the snapshot is only collected once idle.
-fn read_meta(dir: &Path) -> std::io::Result<Meta> {
+pub(super) fn read_meta(dir: &Path) -> std::io::Result<Meta> {
     let bytes = match std::fs::read(dir.join("meta.json")) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Meta::default()),
@@ -291,7 +298,8 @@ fn read_meta(dir: &Path) -> std::io::Result<Meta> {
 }
 
 /// The project snapshots to delete, none of them in `in_use`:
-/// - unused for [`IDLE`];
+/// - unused for [`IDLE`], or if it is among `stored`, which can be fetched again, for as long as
+///   is said there;
 /// - dead: with `lineages` (see [`crate::image::ImageStore::current_lineages`]) known,
 ///   of none of them (or of no recorded lineage), and unused for [`DEAD_IDLE`];
 /// - superseded and unused for [`SUPERSEDED_IDLE`]. P is superseded by C when C was
@@ -301,6 +309,7 @@ fn read_meta(dir: &Path) -> std::io::Result<Meta> {
 fn doomed_projects(
     state: &Path,
     in_use: &HashSet<String>,
+    stored: &(HashSet<String>, Duration),
     lineages: Option<&HashSet<String>>,
     recorded: &HashSet<String>,
     now: SystemTime,
@@ -356,6 +365,8 @@ fn doomed_projects(
         }
         if unused(s) >= IDLE {
             doomed.insert(&s.key, Why::Idle);
+        } else if stored.0.contains(&s.key) && unused(s) >= stored.1 {
+            doomed.insert(&s.key, Why::Stored);
         } else if s.dead && unused(s) >= DEAD_IDLE {
             doomed.insert(&s.key, Why::DeadLineage);
         }
@@ -487,6 +498,7 @@ mod tests {
         let mut d: Vec<_> = doomed_projects(
             state,
             &in_use,
+            &(HashSet::from(["p-stored".to_owned()]), 24 * HOUR),
             lineages.as_ref(),
             &recorded,
             SystemTime::now(),
@@ -564,7 +576,14 @@ mod tests {
 
         let in_use = orb_bases(state).unwrap();
         assert!(in_use.is_empty(), "{in_use:?}");
-        let d = doomed_projects(state, &in_use, None, &HashSet::new(), SystemTime::now());
+        let d = doomed_projects(
+            state,
+            &in_use,
+            &Default::default(),
+            None,
+            &HashSet::new(),
+            SystemTime::now(),
+        );
         let trashed = trash_projects(state, d);
         assert_eq!(trashed.len(), 1);
         assert_eq!(
@@ -590,13 +609,19 @@ mod tests {
         snapshot(state, "built-on", none.clone(), 96 * HOUR, None);
         snapshot(state, "idle", none.clone(), 96 * HOUR, None);
         snapshot(state, "fresh", none.clone(), HOUR, None);
+        // One can be fetched again.
+        snapshot(state, "p-stored", none.clone(), 30 * HOUR, None);
+        snapshot(state, "p-only-here", none.clone(), 30 * HOUR, None);
         snapshot(state, "used-lately", none, 96 * HOUR, Some(HOUR));
 
         assert_eq!(
             orb_bases(state).unwrap(),
             HashSet::from(["projects/built-on".to_owned(), "images/k1".to_owned()])
         );
-        assert_eq!(doomed(state, None, &[]), of(&[("idle", Why::Idle)]));
+        assert_eq!(
+            doomed(state, None, &[]),
+            of(&[("idle", Why::Idle), ("p-stored", Why::Stored)])
+        );
 
         let broken = state.join("orbs/01a17b00-0000-7000-8000-000000000009");
         std::fs::create_dir_all(&broken).unwrap();

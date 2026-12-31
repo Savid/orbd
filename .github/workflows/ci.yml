@@ -221,15 +221,15 @@ jobs:
           - part: hosts
             gates: >-
               a_coordinator_that_returns a_sleep_returns_space an_orb_wakes_on_another_host
-              memory_does_not_move
+              memory_does_not_move a_project_snapshot_starts
           - part: rest
             gates: >-
               --skip agent_crash_at_publication_boundaries --skip held_sleeps
               --skip sleep_preserves --skip spawn_boots_from_project_snapshot
               --skip restricted_egress --skip a_coordinator_that_returns
               --skip a_sleep_returns_space --skip an_orb_wakes_on_another_host
-              --skip memory_does_not_move --skip a_long_hold
-              --skip orbs_that_were_not_saved
+              --skip memory_does_not_move --skip a_project_snapshot_starts
+              --skip a_long_hold --skip orbs_that_were_not_saved
           - suite: firecracker
             part: hold
             gates: a_long_hold

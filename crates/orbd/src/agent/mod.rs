@@ -42,7 +42,7 @@ mod copies;
 pub(crate) mod db;
 mod detect;
 mod executor;
-mod gc;
+pub(crate) mod gc;
 mod hold;
 mod identity;
 mod load;
@@ -50,6 +50,7 @@ mod logs;
 mod maintenance;
 mod objects;
 mod session;
+mod snapshots;
 
 use crate::config::agent::AgentConfig;
 use crate::model::{GIB, OperationId, OrbId, Resources, RuntimeKind};
@@ -133,6 +134,7 @@ pub(crate) struct Shared {
     pub orb_deleted: tokio::sync::Notify,
     /// Project snapshots deleted since the last heartbeat, which tells the coordinator.
     pub deleted_snapshots: Mutex<Vec<String>>,
+    pub snapshots: snapshots::Snapshots,
 }
 
 impl Shared {
@@ -174,6 +176,7 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k| k != key);
+        self.snapshots.published.notify_one();
     }
 
     pub(crate) fn reserved_total(&self) -> Resources {
@@ -704,6 +707,7 @@ pub async fn run(
         fetching: Default::default(),
         orb_deleted: tokio::sync::Notify::new(),
         deleted_snapshots: Mutex::default(),
+        snapshots: Default::default(),
     });
     tracing::info!(agent = %shared.identity.agent_id, boot_id = %shared.boot_id, "agent starting");
     #[cfg(target_os = "linux")]
@@ -717,6 +721,7 @@ pub async fn run(
     executor::recover(&shared).await?;
     tokio::spawn(executor::watch(shared.clone()));
     tokio::spawn(gc::run_loop(shared.clone()));
+    shared.tasks.spawn(snapshots::run_loop(shared.clone()));
     tokio::spawn(checkpoint_age::run_loop(shared.clone()));
     tokio::spawn(hold::run_loop(shared.clone()));
     tokio::spawn(watch_orb_limits(shared.clone()));

@@ -1859,21 +1859,28 @@ impl Core {
                     }
                 };
                 let snapshot_placement = snap_key.as_ref().map(|k| SnapshotReport {
-                    placement: SnapshotPlacement::of(
-                        chosen.has_project_snapshot,
-                        chosen.capabilities.project_snapshots != SnapshotCapability::Unsupported,
-                        !seen.holders.is_empty(),
-                        seen.holder_passed_over,
-                    ),
+                    placement: match chosen.can_fetch_snapshot && !chosen.has_project_snapshot {
+                        true => SnapshotPlacement::Fetch,
+                        false => SnapshotPlacement::of(
+                            chosen.has_project_snapshot,
+                            chosen.capabilities.project_snapshots
+                                != SnapshotCapability::Unsupported,
+                            !seen.holders.is_empty(),
+                            seen.holder_passed_over,
+                        ),
+                    },
                     snapshot: k.as_str().get(..12).unwrap_or(k.as_str()).to_owned(),
                     host: chosen.capacity_pool.clone(),
                     holders: seen.holders_said(),
                 });
                 let initial_disk = match &snap_key {
-                    Some(k) if chosen.has_project_snapshot => InitialDiskSource::ProjectSnapshot {
-                        snapshot: ProjectSnapshotRef { key: k.clone() },
-                        image_ref: image_ref.clone(),
-                    },
+                    // The agent fetches it if it has to.
+                    Some(k) if chosen.has_project_snapshot || chosen.can_fetch_snapshot => {
+                        InitialDiskSource::ProjectSnapshot {
+                            snapshot: ProjectSnapshotRef { key: k.clone() },
+                            image_ref: image_ref.clone(),
+                        }
+                    }
                     _ => InitialDiskSource::Image {
                         image_ref: image_ref.clone(),
                     },
@@ -3499,11 +3506,12 @@ pub(super) struct Fit {
 /// 3. Not one that is overloaded, i.e. busy ([`BUSY_PERCENT`]) already without the new orb, and
 ///    with it would be much busier ([`LOAD_MARGIN`]) than the least busy one. Ahead of the project
 ///    snapshot: the threads of a project would else all go to the one host that has it.
-/// 4. One holding the project snapshot the orb names (`wants_snapshot`). Ahead of smaller
-///    differences in load: without it the orb runs the project's whole setup, which takes minutes
-///    and keeps its host busy.
+/// 4. One holding the project snapshot the orb names (`wants_snapshot`), or able to fetch it from
+///    the store. Ahead of smaller differences in load: without it the orb runs the project's
+///    whole setup, which takes minutes and keeps its host busy.
 /// 5. Not one much busier than the least busy one.
-/// 6. The most room ([`Fit::score`]); ties by location.
+/// 6. One holding the snapshot: a fetch takes a while.
+/// 7. The most room ([`Fit::score`]); ties by location.
 ///
 /// One whose load is not known passes 3 and 5: it is judged by the rest, as if nobody's were.
 ///
@@ -3535,12 +3543,16 @@ pub(super) fn choose(
     if before && !held(&fitting) {
         passed_over = Some(PassedOver::Busy);
     }
-    // Snapshots are host-local: a new orb elsewhere starts from the base image.
-    if held(&fitting) {
-        fitting.retain(|f| f.cand.has_project_snapshot);
+    // A new orb elsewhere starts from the base image.
+    let gets = |f: &Fit| f.cand.has_project_snapshot || f.cand.can_fetch_snapshot;
+    if wants_snapshot && fitting.iter().any(gets) {
+        fitting.retain(gets);
     }
     let busier = much_busier(&fitting);
     fitting.retain(|f| !busier(f));
+    if held(&fitting) {
+        fitting.retain(|f| f.cand.has_project_snapshot);
+    }
     let chosen = fitting
         .into_iter()
         .max_by(|a, b| {
@@ -3824,6 +3836,8 @@ fn command_digest(plan: &CreatePlan, spec_digest: &SpecDigest) -> String {
 enum SnapshotPlacement {
     /// On a host that holds it.
     Hit,
+    /// On one that can fetch it from the store.
+    Fetch,
     /// On a host of a backend without project snapshots (e.g. Boat).
     Unsupported,
     /// Elsewhere: the hosts holding it could not take the orb (full, unavailable, of
@@ -3863,6 +3877,7 @@ impl SnapshotPlacement {
     fn label(self) -> &'static str {
         match self {
             Self::Hit => "hit",
+            Self::Fetch => "fetch",
             Self::Unsupported => "unsupported",
             Self::Elsewhere => "elsewhere",
             Self::PassedOver(PassedOver::WakeRoom) => "wake_room",
@@ -4203,6 +4218,7 @@ mod tests {
             memory: None,
             load: None,
             has_project_snapshot: false,
+            can_fetch_snapshot: false,
             pool: None,
         };
         let used = store::PoolUse {
@@ -4333,6 +4349,37 @@ mod tests {
         assert_eq!(pool(&c), "refused");
     }
 
+    /// A host that can fetch the snapshot is as good as one that holds it if that is much busier,
+    /// and otherwise better than one that can do neither.
+    #[test]
+    fn load_decides_between_a_host_with_the_snapshot_and_one_that_can_fetch_it() {
+        let at = |now, mut f: Fit| {
+            f.load = Some(Load {
+                now,
+                with_orb: now + 10,
+            });
+            f
+        };
+        let fetcher = |now| {
+            let mut f = at(now, fit("fetcher", 100, true, false));
+            f.cand.can_fetch_snapshot = true;
+            f
+        };
+        let holder = |now| at(now, fit("holder", 50, true, true));
+        let neither = || at(0, fit("neither", 900, true, false));
+        let chosen = |fits| {
+            let (c, why) = choose(fits, true);
+            (pool(&c).to_owned(), why)
+        };
+        let (held, fetched) = (("holder".to_owned(), None), ("fetcher".to_owned(), None));
+        assert_eq!(chosen(vec![holder(20), fetcher(0), neither()]), held);
+        assert_eq!(chosen(vec![holder(21), fetcher(0), neither()]), fetched);
+        assert_eq!(chosen(vec![fetcher(79), neither()]), fetched);
+        let over = Some(PassedOver::Busy);
+        assert_eq!(chosen(vec![fetcher(80), neither()]).0, "neither");
+        assert_eq!(chosen(vec![holder(80), fetcher(0)]), (fetched.0, over));
+    }
+
     /// Loads count in two ways. A host that is overloaded without the orb, and much busier than
     /// the least busy one, is left out ahead of the snapshot, which is reported; one that is only
     /// much busier after it. Within the margin loads count as equal, and one that is not known
@@ -4427,6 +4474,7 @@ mod tests {
                 memory: None,
                 load: None,
                 has_project_snapshot: false,
+                can_fetch_snapshot: false,
                 pool: None,
             };
             let used = store::PoolUse {
@@ -4497,6 +4545,7 @@ mod tests {
                 memory: None,
                 load: None,
                 has_project_snapshot: false,
+                can_fetch_snapshot: false,
                 pool: None,
             }
         };
@@ -4637,6 +4686,7 @@ mod tests {
             }),
             load: None,
             has_project_snapshot: false,
+            can_fetch_snapshot: false,
             pool: None,
         };
         // Three running orbs reserve 34 GiB and 17 vCPUs nominally, as on 2026-10-30.

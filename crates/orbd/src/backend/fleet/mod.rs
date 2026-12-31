@@ -990,7 +990,13 @@ impl ComputeBackend for FleetBackend {
                 Err(_) => return Ok(Vec::new()),
             },
         };
+        let named = request.project_snapshot.as_ref();
+        let named = named.zip(self.inner.backups.as_ref());
+        if let Some((key, b)) = named {
+            b.snapshot_named(&self.inner.db, key.as_str()).await;
+        }
         let st = self.inner.lock();
+        let fetchable = named.map(|(key, b)| b.fetchable(&st, key.as_str()));
         let mut out = Vec::new();
         for (agent, slot) in &st.agents {
             if restrict.as_ref().is_some_and(|r| r != agent) {
@@ -1052,6 +1058,7 @@ impl ComputeBackend for FleetBackend {
                     .project_snapshot
                     .as_ref()
                     .is_some_and(|k| slot.snapshots.contains(k.as_str())),
+                can_fetch_snapshot: fetchable.as_ref().is_some_and(|f| f.contains(agent)),
                 pool: slot.pool(),
             });
         }

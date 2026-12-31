@@ -456,6 +456,10 @@ struct AgentArgs {
     /// The same for what it fetches from there.
     #[arg(long, env = "ORBD_STORE_DOWNLOAD_MBIT")]
     store_download_mbit: Option<std::num::NonZeroU64>,
+    /// Hours that a project snapshot stays on this host unused once the store has it. A new orb
+    /// that needs it after that fetches it again.
+    #[arg(long, env = "ORBD_SNAPSHOT_CACHE_HOURS", default_value_t = 24)]
+    snapshot_cache_hours: u64,
     /// The memory of orbs that went to sleep on other agents: `accept` or `refuse` it. Refused,
     /// such an orb can only boot here from its disk, without its programs.
     #[arg(long, env = "ORBD_FOREIGN_MEMORY", value_enum, default_value_t)]
@@ -905,6 +909,8 @@ fn main() -> anyhow::Result<()> {
             s.store = a.store;
             s.store_upload_mbit = a.store_upload_mbit;
             s.store_download_mbit = a.store_download_mbit;
+            s.snapshot_cache =
+                std::time::Duration::from_secs(a.snapshot_cache_hours.saturating_mul(3600));
             s.foreign_memory = a.foreign_memory;
             s.orb_limits = orbd::config::agent::OrbLimits::new(
                 a.orb_max_connections,

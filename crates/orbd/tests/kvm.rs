@@ -2188,6 +2188,54 @@ fn an_orb_wakes_on_another_host_through_the_store() {
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }
 
+/// A project snapshot that one host published starts an orb on another, which has nothing but the
+/// store: from the same disk, in a jail that may read no other.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn a_project_snapshot_starts_an_orb_on_another_host() {
+    if runtime() != "firecracker" {
+        eprintln!("NOTICE: only agents with Firecracker use the store; skipped");
+        return;
+    }
+    let mut c = cluster(2);
+    let (_rt, store) = with_store(&c);
+    let second = SecondHost::new(&c);
+    second.forward(port(&store));
+    let _vms = Vms(c.root().to_owned());
+    start_with_bucket(&mut c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let (created, id) = wait_marker(&orb_dir(&c));
+    assert!(created);
+    let snap = [("ORB_SNAPSHOT_ID", "snap-1")];
+    assert_ok(&c.dispatch("pause", "amp-1", &snap), "pause with snapshot");
+    let t = Instant::now();
+    wait_until(
+        Duration::from_secs(180),
+        "the snapshot in the store",
+        || {
+            let log = std::fs::read_to_string(c.root().join("coordinator.log")).unwrap();
+            log.contains("a project snapshot is in the store")
+        },
+    );
+    eprintln!("stored in {:?}", t.elapsed());
+
+    c.kill_agent("agent-a");
+    second.start(&mut c, "agent-b", "");
+    c.wait_connected(1);
+    let t = Instant::now();
+    let job = c.dispatch("spawn", "amp-2", &snap);
+    assert_ok(&job, "spawn on the other host");
+    eprintln!("started there in {:?}: {}", t.elapsed(), output(&job));
+    let there = c.root().join("agents/agent-b/state/orbs");
+    let orbs: Vec<PathBuf> = std::fs::read_dir(there)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(orbs.len(), 1);
+    assert_eq!(wait_marker(&orbs[0]), (false, id), "the same disk");
+}
+
 /// Memory goes only to a host that is alike: not to one with another kernel, microcode or CPU
 /// model. There the orb goes without it, if told to, and boots from its disk.
 #[test]

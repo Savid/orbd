@@ -1160,6 +1160,8 @@ impl Run {
                     ));
                 }
                 self.image_not_ready()?;
+                super::snapshots::have(&self.sh, &*self.rt, self.orb(), &self.ctx).await;
+                self.check()?;
                 self.make_room(Some(super::hold::NEW_ORB_WAIT)).await?;
                 self.admit()?;
                 self.check()?;

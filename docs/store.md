@@ -60,6 +60,20 @@ there, orbs of other hosts start from their disks.
 These are lost with their host. Until they are stored, they wake only there, and not while it is full. An
 orb that is stored and runs again loses what it did since.
 
+## Project snapshots on every host
+
+A snapshot that Amp makes of a project goes to the store too, and any host can start new orbs from it. A
+host that lacks it fetches it first. One made from another takes only the space of what is new.
+
+The host's copy is a cache: it goes after a day in which no orb started from it.
+`ORBD_SNAPSHOT_CACHE_HOURS=72` keeps it longer. The store's goes after three days in which nobody
+used it, or half a day if there is a newer one.
+
+If the store is away, or the fetch would take too long for Amp, the orb starts from its image, and the
+project's setup runs again.
+
+Hosts trust the snapshots that other hosts stored. If you do not, set `ORBD_STORE=off` there.
+
 ## Hosts on a slow network
 
 `ORBD_STORE_UPLOAD_MBIT=260` and `ORBD_STORE_DOWNLOAD_MBIT=170` limit what an agent sends and
@@ -77,7 +91,7 @@ Orbs on a host go on, sleep and wake there. Those that only the store has wait u
 
 ## Watch the size
 
-orbd deletes what no orb needs any more, about a day later. That day starts anew when the coordinator
+orbd deletes what is not needed any more, about a day later. That day starts anew when the coordinator
 restarts. While anything about an orb is in doubt, all of it stays. For a warning at a size, set
 `warn_gib`.
 

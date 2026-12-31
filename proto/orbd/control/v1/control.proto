@@ -412,6 +412,11 @@ service AgentControl {
   rpc EndBackup(EndBackupRequest) returns (EndBackupResponse);
   // How a check ended (CheckOrder), or which stored objects a restore found damaged.
   rpc ReportCheck(CheckReport) returns (CheckReportResponse);
+  // Leave to store a project snapshot, or to fetch one for an orb that is to start from it: then
+  // SignObject takes its id.
+  rpc BeginSnapshot(BeginSnapshotRequest) returns (BeginSnapshotResponse);
+  // How that ended. Safe to repeat.
+  rpc EndSnapshot(EndSnapshotRequest) returns (EndSnapshotResponse);
 }
 
 message SignObjectRequest {
@@ -489,6 +494,43 @@ message CheckReport {
 }
 
 message CheckReportResponse {}
+
+message BeginSnapshotRequest {
+  string key = 1;
+  // To fetch it: the orb that this agent is to start from it. Empty: this agent has it, and the
+  // rest says what it is.
+  string orb_id = 2;
+  // Only to know whether it is stored.
+  bool only_ask = 3;
+  // The snapshot that its source orb started from; empty: an image.
+  string parent = 4;
+  // Of its source orb.
+  uint32 vcpus = 5;
+  uint64 memory_bytes = 6;
+}
+
+message BeginSnapshotResponse {
+  bool stored = 1;
+  // Empty: there is nothing to do, or not now.
+  string id = 2;
+  StoreAccess store = 3;
+  // JSON of the manifest to fetch, or of the one whose chunks are stored already (or empty).
+  string manifest = 4;
+  // What a fetch writes at most.
+  uint64 bytes = 5;
+}
+
+message EndSnapshotRequest {
+  string id = 1;
+  // JSON of the manifest, if all of it was stored.
+  string manifest = 2;
+  // It was fetched and is on this host.
+  bool fetched = 3;
+  // The names of objects that a fetch found missing or damaged.
+  repeated string damaged = 4;
+}
+
+message EndSnapshotResponse {}
 
 // Back the disk of an orb at rest up. The agent gives up as soon as the orb is used.
 message BackupOrder {

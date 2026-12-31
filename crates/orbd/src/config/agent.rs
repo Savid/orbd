@@ -172,6 +172,9 @@ pub struct AgentSection {
     /// (`ORBD_STORE_UPLOAD_MBIT`, `ORBD_STORE_DOWNLOAD_MBIT`). None: no limit.
     pub store_upload_mbit: Option<NonZeroU64>,
     pub store_download_mbit: Option<NonZeroU64>,
+    /// How long a project snapshot stays here unused once the store has it
+    /// (`ORBD_SNAPSHOT_CACHE_HOURS`).
+    pub snapshot_cache: std::time::Duration,
     /// Whether it takes memory that other agents stored (`ORBD_FOREIGN_MEMORY`).
     pub foreign_memory: ForeignMemory,
     /// Whether VMMs on Linux run jailed (`ORBD_VMM_JAIL`).
@@ -646,6 +649,7 @@ impl AgentSection {
             store: StoreUse::default(),
             store_upload_mbit: None,
             store_download_mbit: None,
+            snapshot_cache: std::time::Duration::from_secs(24 * 3600),
             foreign_memory: ForeignMemory::default(),
             vmm_jail: JailMode::On,
             vmm_jail_uid_base: DEFAULT_JAIL_UID_BASE,

@@ -14,7 +14,8 @@
 //!
 //! An orb may have a payload, `<orb id>.disk`, which only tests write: it goes with the
 //! orb to another agent, as a VM's disk does. What tests put in `<state_dir>/orbs/<orb id>`
-//! counts as the orb's use of the disk, and goes when it is deleted.
+//! counts as the orb's use of the disk, and goes when it is deleted. A project snapshot of an
+//! orb with a payload is a file with a copy of it, as a VM's.
 //!
 //! Methods: `inspect`, `start`, `checkpoint_and_stop`, `stand_still`, `cold_stop`, `discard_checkpoint`,
 //! `clone_disk`, `delete`, `bootstrap`, `resync`.
@@ -25,8 +26,8 @@ use super::{
 };
 use crate::config::agent::FakeRuntimeConfig;
 use crate::model::{
-    OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef, RuntimeKind, SleepCheckpointRef,
-    StoreSupport,
+    InitialDiskSource, OrbDefinition, OrbId, ProjectSnapshotKey, ProjectSnapshotRef, RuntimeKind,
+    SleepCheckpointRef, StoreSupport,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,9 @@ pub struct FakeOrbState {
     pub checkpoint_bytes: std::collections::BTreeMap<u64, u64>,
     /// Project snapshot keys cloned from this orb.
     pub snapshots: Vec<String>,
+    /// The one its payload was copied from.
+    #[serde(default)]
+    pub from_snapshot: Option<ProjectSnapshotKey>,
     pub counters: FakeCounters,
     pub bootstraps: Vec<BootstrapRecord>,
 }
@@ -98,6 +102,10 @@ fn fake_dir(state_dir: &Path) -> PathBuf {
 /// The orb's payload, if a test gave it one (see the module docs).
 pub fn payload_file(state_dir: &Path, orb: OrbId) -> PathBuf {
     fake_dir(state_dir).join(format!("{orb}.disk"))
+}
+
+fn writable() -> std::fs::Permissions {
+    std::os::unix::fs::PermissionsExt::from_mode(0o600)
 }
 
 /// What the orb's last sleep saved: [`memory_of`].
@@ -295,9 +303,22 @@ impl Runtime for FakeRuntime {
                 return Err(RuntimeError::Other("already running".into()));
             }
             match source {
-                StartSource::NewDisk(_) => {
+                StartSource::NewDisk(from) => {
                     if st.disk {
                         return Err(RuntimeError::Other("disk already exists".into()));
+                    }
+                    // An orb with a payload publishes files, and one that starts from those gets
+                    // it. Without them a snapshot is but a name.
+                    if let InitialDiskSource::ProjectSnapshot { snapshot, .. } = &from {
+                        let dir = self.state_dir.join("projects").join(snapshot.key.as_str());
+                        if dir.join("disk.raw").is_file() {
+                            super::vm::mark_used(&dir);
+                            let to = payload_file(&self.state_dir, orb.id);
+                            std::fs::copy(dir.join("disk.raw"), &to)
+                                .and_then(|_| std::fs::set_permissions(&to, writable()))
+                                .map_err(|e| RuntimeError::Other(e.to_string()))?;
+                            st.from_snapshot = Some(snapshot.key.clone());
+                        }
                     }
                     st.disk = true;
                     st.counters.disk_creates += 1;
@@ -458,6 +479,29 @@ impl Runtime for FakeRuntime {
         fail::fail_point!("fake::clone_disk", |a| Err(RuntimeError::Other(injected(
             a
         ))));
+        let payload = payload_file(&self.state_dir, orb.id);
+        if payload.is_file() {
+            let res = orb.spec.template.resources;
+            let _ = std::fs::create_dir_all(self.state_dir.join("projects"));
+            super::vm::publish_project(
+                ctx,
+                &self.state_dir,
+                key,
+                orb.id,
+                Some("fake".into()),
+                self.load(orb.id)?.from_snapshot.as_ref(),
+                super::vm::OrbSize {
+                    vcpus: res.vcpus,
+                    memory_bytes: res.memory_bytes,
+                },
+                &super::vm::disktools::DiskTools::new(None),
+                |raw| async move {
+                    let copied = std::fs::copy(payload, raw).map(drop);
+                    copied.map_err(|e| RuntimeError::Other(e.to_string()))
+                },
+            )
+            .await?;
+        }
         self.update(orb.id, |st| {
             if !st.disk || st.running {
                 return Err(RuntimeError::Other(

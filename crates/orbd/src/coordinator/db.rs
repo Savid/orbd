@@ -252,7 +252,8 @@ CREATE TABLE memories (
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with(path, SCHEMA, SCHEMA_VERSION, "")
+        let snapshots = crate::backend::fleet::backup::snapshots::TABLE;
+        Self::open_with(path, SCHEMA, SCHEMA_VERSION, snapshots)
     }
 
     /// Opens a database with its own schema (backend-private stores, e.g. Boat's).
