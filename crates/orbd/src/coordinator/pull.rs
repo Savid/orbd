@@ -642,15 +642,21 @@ impl Core {
         Ok(out)
     }
 
-    /// Whether there are hosts that have not been heard of since this process started.
+    /// Whether there are hosts that have not been heard of since this process started, or have only
+    /// just connected: until one reports its disk, it seems to have no room.
     fn may_come(&self, backend: &BackendId, target: &ExecutionTarget) -> bool {
-        let hosts = self.backends.get(backend).map(|b| b.orb_hosts(target));
-        let mut hosts = hosts.unwrap_or_default().into_iter();
-        hosts.any(|(_, h)| !h.removed && !h.connected && h.runs.is_none())
+        let Some(backend) = self.backends.get(backend) else {
+            return false;
+        };
+        let mut hosts = backend.orb_hosts(target).into_iter();
+        hosts.any(|(at, h)| match h.connected {
+            true => h.runs == Some(true) && backend.disk(&at).is_none(),
+            false => !h.removed && h.runs.is_none(),
+        })
     }
 
     /// Whether to wait, right after the start, for hosts of a new orb's own pool: some may not
-    /// have connected yet.
+    /// have connected yet, or not said what room they have.
     pub(super) fn own_pool_may_come(&self, o: &Offering) -> bool {
         self.pulls.started.elapsed() < crate::wait(RECONNECT)
             && self.may_come(&o.backend_id, &o.spec.target)

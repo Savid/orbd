@@ -1096,6 +1096,10 @@ impl Core {
             _ => None,
         };
         let mut replaced: Option<(OrbRecord, String)> = None;
+        // Asked before too: an agent may report its room while this plans without it.
+        let may_come = |c: &Self, o: Option<&Offering>| o.is_some_and(|o| c.own_pool_may_come(o));
+        let anew = orb.as_ref().and_then(|o| self.type_anew(head, o));
+        let could_come = may_come(self, offering.as_ref().or(anew));
         let mut planned = None;
         // Nothing of it is on its host yet: where it may not start there, it is placed like a new
         // orb, or refused.
@@ -1163,9 +1167,7 @@ impl Core {
         if replaced.is_some() {
             orb = None;
         }
-        if report.overflowed.is_some()
-            && offering.as_ref().is_some_and(|o| self.own_pool_may_come(o))
-        {
+        if report.overflowed.is_some() && (could_come || may_come(self, offering.as_ref())) {
             return Ok(Step::Waiting);
         }
         // Nobody asks for this one again, and its host may not have come back to this process yet.

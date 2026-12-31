@@ -173,7 +173,8 @@ fn an_overflow_leaves_room_for_an_orb_of_the_pool() {
     assert_ok(&c.dispatch("spawn", "own", &SPOT), "own");
 }
 
-/// The coordinator restarts, and the overflow pool is back first: new orbs wait for their own.
+/// The coordinator restarts, and the overflow pool is back first: new orbs wait for their own,
+/// also while its agent is connected but has not reported its disk yet.
 #[test]
 fn new_orbs_do_not_overflow_while_agents_reconnect() {
     let mut c = overflowing(&[("base", "", 2), ("desk", "spot", 8)], "    pool: spot\n");
@@ -187,7 +188,8 @@ fn new_orbs_do_not_overflow_while_agents_reconnect() {
     c.wait_connected(1);
     let job = c.dispatch_bg("spawn", "amp-1", &[]);
     std::thread::sleep(Duration::from_millis(500));
-    c.start_agent("base", "");
+    // For longer than the coordinator's tick, which looks at the waiting orb again.
+    c.start_agent("base", "agent::session::before_heartbeat=sleep(1500)");
     assert_ok(&job.join().unwrap(), "amp-1");
     assert_eq!(places(&c), [on("amp-1", "base")]);
 }
