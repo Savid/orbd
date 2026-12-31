@@ -47,7 +47,7 @@
 //! ```
 //!
 //! Crash points: `coordinator::backup::ordered`, `::recorded` (in the store, not yet here),
-//! `::saved`; `coordinator::clear::deleted` (from the store, not yet here).
+//! `::saved`; `coordinator::clear::listed`, `::deleted` (from the store, not yet here).
 
 mod check;
 mod clear;
@@ -397,6 +397,9 @@ struct Now {
     claim: Option<owner::Claim>,
     /// With it, this coordinator has read what the store has.
     open: bool,
+    /// Whose word on what nothing needs still counts ([`clear`]): the last claim before this one, if
+    /// this database and the store had the same records when it was opened.
+    follows: Option<String>,
     /// Since when, first of all.
     opened_ms: u64,
     /// The last one of this process, whatever became of it.
@@ -617,6 +620,11 @@ pub(crate) fn used_elsewhere(c: &Connection, orb: OrbId, generation: u64, now: u
         params![orb.to_string(), generation as i64, now as i64],
     )?;
     Ok(())
+}
+
+/// The tables here that are made at every start, and may be lost.
+pub(crate) fn tables() -> String {
+    [snapshots::TABLE, clear::TABLE].concat()
 }
 
 /// The names and sizes of all that a backup needs.
@@ -1243,7 +1251,7 @@ impl Backups {
         // What there is now that nobody else adds to it.
         let listed = self.remote.list("records/").await?;
         let first = !others && listed.is_empty();
-        self.sync(db, listed, use_bucket).await?;
+        let same = self.sync(db, listed, use_bucket).await?;
         db.call(|c| compare(c)).await?;
         if first {
             db.call(|c| store::confirm_hosts(c)).await?;
@@ -1254,6 +1262,7 @@ impl Backups {
         {
             let mut now = self.now();
             now.tasks = tasks;
+            now.follows = now.claim.as_ref().filter(|_| same).map(|c| c.after.clone());
             now.open = true;
             if now.opened_ms == 0 {
                 now.opened_ms = unix_ms_now();
@@ -1364,8 +1373,9 @@ impl Backups {
     }
 
     /// Makes the rows here say what the store's records do, and has the store have again what it
-    /// lost of them. `anew`: an operator begins with a bucket that may have none of them.
-    async fn sync(&self, db: &Db, listed: Vec<(String, u64)>, anew: bool) -> Result<()> {
+    /// lost of them. `anew`: an operator begins with a bucket that may have none of them. Whether
+    /// both had the same of all orbs before.
+    async fn sync(&self, db: &Db, listed: Vec<(String, u64)>, anew: bool) -> Result<bool> {
         let listed: Vec<String> = listed.into_iter().map(|(n, _)| n).collect();
         let have = db.call(|c| known_records(c)).await?;
         let there: HashSet<&String> = listed.iter().collect();
@@ -1392,14 +1402,17 @@ impl Backups {
             .await?;
         }
         let unreadable = self.read_in(db, &listed).await?;
+        let mut same = unreadable.is_empty() && have.keys().all(|n| there.contains(n));
         self.now().unreadable = unreadable;
         // But what was replaced since.
-        for n in db.call(|c| known_records(c)).await?.keys() {
+        let known = db.call(|c| known_records(c)).await?;
+        same &= known == have;
+        for n in known.keys() {
             if !there.contains(n) {
                 self.keep_record(db, n).await?;
             }
         }
-        Ok(())
+        Ok(same)
     }
 
     /// Has the store have the record `name` as it was written, which this database knows: if it
@@ -2117,7 +2130,13 @@ impl Inner {
         while self.open_store(b).await {
             crate::crash_point!("coordinator::backup::opened");
             let mut compared: Option<Instant> = None;
-            let mut clearing = clear::Clearing::default();
+            let mut clearing = match clear::Clearing::begin(b, &self.db).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "what nothing in the store needs is found out anew");
+                    clear::Clearing::default()
+                }
+            };
             while b.is_open() {
                 tokio::select! {
                     _ = tokio::time::sleep(crate::wait(TICK)) => {}

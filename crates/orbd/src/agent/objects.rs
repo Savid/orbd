@@ -140,6 +140,12 @@ pub(super) async fn client(sh: &Shared) -> Result<AgentControlClient<Channel>> {
     Ok(AgentControlClient::new(sh.identity.mtls_channel().await?))
 }
 
+/// In tests, an upload of a few MiB is to have many packs, and manifests in between.
+fn small() -> bool {
+    fail::fail_point!("agent::upload::small", |_| true);
+    false
+}
+
 /// Stores what is new of `job`'s file, for the task `id`, reading only when nobody else wants
 /// the disk or the CPU.
 pub(super) async fn upload(
@@ -153,12 +159,15 @@ pub(super) async fn upload(
     let signs = Signs::new(sh, id).await?;
     let pace = sh.store_pace.upload.clone();
     let store = Remote::new(signs, pace, PATIENCE, &access.ca)?;
-    let options = PutOptions {
+    let mut options = PutOptions {
         read: Arc::new(Pace::new(READ)),
         on_thread: crate::runtime::vm::idle_thread,
         cancel: cancel.clone(),
         ..PutOptions::default()
     };
+    if small() {
+        (options.pack, options.save_every) = (1, 1);
+    }
     put::put(Arc::new(store), job, options, rec).await
 }
 

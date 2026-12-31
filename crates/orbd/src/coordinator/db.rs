@@ -14,8 +14,9 @@ pub struct Db {
 }
 
 /// Bump on any schema change. There are no upgrade paths: a database with another
-/// version is refused, unchanged ([`crate::other_schema`]). Only the table of project snapshots
-/// is no part of it: it is made at every start if it is not there, and may be lost.
+/// version is refused, unchanged ([`crate::other_schema`]). Only the tables of project snapshots
+/// and of what the store may lose are no part of it: they are made at every start if they are not
+/// there, and may be lost.
 const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
@@ -242,7 +243,7 @@ CREATE TABLE bad_objects (name TEXT PRIMARY KEY, found_ms INTEGER NOT NULL);
 -- What this database calls itself in the backup store.
 CREATE TABLE backup_owner (id TEXT NOT NULL);
 -- The memory of orbs asleep in the store, with its key: nowhere else. `backup`: the row in
--- `backups` it belongs to, once it is there.
+-- `backups` it belongs to, once it is there; '' without its key, while the store deletes it.
 CREATE TABLE memories (
     task TEXT PRIMARY KEY,
     orb_id TEXT NOT NULL,
@@ -253,8 +254,12 @@ CREATE TABLE memories (
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        let snapshots = crate::backend::fleet::backup::snapshots::TABLE;
-        Self::open_with(path, SCHEMA, SCHEMA_VERSION, snapshots)
+        Self::open_with(
+            path,
+            SCHEMA,
+            SCHEMA_VERSION,
+            &crate::backend::fleet::backup::tables(),
+        )
     }
 
     /// Opens a database with its own schema (backend-private stores, e.g. Boat's).

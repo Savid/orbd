@@ -1727,13 +1727,13 @@ fn the_record_in_the_store_is_the_truth() {
     c.kill_coordinator();
     let s = store.fake.as_ref().unwrap();
     let was = s.with(|s| {
-        s.hide = Some(name.clone());
+        s.hide = vec![name.clone()];
         s.objects[&name].clone()
     });
     c.start_coordinator("");
     c.wait_connected(2);
     store_open(&c);
-    s.with(|s| s.hide = None);
+    s.with(|s| s.hide.clear());
     assert!(s.with(|s| s.objects[&name] == was), "as it was");
     let status = c.admin(&["status"]).stdout;
     assert!(status.contains("no problems"), "{status}");

@@ -38,8 +38,8 @@ pub struct State {
     pub hold: Option<String>,
     /// How many do now.
     pub held: usize,
-    /// Listings leave it out.
-    pub hide: Option<String>,
+    /// Listings leave these out.
+    pub hide: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -217,11 +217,13 @@ fn answer(
             let mut found = s
                 .objects
                 .iter()
-                .filter(|(k, _)| s.hide.as_ref() != Some(*k))
+                .filter(|(k, _)| !s.hide.contains(k))
                 .filter(|(k, _)| k.starts_with(prefix) && after.is_none_or(|a| *k > a));
             let mut x = String::from("<ListBucketResult>");
             let mut last = String::new();
-            for (k, v) in found.by_ref().take(3) {
+            // In several parts, but not in hundreds.
+            let part = (s.objects.len() / 10).max(3);
+            for (k, v) in found.by_ref().take(part) {
                 x += &format!(
                     "<Contents><Key>{k}</Key><Size>{}</Size></Contents>",
                     v.len()
