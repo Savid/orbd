@@ -550,7 +550,8 @@ fn stays(c: &mut Cluster, store: &Store, stray: &String) {
 fn a_failure_while_it_compares_is_not_written_down() {
     let store = Store::new("");
     let (mut c, stray) = with_stray(&store);
-    restart(&mut c, TIMES, 1);
+    // So long that it does something else before the next listing.
+    restart(&mut c, "coordinator::clear::times=return(6/6)", 1);
     let s = store.fake.as_ref().unwrap();
     s.with(|s| s.keeps_all = true);
     // It may have been cleared before that.
@@ -558,7 +559,7 @@ fn a_failure_while_it_compares_is_not_written_down() {
     wait_until(LONG, "a failure", || {
         c_log(&c).contains("the store is not cleared")
     });
-    for _ in 0..30 {
+    for _ in 0..40 {
         assert!(unneeded(&c).is_empty());
         std::thread::sleep(Duration::from_millis(100));
     }
