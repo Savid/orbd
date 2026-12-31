@@ -91,6 +91,9 @@ pub struct MemoryReport {
 /// Over how long hosts average their load.
 pub const LOAD_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// From here on a host counts as busy, in percent of all its threads.
+pub const BUSY_PERCENT: u32 = 80;
+
 /// How busy a host's CPUs are, as its agent last reported it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

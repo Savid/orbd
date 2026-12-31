@@ -36,8 +36,8 @@ use crate::coordinator::epoch;
 use crate::coordinator::removal::{self, Abilities, Shown, Ties};
 use crate::model::wire;
 use crate::model::{
-    AgentId, BackendCapabilities, BackendId, CommandKey, ExecutionTarget, LOAD_WINDOW, LoadReport,
-    Location, OperationId, PoolId, Resources, SpecTemplate, unix_ms_now,
+    AgentId, BUSY_PERCENT, BackendCapabilities, BackendId, CommandKey, ExecutionTarget,
+    LOAD_WINDOW, LoadReport, Location, OperationId, PoolId, Resources, SpecTemplate, unix_ms_now,
 };
 use crate::pki::Ca;
 use anyhow::Context;
@@ -102,8 +102,6 @@ const CORE_TIMEOUT: Duration = Duration::from_secs(10);
 /// removed whatever it says.
 const SHOW: Duration = Duration::from_secs(120);
 const SHOW_FORCED: Duration = Duration::from_secs(15);
-/// From here on a host's load is logged.
-const BUSY_PERCENT: u32 = 80;
 
 /// Whether the agent at `at` was removed for good, by the database.
 pub(crate) fn is_removed(c: &rusqlite::Connection, at: &Location) -> anyhow::Result<bool> {
