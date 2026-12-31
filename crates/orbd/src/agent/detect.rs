@@ -108,6 +108,21 @@ pub(crate) fn runtime(config: &mut AgentConfig) -> Result<()> {
     Ok(())
 }
 
+/// What to offer for `memory` times `factor`, and what that is: no more than `most`, and no less
+/// than `memory`, which is offered without overbooking too.
+fn overbooked(memory: u64, factor: f64, most: u64) -> (u64, u64) {
+    let wanted = (memory as f64 * factor) as u64;
+    (wanted.min(most).max(memory), wanted)
+}
+
+/// Memory that stays available on the host.
+pub(super) fn memory_reserve(config: &AgentConfig) -> u64 {
+    match config.agent.capacity.memory_reserve_gib {
+        Some(g) => g.saturating_mul(GIB),
+        None => (4 * GIB).max(mem_total().unwrap_or(0) / 10),
+    }
+}
+
 /// The capacity ceiling: detected resources minus a reserve for the host, with
 /// per-field overrides.
 pub(crate) fn capacity(config: &AgentConfig) -> Result<Resources> {
@@ -118,14 +133,28 @@ pub(crate) fn capacity(config: &AgentConfig) -> Result<Resources> {
         None => local_memory()?,
     };
     let (_, disk) = super::disk_stats(config);
+    let detected = memory.saturating_sub((2 * GIB).max(memory / 10));
+    let mut memory = o.memory_mib.map_or(detected, |m| m.saturating_mul(MIB));
+    if o.overbooks() {
+        let (ram, reserve) = (local_memory()?, memory_reserve(config));
+        let swap = swap().map_or(0, |(_, free)| free);
+        let most = ram.saturating_add(swap).saturating_sub(reserve);
+        let (offered, wanted) = overbooked(memory, o.memory_overbook, most);
+        memory = offered;
+        if memory < wanted {
+            tracing::warn!(
+                wanted_mib = wanted / MIB,
+                offered_mib = memory / MIB,
+                free_swap_mib = swap / MIB,
+                "ORBD_MEMORY_OVERBOOK asks for more than RAM and free swap, less the reserve"
+            );
+        }
+    }
     let c = Resources {
         vcpus: o
             .vcpus
             .unwrap_or_else(|| cpus.saturating_sub(1).min(u32::MAX as u64) as u32),
-        memory_bytes: o
-            .memory_mib
-            .map(|m| m.saturating_mul(MIB))
-            .unwrap_or_else(|| memory.saturating_sub((2 * GIB).max(memory / 10))),
+        memory_bytes: memory,
         // A limit on what orbd allocates; by default the filesystem's size, so only its
         // free space (less a reserve, see `disk_reserve`) limits orbs.
         disk_bytes: o.disk_gib.map(|g| g.saturating_mul(GIB)).unwrap_or(disk),
@@ -177,9 +206,40 @@ pub(crate) fn mem_available() -> Option<u64> {
 /// A `/proc/meminfo` field in bytes, e.g. `MemAvailable:`.
 #[cfg(not(target_os = "macos"))]
 fn meminfo(field: &str) -> Option<u64> {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()?
-        .lines()
+    kib(&std::fs::read_to_string("/proc/meminfo").ok()?, field)
+}
+
+/// The host's swap, and what is free of it. None on macOS, which sizes it as it needs.
+pub(super) fn swap() -> Option<(u64, u64)> {
+    let all = std::fs::read_to_string("/proc/meminfo").ok()?;
+    Some((kib(&all, "SwapTotal:")?, kib(&all, "SwapFree:")?))
+}
+
+/// The percentage of about the last minute in which something waited for memory, by a file like
+/// `/proc/pressure/memory`.
+pub(super) fn pressure(path: &std::path::Path) -> Option<f32> {
+    let all = std::fs::read_to_string(path).ok()?;
+    let some = all.lines().next()?.strip_prefix("some ")?;
+    let avg60 = some.split(' ').find_map(|v| v.strip_prefix("avg60="))?;
+    avg60.parse().ok()
+}
+
+/// What processes of this name have in memory of files that they mapped.
+pub(super) fn mapped_files(process: &str) -> u64 {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|p| std::fs::read_to_string(p.path().join("status")).ok())
+        .filter_map(|status| mapped(&status, process))
+        .sum()
+}
+
+fn mapped(status: &str, process: &str) -> Option<u64> {
+    let name = status.lines().next()?.strip_prefix("Name:")?;
+    (name.trim() == process).then(|| kib(status, "RssFile:"))?
+}
+
+/// The bytes that `field` has in a file like `/proc/meminfo`.
+fn kib(all: &str, field: &str) -> Option<u64> {
+    all.lines()
         .find_map(|l| l.strip_prefix(field))?
         .trim()
         .trim_end_matches("kB")
@@ -225,6 +285,35 @@ fn local_memory() -> Result<u64> {
 mod tests {
     use super::*;
     use crate::config::agent::AgentSection;
+
+    #[test]
+    fn overbooking_ends_where_ram_and_swap_do() {
+        // 60 GiB of RAM with 6 in reserve, and 49, 5 or no swap.
+        let offered = |swap: u64| overbooked(54, 1.25, 60 + swap - 6).0;
+        assert_eq!([offered(49), offered(5), offered(0)], [67, 59, 54]);
+        assert_eq!(overbooked(58, 1.25, 54), (58, 72), "as without it");
+        assert_eq!(
+            overbooked(16, 1.25, 54),
+            (20, 20),
+            "RAM that was not offered"
+        );
+    }
+
+    #[test]
+    fn pressure_and_mapped_files_are_read() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let said = "some avg10=1.00 avg60=12.50 avg300=3.00 total=9\n\
+                    full avg10=0.50 avg60=0.00 avg300=0.00 total=1\n";
+        std::fs::write(f.path(), said).unwrap();
+        assert_eq!(pressure(f.path()), Some(12.5));
+        assert_eq!(pressure(std::path::Path::new("/no/such/file")), None);
+
+        let status = "Name:\tfirecracker\nUmask:\t0022\nVmRSS:\t 8879332 kB\n\
+                      RssAnon:\t 6223052 kB\nRssFile:\t 2656280 kB\nRssShmem:\t       0 kB\n";
+        assert_eq!(mapped(status, "firecracker"), Some(2656280 << 10));
+        assert_eq!(mapped(status, "fire"), None);
+        assert_eq!(mapped("Name:\tkthreadd\n", "kthreadd"), None);
+    }
 
     /// However a config is made (flags, a default, a file), it allows no nested
     /// KVM unless told otherwise.

@@ -780,6 +780,8 @@ impl Inner {
                     }
                     let d = disk_report(&hb);
                     let a = agent.to_string();
+                    metrics::gauge!("orbd_agent_memory_short", "agent" => a.clone())
+                        .set(hb.memory_shortage.is_some() as u8 as f64);
                     metrics::gauge!("orbd_agent_disk_free_bytes", "agent" => a.clone())
                         .set(d.free_bytes as f64);
                     metrics::gauge!("orbd_agent_disk_total_bytes", "agent" => a.clone())
@@ -1049,10 +1051,19 @@ impl ComputeBackend for FleetBackend {
                     .heartbeat
                     .as_ref()
                     .filter(|(hb, _)| hb.memory_available_bytes > 0)
-                    .map(|(hb, _)| crate::model::MemoryReport {
-                        available_bytes: hb.memory_available_bytes,
-                        reserve_bytes: hb.memory_reserve_bytes,
+                    .map(|(hb, _)| {
+                        let all = hb.memory_available_bytes.max(hb.memory_for_wakes_bytes);
+                        crate::model::MemoryReport {
+                            available_bytes: match restrict {
+                                Some(_) => all,
+                                None => hb.memory_available_bytes,
+                            },
+                            for_wakes_bytes: all,
+                            reserve_bytes: hb.memory_reserve_bytes,
+                        }
                     }),
+                short: (slot.heartbeat.as_ref())
+                    .is_some_and(|(hb, _)| hb.memory_shortage.is_some()),
                 load: slot.load(),
                 has_project_snapshot: request
                     .project_snapshot

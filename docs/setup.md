@@ -94,6 +94,19 @@ overloaded, or needs the room to wake orbs that sleep there.
 First [set the pool on the agents](#change-an-agents-settings), then change `orb_types`. Orbs that exist
 stay where they are.
 
+## Fit more orbs
+
+Orbs seldom use all of their memory. Update the coordinator first, then set `ORBD_MEMORY_OVERBOOK=1.25` on an
+[agent](#change-an-agents-settings) whose host has swap: orbs may then book a quarter more memory. A host with
+60 GiB of RAM offers 67 instead of 54. It never offers more than RAM and the swap that was free when its agent
+started, less its memory reserve. If all orbs use all of their memory at once, the host swaps and gets slow.
+
+A host that is short of memory for a minute gets no new orbs until that is over. Orbs still wake there if
+their memory fits, those from the store only if no other host of the pool can take them. `orbd status` shows it,
+and so does the metric `orbd_agent_memory_short`. [Move an orb](operations.md#move-an-orb) to relieve it.
+
+More memory also takes longer to save when the agent stops: [give it time](#give-a-slow-disk-time-to-save).
+
 ## Put orb disks on XFS
 
 New orbs then share space with the image and start faster. On ext4, each is a full copy. Do this for a new

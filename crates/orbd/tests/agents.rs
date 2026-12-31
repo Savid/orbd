@@ -1051,3 +1051,42 @@ fn status_names_a_provider_that_keeps_exiting_not_one_that_did_once() {
         status.contains("stopped: it keeps exiting, without an error")
     });
 }
+
+/// A host that offers more memory than it has gets no new orbs while it is short of it, and those
+/// that sleep there wake. One that offers what it has is not looked at.
+#[test]
+fn a_host_short_of_memory_gets_no_orbs() {
+    let mut c = Cluster::new(&["agent-a", "agent-b"], 4);
+    c.waits = 20;
+    c.overbook(&["agent-a", "agent-b"]);
+    c.press("agent-b", 40);
+    c.start_coordinator("");
+    c.start_agent("agent-a", "");
+    c.start_agent_with("agent-b", "", &[("ORBD_MEMORY_OVERBOOK", "1")]);
+    c.wait_connected(2);
+    assert_ok(&c.admin(&["agent", "close", "agent-b"]), "close");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+
+    c.press_and_wait("agent-a", 40);
+    let j = c.admin(&["agent", "list", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&j.stdout).unwrap();
+    let b = &v["agents"][1];
+    assert_eq!(b["host_memory_shortage"], serde_json::Value::Null);
+    assert_eq!(b["memory_bytes"], 8u64 << 30);
+    let status = c.admin(&["status"]).stdout;
+    assert!(status.contains("agent-a is short of memory"), "{status}");
+    assert!(status.contains("pressure 40%"), "{status}");
+    let metrics = c.metrics().unwrap();
+    for line in ["{agent=\"agent-a\"} 1", "{agent=\"agent-b\"} 0"] {
+        let line = format!("orbd_agent_memory_short{line}");
+        assert!(metrics.contains(&line), "{metrics}");
+    }
+    let j = c.dispatch("spawn", "amp-2", &[]);
+    assert_ne!(j.code, 0);
+    assert!(j.stderr.contains("the host is short of it"), "{}", j.stderr);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+
+    c.press_and_wait("agent-a", 0);
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "spawn");
+}

@@ -264,6 +264,43 @@ orb_types:
         self.agent_configs.insert(id.to_string(), path);
     }
 
+    /// Has `agents` read their host's memory pressure from files, which [`press`](Self::press)
+    /// writes, and all agents offer more memory than they have. Before they start.
+    pub fn overbook(&mut self, agents: &[&str]) {
+        let factor = ("ORBD_MEMORY_OVERBOOK".into(), "1.25".into());
+        self.agent_env.push(factor);
+        for id in agents {
+            self.press(id, 0);
+            let file = self.root().join(format!("pressure-{id}"));
+            let yaml = format!(
+                "runtime:\n  fake:\n    disk: {{ free_gib: 1000, total_gib: 2000 }}\n    \
+                 pressure: {}\n",
+                file.display()
+            );
+            self.set_agent_yaml(id, &yaml);
+        }
+    }
+
+    pub fn press(&self, agent: &str, percent: u32) {
+        let file = self.root().join(format!("pressure-{agent}"));
+        // At once, as the agent reads it at any time.
+        let new = file.with_extension("new");
+        write(&new, format!("some avg10=0.00 avg60={percent}.00\n"));
+        std::fs::rename(new, file).unwrap();
+    }
+
+    /// Changes the pressure, and waits until the coordinator knows what follows from it.
+    pub fn press_and_wait(&self, agent: &str, percent: u32) {
+        self.press(agent, percent);
+        wait_until(Duration::from_secs(30), "the shortage to change", || {
+            let j = self.admin(&["agent", "list", "--json"]);
+            let v: serde_json::Value = serde_json::from_str(&j.stdout).unwrap();
+            let mut all = v["agents"].as_array().unwrap().iter();
+            let its = all.find(|a| a["agent_id"] == agent).unwrap();
+            its["host_memory_shortage"].is_null() == (percent == 0)
+        });
+    }
+
     /// The coordinator's AgentControl port (on 127.0.0.1).
     pub fn control_port(&self) -> u16 {
         self.control_port

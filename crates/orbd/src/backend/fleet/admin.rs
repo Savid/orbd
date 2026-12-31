@@ -115,6 +115,7 @@ impl Admin for AdminService {
                         .heartbeat
                         .as_ref()
                         .map_or(0, |(hb, _)| hb.memory_reserve_bytes),
+                    memory_shortage: s.heartbeat.as_ref().and_then(|(hb, _)| hb.memory_shortage),
                     reserved: Some(used.held.into()),
                     orbs: used.orbs,
                     running_orbs: used.running,

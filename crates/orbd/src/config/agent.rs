@@ -727,6 +727,14 @@ pub struct CapacityOverrides {
     pub disk_reserve_gib: Option<u64>,
     /// Memory to keep available on the host (default: max(4 GiB, 10% of it)).
     pub memory_reserve_gib: Option<u64>,
+    /// The memory for orbs is offered this many times over; 0, the default, is once.
+    pub memory_overbook: f64,
+}
+
+impl CapacityOverrides {
+    pub fn overbooks(&self) -> bool {
+        self.memory_overbook > 1.0
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -888,6 +896,13 @@ pub struct FakeRuntimeConfig {
     pub disk: Option<FakeDisk>,
     /// Report this load, to test placement by it; by default none is reported.
     pub load: Option<crate::model::LoadReport>,
+    /// Read this instead of `/proc/pressure/memory`.
+    pub pressure: Option<PathBuf>,
+    /// Report so much available memory, and so much of it mapped by VMs; by default none is
+    /// reported.
+    pub available_gib: Option<u64>,
+    #[serde(default)]
+    pub mapped_gib: u64,
     /// The architecture it reports (default amd64, whatever the host's), to test
     /// placement by architecture.
     #[serde(default)]

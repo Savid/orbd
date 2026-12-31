@@ -84,6 +84,8 @@ pub struct DiskReport {
 pub struct MemoryReport {
     /// The host's available memory (MemAvailable).
     pub available_bytes: u64,
+    /// The same for orbs that are not new.
+    pub for_wakes_bytes: u64,
     /// Available memory admission never hands out.
     pub reserve_bytes: u64,
 }

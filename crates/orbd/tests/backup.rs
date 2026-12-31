@@ -4379,3 +4379,97 @@ fn a_drain_goes_on() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
     assert_eq!(info(&c)["agent_id"], B);
 }
+
+/// An orb that only the store has wakes on a host that is short of memory if there is no other, but
+/// not if there is.
+#[test]
+fn a_host_short_of_memory_is_the_last_resort_for_a_wake() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A, B], 4);
+    c.waits = 20;
+    c.overbook(&[A, B]);
+    let c = asleep_in(c, &store, &[A, B], 2, "  keep_copy_secs: 0\n");
+    let only_stored = || {
+        wait_until(LONG, "no copy to be left", || {
+            let i = info(&c);
+            i["stored"] == true && i["copies_on"] == serde_json::json!([])
+        });
+    };
+    for (short, other) in [(A, B), (B, A)] {
+        only_stored();
+        c.press_and_wait(short, 40);
+        woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), other);
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        c.press_and_wait(short, 0);
+    }
+    only_stored();
+    c.press_and_wait(A, 40);
+    c.press_and_wait(B, 40);
+    let no = "the host is short of it";
+    refused(&c.dispatch("spawn", "amp-2", &[]), no);
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    let at = info(&c)["agent_id"].as_str().unwrap().to_owned();
+    woke_with_its_programs(&c, &j, &at);
+}
+
+/// The host that an operator moves an orb to becomes short of memory on the way.
+#[test]
+fn a_move_goes_on_to_a_host_that_becomes_short() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A, B], 4);
+    c.waits = 20;
+    c.overbook(&[A, B]);
+    // Storing it takes some 6 s: enough for the host to become short.
+    c.agent_env
+        .push(("ORBD_STORE_UPLOAD_MBIT".into(), "17".into()));
+    c.start_coordinator("");
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    make_disk(&disk(&c, A), 12);
+    c.kill_coordinator();
+    store.configure(&c, "");
+    c.start_coordinator("");
+    c.start_agent(B, "");
+    c.wait_connected(2);
+    begin(&c);
+    store_open(&c);
+    std::thread::scope(|s| {
+        let moved = s.spawn(|| move_to_b(&c, &[]));
+        wait_until(LONG, "it to be on its way", || info(&c)["move"]["to"] == B);
+        c.press_and_wait(B, 40);
+        assert_ok(&moved.join().unwrap(), "move");
+    });
+    let i = info(&c);
+    assert_eq!(
+        (&i["agent_id"], &i["state"]),
+        (&B.into(), &"running".into())
+    );
+    let to = c.admin(&["orb", "move", "amp-1", "--to", A]);
+    assert_ok(&to, "move away from it");
+    refused(&move_to_b(&c, &[]), "the host is short of it");
+}
+
+/// Memory that VMs have mapped is not there for new orbs, but for one that only the store has.
+#[test]
+fn a_wake_from_the_store_may_take_memory_that_new_orbs_may_not() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A], 4);
+    c.overbook(&[A]);
+    let mut c = asleep_in(c, &store, &[A], 2, "  keep_copy_secs: 0\n");
+    wait_until(LONG, "no copy to be left", || {
+        let i = info(&c);
+        i["stored"] == true && i["copies_on"] == serde_json::json!([])
+    });
+    c.kill_agent(A);
+    // An orb needs 2 GiB. With 4 in reserve, it is not short with 5.
+    let path = c.root().join(format!("agent-{A}.yaml"));
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let yaml = format!("{yaml}    available_gib: 8\n    mapped_gib: 3\n");
+    std::fs::write(&path, yaml).unwrap();
+    c.start_agent_with(A, "", &[("ORBD_MEMORY_RESERVE_GIB", "4")]);
+    c.wait_connected(1);
+    let no = "needs 2.0 GiB, 1.0 GiB usable on the host";
+    refused(&c.dispatch("spawn", "amp-2", &[]), no);
+    woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), A);
+}

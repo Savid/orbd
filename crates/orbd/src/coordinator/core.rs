@@ -2143,11 +2143,19 @@ impl Core {
             .saturating_add(only.map_or(0, |o| o.disk_bytes));
         let mut fitting: Vec<Fit> = Vec::new();
         let mut refusals: Vec<(String, Vec<(FailureCode, String)>)> = Vec::new();
-        for cand in available {
+        let short_too = only.is_some_and(|o| o.short_too);
+        for mut cand in available {
+            if let Some(m) = cand.memory.as_mut().filter(|_| short_too) {
+                m.available_bytes = m.for_wakes_bytes;
+            }
             let used = self.pool_used(&cand, None).await?;
             let mut short = shortfalls(&cand, &used, demand);
             if short.is_empty() && seen.guest {
                 short = self.short_for_its_own(&cand, &used, demand).await?;
+            }
+            if cand.short && !short_too {
+                let why = "memory: the host is short of it, and gets no orbs until that is over";
+                short.push((FailureCode::InsufficientMemory, why.into()));
             }
             if short.is_empty() {
                 let room = match only {
@@ -2165,7 +2173,7 @@ impl Core {
                 } else {
                     room_score(&cand, &used)
                 };
-                let avoided = avoid.iter().any(|a| same_host(a, &cand.location));
+                let avoided = cand.short || avoid.iter().any(|a| same_host(a, &cand.location));
                 let load = self.load(&cand, demand.vcpus).await?;
                 if let Some(h) = seen.holders.get_mut(&cand.capacity_pool) {
                     *h = load;
@@ -3489,14 +3497,14 @@ pub(super) struct Fit {
     /// stopped on it (the room `wake_room` gives) once it takes the new orb.
     pub leaves_wake_room: bool,
     /// The host this orb is placed away from: it refused the orb (see
-    /// `Core::replace_unstarted`).
+    /// `Core::replace_unstarted`), or is short of memory.
     pub avoided: bool,
 }
 
 /// Chooses among the hosts that fit a new orb (`fitting`, not empty), narrowing tier by
 /// tier, each only when some host passes it:
 ///
-/// 1. Not a host to avoid (one that refused this orb).
+/// 1. Not a host to avoid (one that refused this orb, or is short of memory).
 /// 2. One that still leaves room to wake the orbs asleep there that are not in the store: they
 ///    cannot wake anywhere else. Ahead of the project snapshot: missing it costs a new orb a
 ///    slower first boot.
@@ -3922,6 +3930,9 @@ pub(super) struct Only {
     pub orb: OrbId,
     pub hosts: Vec<Location>,
     pub disk_bytes: u64,
+    /// Also to one that is short of memory, if none of the others can take it, and by what is
+    /// available to orbs that are not new.
+    pub short_too: bool,
 }
 
 /// See [`Msg::WouldWake`].
@@ -4223,6 +4234,7 @@ mod tests {
             }),
             memory: None,
             load: None,
+            short: false,
             has_project_snapshot: false,
             can_fetch_snapshot: false,
             pool: None,
@@ -4479,6 +4491,7 @@ mod tests {
                 }),
                 memory: None,
                 load: None,
+                short: false,
                 has_project_snapshot: false,
                 can_fetch_snapshot: false,
                 pool: None,
@@ -4550,6 +4563,7 @@ mod tests {
                 disk: None,
                 memory: None,
                 load: None,
+                short: false,
                 has_project_snapshot: false,
                 can_fetch_snapshot: false,
                 pool: None,
@@ -4688,9 +4702,11 @@ mod tests {
             }),
             memory: Some(MemoryReport {
                 available_bytes: available_gib * GIB,
+                for_wakes_bytes: available_gib * GIB,
                 reserve_bytes: 8 * GIB,
             }),
             load: None,
+            short: false,
             has_project_snapshot: false,
             can_fetch_snapshot: false,
             pool: None,

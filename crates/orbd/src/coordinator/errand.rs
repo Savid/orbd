@@ -351,7 +351,7 @@ impl Core {
                  its next wake. Pass --lose-processes to move it anyway"
             ));
         }
-        let room = self.room_to_fetch(orb, vec![to.clone()], bytes, host.pool, false);
+        let room = self.room_to_fetch(orb, vec![to.clone()], bytes, host.pool, false, false);
         match room.await? {
             Ok(_) => Ok(Ok(())),
             Err(r) => no(format!(

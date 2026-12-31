@@ -50,6 +50,7 @@ mod logs;
 mod maintenance;
 mod objects;
 mod session;
+mod shortage;
 mod snapshots;
 
 use crate::config::agent::AgentConfig;
@@ -113,6 +114,8 @@ pub(crate) struct Shared {
     /// available memory does not show it yet.
     pub recent_admits: Mutex<Vec<(std::time::Instant, u64, OrbId)>>,
     pub load: Mutex<load::Load>,
+    /// How it stands, while the host is short of memory.
+    pub shortage: Mutex<Option<orbd_proto::control::v1::MemoryShortage>>,
     /// Writes of held sleeps that failed, by orb: the hold's expiry is not retried
     /// before then (see [`hold`]).
     pub flush_backoff: Mutex<HashMap<OrbId, std::time::Instant>>,
@@ -196,12 +199,27 @@ impl Shared {
     }
 
     /// The host's available memory; None where it does not bound orbs (the fake
-    /// runtime, whose orbs use none).
+    /// runtime, whose orbs use none). Where memory is overbooked, without the checkpoints that
+    /// Firecracker has mapped, which Linux counts as available: running VMs use them.
     pub(crate) fn memory_available(&self) -> Option<u64> {
-        if self.config.runtime.fake.is_some() {
-            return None;
+        let all = self.memory_for_wakes()?;
+        if !self.config.agent.capacity.overbooks() {
+            return Some(all);
         }
-        detect::mem_available()
+        let mapped = match &self.config.runtime.fake {
+            Some(fake) => fake.mapped_gib * GIB,
+            None => detect::mapped_files("firecracker"),
+        };
+        Some(all.saturating_sub(mapped))
+    }
+
+    /// The same for an orb that sleeps here, which may have nowhere else to wake: all that Linux
+    /// counts as available.
+    pub(crate) fn memory_for_wakes(&self) -> Option<u64> {
+        match &self.config.runtime.fake {
+            Some(fake) => fake.available_gib.map(|g| g * GIB),
+            None => detect::mem_available(),
+        }
     }
 
     /// How busy the host is; None if that is not known (yet).
@@ -632,10 +650,7 @@ pub async fn run(
         None => crate::model::disk_reserve(disk_stats(&config).1),
     };
     tracing::info!(disk_reserve_gib = disk_reserve / GIB, "disk reserve");
-    let memory_reserve = match config.agent.capacity.memory_reserve_gib {
-        Some(g) => g.saturating_mul(GIB),
-        None => (4 * GIB).max(detect::mem_total().unwrap_or(0) / 10),
-    };
+    let memory_reserve = detect::memory_reserve(&config);
     tracing::info!(memory_reserve_gib = memory_reserve / GIB, "memory reserve");
     #[cfg(target_os = "linux")]
     if config.runtime.qemu.is_some() || config.runtime.firecracker.is_some() {
@@ -734,6 +749,7 @@ pub async fn run(
         memory_reserve,
         recent_admits: Mutex::default(),
         load: Mutex::default(),
+        shortage: Mutex::default(),
         tokens: Mutex::default(),
         actors: Mutex::default(),
         session: Mutex::default(),
@@ -766,6 +782,7 @@ pub async fn run(
     shared.tasks.spawn(snapshots::run_loop(shared.clone()));
     tokio::spawn(checkpoint_age::run_loop(shared.clone()));
     tokio::spawn(hold::run_loop(shared.clone()));
+    tokio::spawn(shortage::run_loop(shared.clone()));
     tokio::spawn(watch_orb_limits(shared.clone()));
     measure_disk(&shared).await;
     tokio::spawn({

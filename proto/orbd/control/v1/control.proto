@@ -639,6 +639,12 @@ message Hello {
   string pool = 11;
 }
 
+message MemoryShortage {
+  // Of about the last minute, how long something waited for memory.
+  uint32 pressure_percent = 1;
+  uint64 swap_used_bytes = 2;
+}
+
 message Heartbeat {
   Resources capacity = 1;
   Resources reserved = 2;           // agent-local reservations (running/starting orbs)
@@ -679,6 +685,11 @@ message Heartbeat {
   // without what runs at low priority). 0 threads: not known (just started, or an older agent).
   uint32 cpu_threads = 14;
   uint32 cpu_busy_percent = 15;
+  // Set while the host is short of memory: it is to get no orbs.
+  MemoryShortage memory_shortage = 16;
+  // Like memory_available_bytes, for orbs that sleep there: with the files that VMs have mapped,
+  // which the other leaves out where memory is overbooked.
+  uint64 memory_for_wakes_bytes = 17;
 }
 
 message WakeRelease {
@@ -995,6 +1006,7 @@ message AgentInfo {
   // As in its latest heartbeat.
   uint32 cpu_threads = 25;
   uint32 cpu_busy_percent = 26;
+  MemoryShortage memory_shortage = 27;
 }
 
 message ListAgentsResponse {
