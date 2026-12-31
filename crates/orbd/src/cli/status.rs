@@ -33,6 +33,8 @@ pub struct AgentJson {
     /// The host's available memory and the part the agent keeps (null: not reported).
     pub host_memory_available_bytes: Option<u64>,
     pub host_memory_reserve_bytes: Option<u64>,
+    /// What the host is short of, if it offers more memory than it has: it gets no orbs.
+    pub host_memory_short_bytes: Option<u64>,
     /// How busy the host's CPU threads are, averaged over two minutes (null: not known).
     pub host_cpu_threads: Option<u32>,
     pub host_cpu_busy_percent: Option<u32>,
@@ -100,6 +102,7 @@ impl AgentJson {
             memory_unbooked_bytes: cap.memory_bytes.saturating_sub(held.memory_bytes),
             host_memory_available_bytes: mem(a.memory_available_bytes),
             host_memory_reserve_bytes: mem(a.memory_reserve_bytes),
+            host_memory_short_bytes: Some(a.memory_short_bytes).filter(|b| *b > 0),
             host_cpu_threads: cpu(a.cpu_threads),
             host_cpu_busy_percent: cpu(a.cpu_busy_percent),
             disk_total_bytes: disk(a.disk_total_bytes).filter(|t| *t > 0),
@@ -663,6 +666,8 @@ Problem kinds (stable; `kind` in --json), worst first:
   database_restored   the coordinator's database was put back from a backup, and agents have
                       not connected since. A backup from the coordinator's last run is not
                       noticed: after putting any back, connect all agents first
+  agent_memory_short  an agent's host is short of memory: it gets no orbs, and one that runs there
+                      is moved away if another host has plenty (only with ORBD_MEMORY_OVERBOOK)
   agent_memory_full   asleep orbs active lately would be refused memory or vCPUs on wake
   agent_disk_low      asleep orbs active lately would be refused disk on wake
   orb_undriven        an orb runs with no spawn or pause from Amp for a day (Amp never
@@ -918,6 +923,20 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
             .hint(disk_hint.clone());
             p.bytes = Some(free);
             out.push(p);
+        }
+        if let Some(short) = a.host_memory_short_bytes {
+            let message = format!(
+                "{id} is short of memory ({} available, {} kept): no orb is placed there, and one \
+                 that runs there is moved if another host of its pool has plenty",
+                gib(a.host_memory_available_bytes.unwrap_or(0)),
+                gib(a.host_memory_reserve_bytes.unwrap_or(0))
+            );
+            let mut p = Problem::new(Severity::Warning, "agent_memory_short", message);
+            p.bytes = Some(short);
+            out.push(p.agent(id).hint(format!(
+                "if it stays so, pause orbs there (`orbd orb list --agent {id} --state running`), \
+                 or lower its ORBD_MEMORY_OVERBOOK"
+            )));
         }
         let room: Vec<&OrbJson> = on
             .iter()
@@ -1875,6 +1894,7 @@ mod tests {
             memory_unbooked_bytes: 46 * G,
             host_memory_available_bytes: None,
             host_memory_reserve_bytes: None,
+            host_memory_short_bytes: None,
             host_cpu_threads: None,
             host_cpu_busy_percent: None,
             disk_total_bytes: Some(900 * G),

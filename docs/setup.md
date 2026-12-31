@@ -94,6 +94,19 @@ overloaded, or needs the room to wake orbs that sleep there.
 First [set the pool on the agents](#change-an-agents-settings), then change `orb_types`. Orbs that exist
 stay where they are.
 
+## Fit more orbs
+
+Orbs seldom use all of their memory. With `ORBD_MEMORY_OVERBOOK=1.25`, an [agent](#change-an-agents-settings)
+offers a quarter more than it has. An orb still starts only if the host has all of its memory available.
+
+If orbs grow until the host is short of memory for a minute, it gets no more of them, and sleeps held in
+RAM are written to disk. If it is still short a minute later, one running orb moves through the
+[store](store.md) to another host of the pool that has plenty. The orb stands still meanwhile, for some
+minutes if it is large, and keeps its programs. Then both hosts rest for 15 minutes.
+
+Without a store, or a host with plenty, nothing moves, and Linux may end an orb. `orbd status` shows a host
+that is short. The metric is `orbd_agent_memory_short_bytes`.
+
 ## Put orb disks on XFS
 
 New orbs then share space with the image and start faster. On ext4, each is a full copy. Do this for a new

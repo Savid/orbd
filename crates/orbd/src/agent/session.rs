@@ -210,6 +210,7 @@ pub(super) fn heartbeat(sh: &Shared) -> pb::AgentEvent {
         // Sleeps held in RAM give their memory up as soon as an orb needs it.
         memory_available_bytes: sh.memory_available().map_or(0, |a| a.saturating_add(held)),
         memory_reserve_bytes: sh.memory_reserve,
+        memory_short_bytes: sh.memory_short().unwrap_or(0),
         cpu_threads: load.map_or(0, |l| l.threads),
         cpu_busy_percent: load.map_or(0, |l| l.busy_percent),
         orb_disk: sh.orb_disk.lock().unwrap().clone(),

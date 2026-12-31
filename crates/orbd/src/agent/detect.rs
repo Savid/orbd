@@ -118,14 +118,13 @@ pub(crate) fn capacity(config: &AgentConfig) -> Result<Resources> {
         None => local_memory()?,
     };
     let (_, disk) = super::disk_stats(config);
+    let detected = memory.saturating_sub((2 * GIB).max(memory / 10));
+    let memory = o.memory_mib.map_or(detected, |m| m.saturating_mul(MIB));
     let c = Resources {
         vcpus: o
             .vcpus
             .unwrap_or_else(|| cpus.saturating_sub(1).min(u32::MAX as u64) as u32),
-        memory_bytes: o
-            .memory_mib
-            .map(|m| m.saturating_mul(MIB))
-            .unwrap_or_else(|| memory.saturating_sub((2 * GIB).max(memory / 10))),
+        memory_bytes: (memory as f64 * o.memory_overbook.unwrap_or(1.0)) as u64,
         // A limit on what orbd allocates; by default the filesystem's size, so only its
         // free space (less a reserve, see `disk_reserve`) limits orbs.
         disk_bytes: o.disk_gib.map(|g| g.saturating_mul(GIB)).unwrap_or(disk),
@@ -172,6 +171,19 @@ pub(crate) fn mem_total() -> Option<u64> {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn mem_available() -> Option<u64> {
     meminfo("MemAvailable:")
+}
+
+/// The percentage of the last minute in which something waited for memory. macOS has none.
+pub(crate) fn memory_pressure() -> Option<f32> {
+    some_avg60(&std::fs::read_to_string("/proc/pressure/memory").ok()?)
+}
+
+fn some_avg60(pressure: &str) -> Option<f32> {
+    let some = pressure.lines().find_map(|l| l.strip_prefix("some "))?;
+    some.split(' ')
+        .find_map(|v| v.strip_prefix("avg60="))?
+        .parse()
+        .ok()
 }
 
 /// A `/proc/meminfo` field in bytes, e.g. `MemAvailable:`.
@@ -225,6 +237,14 @@ fn local_memory() -> Result<u64> {
 mod tests {
     use super::*;
     use crate::config::agent::AgentSection;
+
+    #[test]
+    fn memory_pressure_is_that_of_the_last_minute() {
+        let said = "some avg10=1.00 avg60=12.50 avg300=3.00 total=9\n\
+                    full avg10=0.00 avg60=0.50 avg300=0.00 total=1\n";
+        assert_eq!(some_avg60(said), Some(12.5));
+        assert_eq!(some_avg60(""), None);
+    }
 
     /// However a config is made (flags, a default, a file), it allows no nested
     /// KVM unless told otherwise.

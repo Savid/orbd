@@ -429,6 +429,10 @@ struct AgentArgs {
     /// available memory, less this, holds it [default: max(4 GiB, 10% of memory)].
     #[arg(long, env = "ORBD_MEMORY_RESERVE_GIB")]
     memory_reserve_gib: Option<u64>,
+    /// Offer the memory for running orbs this many times over, 1 to 2, as orbs seldom use all of
+    /// theirs. Above 1, orbs are moved away while the host is short of memory.
+    #[arg(long, env = "ORBD_MEMORY_OVERBOOK", default_value_t = 1.0, value_parser = overbook)]
+    memory_overbook: f64,
     /// Drop the memory checkpoint of an orb asleep longer than this: it cold-boots on
     /// its next wake (disk kept, processes lost) [default: 0, checkpoints are kept].
     #[arg(long, env = "ORBD_CHECKPOINT_MAX_AGE_HOURS")]
@@ -549,6 +553,11 @@ struct AgentArgs {
     /// Optional YAML with advanced runtime and image settings.
     #[arg(long, short, env = "ORBD_AGENT_CONFIG")]
     config: Option<PathBuf>,
+}
+
+fn overbook(s: &str) -> Result<f64, String> {
+    let factor = s.parse().ok().filter(|f| (1.0..=2.0).contains(f));
+    factor.ok_or_else(|| "a number from 1 to 2".into())
 }
 
 fn admin_socket(args: &CoordinatorArgs) -> anyhow::Result<PathBuf> {
@@ -894,6 +903,7 @@ fn main() -> anyhow::Result<()> {
                 disk_gib: a.capacity_disk_gib,
                 disk_reserve_gib: a.disk_reserve_gib,
                 memory_reserve_gib: a.memory_reserve_gib,
+                memory_overbook: Some(a.memory_overbook),
             };
             s.metrics_listen = a.metrics_listen;
             s.coordinator_url = a.coordinator_url;

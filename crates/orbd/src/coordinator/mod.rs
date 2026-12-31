@@ -21,6 +21,7 @@ pub(crate) mod epoch;
 mod errand;
 mod found;
 mod freeing;
+mod guard;
 mod hosts;
 mod logs;
 pub mod orbs;

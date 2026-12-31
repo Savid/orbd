@@ -679,6 +679,9 @@ message Heartbeat {
   // without what runs at low priority). 0 threads: not known (just started, or an older agent).
   uint32 cpu_threads = 14;
   uint32 cpu_busy_percent = 15;
+  // The host is short of memory, by so much: it is to get no orbs. 0: it is not, or it does not
+  // offer more than it has (ORBD_MEMORY_OVERBOOK).
+  uint64 memory_short_bytes = 16;
 }
 
 message WakeRelease {
@@ -995,6 +998,7 @@ message AgentInfo {
   // As in its latest heartbeat.
   uint32 cpu_threads = 25;
   uint32 cpu_busy_percent = 26;
+  uint64 memory_short_bytes = 27;
 }
 
 message ListAgentsResponse {

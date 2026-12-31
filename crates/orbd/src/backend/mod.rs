@@ -465,6 +465,11 @@ pub trait ComputeBackend: Send + Sync {
         Err(BackendError::Invalid("this host never asks".into()))
     }
 
+    /// The hosts that are short of memory, and of how much ([`crate::model::MemoryReport`]).
+    fn short_of_memory(&self) -> Vec<(Location, u64)> {
+        Vec::new()
+    }
+
     /// What waking each orb at `location` would free on its disk, by orb id, as the
     /// location last reported it ([`WakeRelease`]). Empty when it reports none.
     fn wake_releases(

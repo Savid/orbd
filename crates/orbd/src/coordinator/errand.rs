@@ -195,7 +195,7 @@ impl Core {
         .await
     }
 
-    async fn begin_errand(
+    pub(super) async fn begin_errand(
         &mut self,
         orb: OrbRecord,
         to: Location,
@@ -264,7 +264,7 @@ impl Core {
     }
 
     /// Checks everything the coordinator can see. Changes nothing.
-    async fn vet_errand(
+    pub(super) async fn vet_errand(
         &self,
         orb: &OrbRecord,
         to: &Location,

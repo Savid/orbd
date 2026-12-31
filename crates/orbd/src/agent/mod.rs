@@ -50,6 +50,7 @@ mod logs;
 mod maintenance;
 mod objects;
 mod session;
+mod shortage;
 mod snapshots;
 
 use crate::config::agent::AgentConfig;
@@ -113,6 +114,7 @@ pub(crate) struct Shared {
     /// available memory does not show it yet.
     pub recent_admits: Mutex<Vec<(std::time::Instant, u64, OrbId)>>,
     pub load: Mutex<load::Load>,
+    pub shortage: Mutex<shortage::Shortage>,
     /// Writes of held sleeps that failed, by orb: the hold's expiry is not retried
     /// before then (see [`hold`]).
     pub flush_backoff: Mutex<HashMap<OrbId, std::time::Instant>>,
@@ -198,10 +200,10 @@ impl Shared {
     /// The host's available memory; None where it does not bound orbs (the fake
     /// runtime, whose orbs use none).
     pub(crate) fn memory_available(&self) -> Option<u64> {
-        if self.config.runtime.fake.is_some() {
-            return None;
+        match &self.config.runtime.fake {
+            Some(fake) => fake.memory().map(|(available, _)| available),
+            None => detect::mem_available(),
         }
-        detect::mem_available()
     }
 
     /// How busy the host is; None if that is not known (yet).
@@ -734,6 +736,7 @@ pub async fn run(
         memory_reserve,
         recent_admits: Mutex::default(),
         load: Mutex::default(),
+        shortage: Mutex::default(),
         tokens: Mutex::default(),
         actors: Mutex::default(),
         session: Mutex::default(),

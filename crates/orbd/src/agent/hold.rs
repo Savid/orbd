@@ -16,7 +16,8 @@
 //!   at once, as for holds adopted after a restart with it turned off), unless a command
 //!   for the orb is under way or its last write failed lately ([`BACKOFF`]);
 //! * when the host's available memory, less its reserve, would not fit the largest orb
-//!   it runs or holds: oldest holds first;
+//!   it runs or holds: oldest holds first; all of them while it is short of memory
+//!   (`super::shortage`);
 //! * when an orb being admitted needs the memory or capacity ([`make_room`]);
 //! * on a graceful stop, in one queue with the running orbs' saves, smallest first.
 //!
@@ -125,6 +126,9 @@ impl Drop for Reservation<'_> {
 /// Reserves a hold of `memory` bytes if [`may_hold`] allows it, counting the holds and
 /// the reservations of other pauses, under one lock.
 pub(super) fn reserve(sh: &Shared, memory: u64) -> Option<Reservation<'_>> {
+    if sh.memory_short().is_some() {
+        return None;
+    }
     let mut pending = sh.hold_pending.lock().unwrap_or_else(|e| e.into_inner());
     let held = sh.held_memory_bytes().saturating_add(*pending);
     let room = sh
@@ -189,7 +193,10 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
         // Room for the largest orb this host runs or holds (as `may_hold`), oldest
         // holds first.
         if let Some(available) = sh.memory_available() {
-            let largest = largest_orb(&sh);
+            let largest = match sh.memory_short() {
+                Some(_) => u64::MAX,
+                None => largest_orb(&sh),
+            };
             let mut room = available.saturating_sub(sh.memory_reserve);
             for h in &all {
                 if room >= largest {
