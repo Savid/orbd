@@ -53,7 +53,7 @@ mod guest;
 
 use super::vm::checkpoints::{Checkpoints, MANIFEST, remove_trashed};
 use super::vm::fsutil::{
-    free_bytes, fsync_dir, read_json, remove_via_trash, rename_durable, write_json_atomic,
+    fsync_dir, read_json, remove_via_trash, rename_durable, write_json_atomic,
 };
 use super::vm::guest as channel;
 use super::vm::images::ImageProvider;
@@ -1425,6 +1425,11 @@ impl Runtime for QemuRuntime {
         }
     }
 
+    /// Macs stay off the store.
+    fn shares_snapshots(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
     fn vmm_alive(&self, orb: OrbId) -> Option<bool> {
         let rp = self.run_paths(orb);
         let record: LaunchRecord = process::read_record(&rp.launch)?;
@@ -1524,12 +1529,7 @@ impl Runtime for QemuRuntime {
         let recipe = self.read_recipe(orb.id)?;
         let checkpoints = self.orb_paths(orb.id).checkpoints;
         let need = recipe.memory_bytes + CHECKPOINT_MARGIN;
-        let free = free_bytes(&checkpoints).map_err(io_err)?;
-        if free < need {
-            return Err(RuntimeError::InsufficientDisk(format!(
-                "checkpoint needs up to {need} bytes, {free} free"
-            )));
-        }
+        bounded(ctx, super::vm::room_for("checkpoint", need, &checkpoints)).await??;
         let _permit = bounded(ctx, SAVES.acquire())
             .await?
             .map_err(|_| RuntimeError::Other("save semaphore closed".into()))?;

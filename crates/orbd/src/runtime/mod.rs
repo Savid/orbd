@@ -330,6 +330,11 @@ pub trait Runtime: Send + Sync {
         Err(format!("{} orbs cannot be stored yet", kind.as_str()))
     }
 
+    /// Whether its orbs start from project snapshots that other hosts stored, and others from its.
+    fn shares_snapshots(&self) -> bool {
+        self.capabilities().project_snapshots
+    }
+
     /// Judges the header of what is fetched for `orb`, before any of its data is
     /// written. It comes from another host: nothing in it is trusted.
     fn check_import(

@@ -664,7 +664,7 @@ impl ImageStore {
         };
         rootfs::umoci_version(&tools).await?;
         let total = resolved.compressed_bytes();
-        self.check_space(total)?;
+        self.check_space(total).await?;
 
         let progress = Arc::new(AtomicU64::new(0));
         let fetch = self
@@ -748,18 +748,11 @@ impl ImageStore {
     }
 
     /// Unpacked rootfs + ext4 image + cached blobs need roughly 3x the compressed size.
-    fn check_space(&self, compressed: u64) -> Result<(), String> {
-        let st = nix::sys::statvfs::statvfs(&self.inner.staging).map_err(|e| e.to_string())?;
-        let free = st.blocks_available() as u64 * st.fragment_size() as u64;
+    async fn check_space(&self, compressed: u64) -> Result<(), String> {
         let need = compressed * 6 + (2 << 30);
-        if free < need {
-            return Err(format!(
-                "insufficient disk for image preparation: {} MiB free, need ~{} MiB",
-                free >> 20,
-                need >> 20
-            ));
-        }
-        Ok(())
+        crate::runtime::vm::room_for("image preparation", need, &self.inner.staging)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 

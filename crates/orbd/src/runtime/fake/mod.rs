@@ -375,6 +375,8 @@ impl Runtime for FakeRuntime {
         fail::fail_point!("fake::checkpoint_and_stop", |a| Err(
             RuntimeError::CheckpointFailed(injected(a))
         ));
+        let need = orb.spec.template.resources.memory_bytes;
+        super::vm::room_for("checkpoint", need, &self.state_dir).await?;
         let memory = memory_of(orb.id, checkpoint_generation);
         std::fs::write(memory_file(&self.state_dir, orb.id), memory)
             .map_err(|e| RuntimeError::Other(e.to_string()))?;

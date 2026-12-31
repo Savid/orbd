@@ -67,7 +67,7 @@ it, also those with `/dev/kvm`. A host that lacks it fetches it first. One made 
 space of what is new.
 
 The host's copy is a cache. It goes after four hours in which no orb started from it, after ten minutes if
-there is a newer one, and sooner than four hours if a new orb needs the room.
+there is a newer one, and at once if the host needs the room.
 `ORBD_SNAPSHOT_CACHE_HOURS=24` keeps it longer, unless there is a newer one.
 
 The store's goes after a day in which nobody used it, or an hour if there is a newer one. So a project that

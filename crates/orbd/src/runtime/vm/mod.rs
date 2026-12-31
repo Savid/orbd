@@ -179,8 +179,8 @@ pub struct OrbSize {
 }
 
 /// Counts an orb whose disk was created from its image although it was placed for a
-/// project snapshot (`reason`: `missing`, `lineage`, or `too_slow` to arrive), once its disk
-/// exists.
+/// project snapshot (`reason`: `missing`, `lineage`, `too_slow` to arrive, or `no_room` for a
+/// copy), once its disk exists.
 pub fn count_snapshot_fallback(reason: &'static str) {
     metrics::counter!("orbd_project_snapshot_fallbacks_total", "reason" => reason).increment(1);
 }
@@ -395,6 +395,27 @@ impl OrbLocks {
     }
 }
 
+/// Has the agent free that many bytes in all on the disk of its state directory, if it can by
+/// deleting what it can fetch again. Returns what is free then.
+pub type MakeRoom = Box<dyn Fn(u64) -> futures::future::BoxFuture<'static, u64> + Send + Sync>;
+/// Set by the agent, which also tells the coordinator that this room is free.
+pub static MAKE_ROOM: std::sync::OnceLock<MakeRoom> = std::sync::OnceLock::new();
+
+/// Everything that writes much asks for its room here. Fails unless `need` bytes are free at `dir`.
+pub async fn room_for(what: &str, need: u64, dir: &Path) -> Result<(), RuntimeError> {
+    let free = match MAKE_ROOM.get() {
+        Some(make) => make(need).await,
+        None => u64::MAX,
+    };
+    let free = fsutil::free_bytes(dir).map_err(io_err)?.min(free);
+    if free < need {
+        return Err(RuntimeError::InsufficientDisk(format!(
+            "{what} needs up to {need} bytes, {free} free"
+        )));
+    }
+    Ok(())
+}
+
 /// Copies a raw disk image: a clone sharing its blocks where the filesystem supports
 /// reflinks (see [`reflink`]), else a sparse copy. A failed clone where the startup
 /// probe found reflinks is logged; every copy is counted by method
@@ -414,6 +435,10 @@ pub async fn copy_disk(ctx: &OpContext, from: &Path, to: &Path) -> Result<(), Ru
         }
         Err(_) => {}
     }
+    let bytes = std::fs::metadata(from).map_err(io_err)?;
+    let bytes = std::os::unix::fs::MetadataExt::blocks(&bytes) * 512;
+    let dir = to.parent().unwrap_or(to);
+    bounded(ctx, room_for("a copy of the disk", bytes, dir)).await??;
     metrics::counter!("orbd_agent_disk_copies_total", "method" => "copy").increment(1);
     run_tool(
         ctx,

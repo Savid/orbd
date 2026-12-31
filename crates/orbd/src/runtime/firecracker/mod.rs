@@ -62,7 +62,7 @@ mod stub;
 
 use super::vm::checkpoints::{Checkpoints, MANIFEST, remove_trashed};
 use super::vm::fsutil::write_json_atomic;
-use super::vm::fsutil::{free_bytes, fsync_dir, read_json, remove_via_trash, rename_durable};
+use super::vm::fsutil::{fsync_dir, read_json, remove_via_trash, rename_durable};
 use super::vm::guest as channel;
 use super::vm::images::ImageProvider;
 use super::vm::jail::{self, Ids, Jailer};
@@ -1526,12 +1526,8 @@ impl Runtime for FirecrackerRuntime {
                 .map_err(super::vm::would_be_lost)?;
         }
         let need = recipe.memory_bytes + CHECKPOINT_MARGIN;
-        let free = free_bytes(&self.orb_paths(orb.id).checkpoints).map_err(io_err)?;
-        if free < need {
-            return Err(RuntimeError::InsufficientDisk(format!(
-                "checkpoint needs up to {need} bytes, {free} free"
-            )));
-        }
+        let dir = self.orb_paths(orb.id).checkpoints;
+        bounded(ctx, super::vm::room_for("checkpoint", need, &dir)).await??;
         // A held sleep writes nothing now: no wait for other saves (taken below if it
         // saves after all).
         let hold = sleep == Sleep::Hold;
@@ -1857,12 +1853,8 @@ impl Runtime for FirecrackerRuntime {
             .ok_or_else(|| RuntimeError::Other("hold record vanished".into()))?;
         let recipe = self.read_recipe(orb.id)?;
         let need = recipe.memory_bytes + CHECKPOINT_MARGIN;
-        let free = free_bytes(&self.orb_paths(orb.id).checkpoints).map_err(io_err)?;
-        if free < need {
-            return Err(RuntimeError::InsufficientDisk(format!(
-                "checkpoint needs up to {need} bytes, {free} free"
-            )));
-        }
+        let dir = self.orb_paths(orb.id).checkpoints;
+        bounded(ctx, super::vm::room_for("checkpoint", need, &dir)).await??;
         // Held until Firecracker is idle again, a failed write included.
         let _permit = bounded(ctx, SAVES.acquire())
             .await?

@@ -20,7 +20,7 @@
 //! [`LOOK`], and at once when the host needs the room ([`make_room`]).
 
 use super::{Shared, db};
-use crate::model::GIB;
+use crate::model::{GIB, unix_ms_now};
 use crate::runtime::vm::{self, BASES, OrbSize, reflink};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -39,7 +39,7 @@ pub const STALE_IMAGE_IDLE: Duration = Duration::from_secs(6 * 3600);
 /// it for after it went fetches it from the store, or starts from its image.
 const SUPERSEDED_IDLE: Duration = Duration::from_secs(12 * 3600);
 /// The same for one that the store has, with a newer one of its family: no longer than a spawn
-/// under way may name it. No sooner does any make room.
+/// under way may name it. No sooner does any make room for what can do without.
 const REPLACED_IDLE: Duration = Duration::from_secs(600);
 /// How long an unused project snapshot is kept once its lineage is none of those the
 /// images here resolve to ([`vm::initial_source`] passes it over for each of them). A
@@ -99,14 +99,20 @@ fn unused(path: &Path) -> Duration {
     used.and_then(|t| t.elapsed().ok()).unwrap_or_default()
 }
 
-/// Whether one that the store has was unused for long enough.
+/// Whether one that the store has was unused for long enough, and no orb is built on it.
 fn is_due(sh: &Shared) -> bool {
     let projects = sh.config.agent.state_dir.join("projects");
-    let wanted = sh.snapshots.wanted();
-    sh.snapshots.stored().iter().any(|(key, replaced)| {
+    let mut due = sh.snapshots.stored();
+    due.retain(|key, replaced| {
         unused(&projects.join(key)) >= stays(*replaced, sh.config.agent.snapshot_cache)
-            && !wanted.contains(&format!("projects/{key}"))
-    })
+    });
+    if due.is_empty() {
+        return false;
+    }
+    let mut in_use = sh.snapshots.wanted();
+    in_use.extend(orb_bases(&sh.config.agent.state_dir).unwrap_or_default());
+    let free = |key: &String| !in_use.contains(&format!("projects/{key}"));
+    due.keys().any(free)
 }
 
 async fn collect(sh: &Arc<Shared>) {
@@ -212,8 +218,8 @@ async fn collect(sh: &Arc<Shared>) {
     }
 }
 
-/// Forgets `doomed` and moves them into the trash. The caller holds [`BASES`].
-async fn take_away(sh: &Shared, doomed: Vec<Doomed>) -> Vec<Trashed> {
+/// Forgets `doomed` and moves them into the trash, but none that an orb came to need meanwhile.
+async fn take_away(sh: &Arc<Shared>, doomed: Vec<Doomed>) -> Vec<Trashed> {
     // Forgotten first, so the agent never records (or tells the coordinator it holds) a
     // snapshot that is gone; one forgotten but not moved (a crash between) is still
     // collected later.
@@ -229,18 +235,32 @@ async fn take_away(sh: &Shared, doomed: Vec<Doomed>) -> Vec<Trashed> {
             Err(e) => tracing::warn!(error = %e, "forgetting a project snapshot; keeping it"),
         }
     }
-    for d in &forgotten {
-        sh.snapshots.set_stored(&d.key, None);
+    let (state, sh2) = (sh.config.agent.state_dir.clone(), sh.clone());
+    let trash = move || {
+        // A new orb wants its snapshot before it looks whether that is here, and until its disk
+        // is made: from then on its recipe names what it is built on.
+        sh2.snapshots.with_wanted(|mut in_use| {
+            let bases = orb_bases(&state);
+            let known = bases.map(|b| in_use.extend(b)).is_ok();
+            let free = |d: &Doomed| known && !in_use.contains(&format!("projects/{}", d.key));
+            let (go, stay): (Vec<_>, Vec<_>) = forgotten.into_iter().partition(free);
+            (trash_projects(&state, go), stay)
+        })
+    };
+    let (gone, stay) = tokio::task::spawn_blocking(trash).await.unwrap_or_default();
+    for d in stay {
+        let key = crate::model::ProjectSnapshotKey(d.key);
+        let again = move |c: &mut _| db::record_project_snapshot(c, &key, unix_ms_now());
+        if let Err(e) = sh.db.call(again).await {
+            tracing::warn!(error = %e, "recording a project snapshot that stays");
+        }
     }
-    sh.snapshots_deleted(forgotten.iter().map(|d| d.key.clone()));
-    let state = sh.config.agent.state_dir.clone();
-    let gone = tokio::task::spawn_blocking(move || trash_projects(&state, forgotten))
-        .await
-        .unwrap_or_default();
     for t in &gone {
+        sh.snapshots.set_stored(&t.key, None);
         metrics::counter!("orbd_project_snapshots_deleted_total", "reason" => t.why.label())
             .increment(1);
     }
+    sh.snapshots_deleted(gone.iter().map(|t| t.key.clone()));
     gone
 }
 
@@ -266,8 +286,8 @@ struct Cached {
     bytes: u64,
 }
 
-/// Those that the store has too, which no orb is built on or about to start from, and none did
-/// lately; the least recently used first.
+/// Those that the store has too, which no orb is built on or about to start from; the least
+/// recently used first.
 fn cached(
     state: &Path,
     stored: &HashMap<String, bool>,
@@ -288,7 +308,6 @@ fn cached(
                 path,
             }
         })
-        .filter(|c| c.unused >= REPLACED_IDLE)
         .collect();
     all.sort_by_key(|c| std::cmp::Reverse(c.unused));
     Ok(all)
@@ -323,46 +342,71 @@ async fn cached_here(sh: &Shared) -> Vec<Cached> {
     }
 }
 
-/// The room that [`make_room`] could make. None is promised where deleting a snapshot may free
-/// little, as orbs share its blocks.
-pub(super) async fn cache_bytes(sh: &Shared) -> u64 {
-    match reflink::expected() {
+/// Counts what [`need`] could free now, which the coordinator is told is free. That is nothing
+/// where disks share blocks (reflinks).
+pub(super) async fn count_cache(sh: &Shared) {
+    let bytes = match reflink::expected() {
         true => 0,
         false => cached_here(sh).await.iter().map(|c| c.bytes).sum(),
-    }
+    };
+    sh.disk_cached.store(bytes, Relaxed);
 }
 
-/// Deletes project snapshots that the store has too, the least recently used first, so that `want`
-/// bytes are free above the agent's reserve; none if that is not enough, or frees nothing.
+/// Deletes project snapshots that the store has too, so that `want` bytes are free above the
+/// agent's reserve. None that was used lately.
 pub(super) async fn make_room(sh: &Arc<Shared>, want: u64) {
-    if sh.room() >= want || reflink::expected() {
+    give_way(sh, REPLACED_IDLE, move |sh| sh.room_short(want)).await;
+}
+
+/// The same so that `bytes` are free in all, for what cannot do without: any goes for that.
+pub(super) async fn need(sh: &Arc<Shared>, bytes: u64) {
+    let short = move |sh: &Shared| bytes.saturating_sub(sh.disk_stats().0);
+    give_way(sh, Duration::ZERO, short).await;
+}
+
+/// Frees `bytes` in all for one who writes them now, or better what all running orbs need to be
+/// saved, as they may be at once. Returns what is free then.
+pub(super) async fn room_to_write(sh: &Arc<Shared>, bytes: u64) -> u64 {
+    let running = sh.reserved_total().memory_bytes;
+    need(sh, bytes.max(running.saturating_add(sh.disk_committed()))).await;
+    need(sh, bytes).await;
+    sh.disk_stats().0
+}
+
+/// Deletes those unused for `idle`, the least recently used first, until nothing is `short`. None
+/// if that is not enough, or frees nothing.
+async fn give_way(
+    sh: &Arc<Shared>,
+    idle: Duration,
+    short: impl Fn(&Shared) -> u64 + Send + 'static,
+) {
+    if short(sh) == 0 || reflink::expected() {
         return;
     }
     let sh = sh.clone();
     // Goes on if nobody waits for it any more: what is in the trash must go.
     let made = sh.tasks.clone().spawn(async move {
         let _one = sh.snapshots.making_room.lock().await;
-        // No disk is made from one meanwhile.
-        let bases = BASES.write().await;
-        let short = want.saturating_sub(sh.room());
-        let doomed = enough(cached_here(&sh).await, short);
+        let mut all = cached_here(&sh).await;
+        all.retain(|c| c.unused >= idle);
+        let doomed = enough(all, short(&sh));
         if doomed.is_empty() {
             return;
         }
-        let freed: u64 = doomed.iter().map(|c| c.bytes).sum();
+        let bytes: HashMap<_, _> = doomed.iter().map(|c| (c.key.clone(), c.bytes)).collect();
         let doomed = doomed.into_iter().map(|c| Doomed {
             key: c.key,
             path: c.path,
             why: Why::Room,
         });
         let gone = take_away(&sh, doomed.collect()).await;
-        drop(bases);
         tracing::info!(projects = ?gone.iter().map(|t| &t.key).collect::<Vec<_>>(),
             "deleted project snapshots that the store has too: the host needs the room");
+        let freed: u64 = gone.iter().map(|t| bytes[&t.key]).sum();
         remove(gone.into_iter().map(|t| t.trashed).collect()).await;
-        for n in [&sh.disk_allocated, &sh.disk_cached] {
-            n.fetch_sub(freed.min(n.load(Relaxed)), Relaxed);
-        }
+        let n = &sh.disk_allocated;
+        n.fetch_sub(freed.min(n.load(Relaxed)), Relaxed);
+        count_cache(&sh).await;
     });
     let _ = made.await;
 }
@@ -837,20 +881,12 @@ mod tests {
         let state = tmp.path();
         orb(state, 0, qemu_recipe(state, "projects/built-on"));
         let none = serde_json::json!({});
-        let ages = [
-            ("built-on", 9),
-            ("b", 3),
-            ("a", 5),
-            ("wanted", 8),
-            ("just-used", 7),
-            ("c", 1),
-        ];
+        let ages = [("built-on", 9), ("b", 3), ("a", 5), ("wanted", 8), ("c", 1)];
         for (key, hours) in ages.into_iter().chain([("only-here", 9)]) {
             snapshot(state, key, none.clone(), hours * HOUR, None);
         }
         let stored = ages.map(|(k, _)| (k.to_owned(), false)).into();
         let wanted = HashSet::from(["projects/wanted".to_owned()]);
-        vm::mark_used(&state.join("projects/just-used"));
         let mut all = cached(state, &stored, wanted).unwrap();
         assert!(all.iter().all(|c| c.bytes > 0));
         all.iter_mut().for_each(|c| c.bytes = 10);

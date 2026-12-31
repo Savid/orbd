@@ -65,11 +65,14 @@ pub(super) struct Wanted(Arc<Shared>, OrbId);
 impl Drop for Wanted {
     fn drop(&mut self) {
         lock(&self.0.snapshots.wanted).remove(&self.1);
+        let sh = self.0.clone();
+        tokio::spawn(async move { gc::count_cache(&sh).await });
     }
 }
-pub(super) fn want(sh: &Arc<Shared>, orb: &OrbDefinition) -> Wanted {
+pub(super) async fn want(sh: &Arc<Shared>, orb: &OrbDefinition) -> Wanted {
     if let InitialDiskSource::ProjectSnapshot { snapshot, .. } = &orb.spec.initial_disk {
         lock(&sh.snapshots.wanted).insert(orb.id, snapshot.key.0.clone());
+        gc::count_cache(sh).await;
     }
     Wanted(sh.clone(), orb.id)
 }
@@ -85,8 +88,13 @@ impl Snapshots {
 
     /// As [`gc`] names what an orb is built on.
     pub(super) fn wanted(&self) -> HashSet<String> {
+        self.with_wanted(|w| w)
+    }
+
+    /// No orb begins to want one before `f` is done.
+    pub(super) fn with_wanted<T>(&self, f: impl FnOnce(HashSet<String>) -> T) -> T {
         let wanted = lock(&self.wanted);
-        wanted.values().map(|k| format!("projects/{k}")).collect()
+        f(wanted.values().map(|k| format!("projects/{k}")).collect())
     }
 
     pub(super) fn set_stored(&self, key: &str, replaced: Option<bool>) {
@@ -161,8 +169,6 @@ pub(super) async fn have(
     if !shares_snapshots(sh, rt) {
         return None;
     }
-    // A deletion that began before it was wanted is over then.
-    drop(vm::BASES.read().await);
     if is_here() {
         return None;
     }
@@ -357,6 +363,7 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
             // The coordinator is away, too old, or has no store: that is said elsewhere.
             Err(e) => {
                 lock(&sh.snapshots.stored).clear();
+                gc::count_cache(&sh).await;
                 tracing::debug!(error = %format!("{e:#}"), "offering project snapshots to the store");
             }
         }
@@ -392,6 +399,7 @@ async fn offer_all(sh: &Arc<Shared>) -> Result<bool> {
             new.push((m.created, key));
         }
     }
+    gc::count_cache(sh).await;
     sh.snapshots.asked.notify_one();
     // Parents first: what builds on them shares what they have.
     new.sort();

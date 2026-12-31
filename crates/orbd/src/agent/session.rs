@@ -129,9 +129,7 @@ pub(super) fn store_support(
 /// Whether orbs of `rt` start here from project snapshots of the store, also if they are not kept
 /// there themselves.
 pub(super) fn shares_snapshots(sh: &Shared, rt: &dyn crate::runtime::Runtime) -> bool {
-    sh.config.agent.store == StoreUse::On
-        && !cfg!(target_os = "macos")
-        && rt.capabilities().project_snapshots
+    sh.config.agent.store == StoreUse::On && rt.shares_snapshots()
 }
 
 async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
