@@ -38,7 +38,7 @@ const KEEP_WORD: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Requests at a time.
 const AT_ONCE: usize = 16;
 /// How many objects go before the coordinator looks after the backups again.
-const IN_A_ROW: usize = 200;
+pub(super) const IN_A_ROW: usize = 200;
 
 /// How often, and [`KEEP`].
 fn times() -> (Duration, Duration) {
@@ -61,16 +61,19 @@ pub(super) struct Clearing {
     left: BTreeMap<OrbId, Vec<String>>,
     /// What no listing showed to be needed, since the one from then.
     since: HashMap<String, Instant>,
+    /// What was listed of project snapshots from when on, still to be looked at.
+    snapshots: Option<(Vec<String>, u64)>,
 }
 
 impl Clearing {
     /// Until the next listing.
     pub(super) fn give_up(&mut self) {
         self.left.clear();
+        self.snapshots = None;
         self.listed.get_or_insert_with(Instant::now);
     }
     pub(super) fn is_done(&self) -> bool {
-        self.left.is_empty()
+        self.left.is_empty() && self.snapshots.is_none()
     }
 }
 
@@ -134,6 +137,15 @@ fn needs(c: &Connection, orb: OrbId) -> Result<Option<Needs>> {
 }
 
 impl Backups {
+    pub(super) async fn delete_all(&self, names: Vec<String>) -> Result<()> {
+        let each = names
+            .into_iter()
+            .map(|n| async move { self.remote.delete(&n).await });
+        let all = futures::stream::iter(each).buffer_unordered(AT_ONCE);
+        let all = all.try_collect::<Vec<()>>().await;
+        all.map(drop).context("clearing the store")
+    }
+
     /// Which of the objects `listed` of `orb` nothing needs, records first.
     async fn unneeded(
         &self,
@@ -253,10 +265,15 @@ impl Inner {
         if state.left.is_empty() && state.listed.is_none_or(|t| t.elapsed() >= every) {
             state.listed = Some(Instant::now());
             let mut sizes: HashMap<String, u64> = HashMap::new();
+            let (mut snapshots, began) = (Vec::new(), unix_ms_now());
             for what in ["records/", "data/"] {
                 for (name, size) in b.remote.list(what).await? {
                     let scope = name[what.len()..].split('/').next().unwrap_or_default();
                     *sizes.entry(format!("{what}{scope}")).or_default() += size;
+                    if name.starts_with("data/snap-") {
+                        snapshots.push(name);
+                        continue;
+                    }
                     // Nothing else is orbd's.
                     let id = scope.strip_prefix("orb-").map(OrbId::parse);
                     if let Some(Ok(orb)) = id {
@@ -265,6 +282,7 @@ impl Inner {
                 }
             }
             b.now().sizes = sizes;
+            state.snapshots = Some((snapshots, began));
             let there: HashSet<&String> = state.left.values().flatten().collect();
             state.since.retain(|n, _| there.contains(n));
         }
@@ -305,14 +323,7 @@ impl Inner {
             let (records, data): (Vec<_>, Vec<_>) =
                 part.into_iter().partition(|n| n.starts_with("records/"));
             for names in [records, data] {
-                let each = names
-                    .into_iter()
-                    .map(|n| async move { b.remote.delete(&n).await });
-                futures::stream::iter(each)
-                    .buffer_unordered(AT_ONCE)
-                    .try_collect::<Vec<()>>()
-                    .await
-                    .context("clearing the store")?;
+                b.delete_all(names).await?;
             }
             crate::crash_point!("coordinator::clear::deleted");
             tracing::info!(%orb, objects = gone.len(), "deleted from the store what nothing needs any more");
@@ -349,6 +360,12 @@ impl Inner {
                 true => drop(b.data_of(&format!("orb-{orb}")).await?),
                 false => drop(state.left.insert(orb, left)),
             }
+        }
+        if state.left.is_empty()
+            && let Some((listed, at)) = state.snapshots.take()
+        {
+            let left = b.clear_snapshots(&self.db, listed, at).await?;
+            state.snapshots = (!left.is_empty()).then_some((left, at));
         }
         Ok(())
     }

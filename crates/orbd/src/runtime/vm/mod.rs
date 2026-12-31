@@ -179,7 +179,8 @@ pub struct OrbSize {
 }
 
 /// Counts an orb whose disk was created from its image although it was placed for a
-/// project snapshot (`reason`: `missing`, `lineage`), once its disk exists.
+/// project snapshot (`reason`: `missing`, `lineage`, `too_slow` to arrive, or `no_room` for a
+/// copy), once its disk exists.
 pub fn count_snapshot_fallback(reason: &'static str) {
     metrics::counter!("orbd_project_snapshot_fallbacks_total", "reason" => reason).increment(1);
 }
@@ -394,6 +395,27 @@ impl OrbLocks {
     }
 }
 
+/// Has the agent free that many bytes in all on the disk of its state directory, if it can by
+/// deleting what it can fetch again. Returns what is free then.
+pub type MakeRoom = Box<dyn Fn(u64) -> futures::future::BoxFuture<'static, u64> + Send + Sync>;
+/// Set by the agent, which also tells the coordinator that this room is free.
+pub static MAKE_ROOM: std::sync::OnceLock<MakeRoom> = std::sync::OnceLock::new();
+
+/// Everything that writes much asks for its room here. Fails unless `need` bytes are free at `dir`.
+pub async fn room_for(what: &str, need: u64, dir: &Path) -> Result<(), RuntimeError> {
+    let free = match MAKE_ROOM.get() {
+        Some(make) => make(need).await,
+        None => u64::MAX,
+    };
+    let free = fsutil::free_bytes(dir).map_err(io_err)?.min(free);
+    if free < need {
+        return Err(RuntimeError::InsufficientDisk(format!(
+            "{what} needs up to {need} bytes, {free} free"
+        )));
+    }
+    Ok(())
+}
+
 /// Copies a raw disk image: a clone sharing its blocks where the filesystem supports
 /// reflinks (see [`reflink`]), else a sparse copy. A failed clone where the startup
 /// probe found reflinks is logged; every copy is counted by method
@@ -413,6 +435,10 @@ pub async fn copy_disk(ctx: &OpContext, from: &Path, to: &Path) -> Result<(), Ru
         }
         Err(_) => {}
     }
+    let bytes = std::fs::metadata(from).map_err(io_err)?;
+    let bytes = std::os::unix::fs::MetadataExt::blocks(&bytes) * 512;
+    let dir = to.parent().unwrap_or(to);
+    bounded(ctx, room_for("a copy of the disk", bytes, dir)).await??;
     metrics::counter!("orbd_agent_disk_copies_total", "method" => "copy").increment(1);
     run_tool(
         ctx,
@@ -533,7 +559,7 @@ pub async fn publish_project<F: Future<Output = Result<(), RuntimeError>>>(
     tools: &disktools::DiskTools<'_>,
     write_raw: impl FnOnce(PathBuf) -> F,
 ) -> Result<(), RuntimeError> {
-    use fsutil::{fsync_dir, remove_via_trash, rename_durable, write_json_atomic};
+    use fsutil::{fsync_dir, remove_via_trash, write_json_atomic};
     let trash = state_dir.join("trash");
     let staging = state_dir
         .join("staging")
@@ -568,7 +594,6 @@ pub async fn publish_project<F: Future<Output = Result<(), RuntimeError>>>(
         let _ = remove_via_trash(&staging, &trash);
         return Err(e);
     }
-    let dest = state_dir.join("projects").join(key.as_str());
     let _bases = match bounded(ctx, BASES.read()).await {
         Ok(g) => g,
         Err(e) => {
@@ -576,10 +601,26 @@ pub async fn publish_project<F: Future<Output = Result<(), RuntimeError>>>(
             return Err(e);
         }
     };
-    if dest.exists() {
-        remove_via_trash(&dest, &trash).map_err(io_err)?;
+    place_project(state_dir, key, &staging).map_err(io_err)
+}
+
+/// Makes `staged` the project snapshot `key`, unless it is there by now: if it is published here
+/// and fetched from the store at once, the first stays, as orbs may be built on it. The caller
+/// holds [`BASES`].
+pub fn place_project(
+    state_dir: &Path,
+    key: &ProjectSnapshotKey,
+    staged: &Path,
+) -> std::io::Result<()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let trash = state_dir.join("trash");
+    let dest = state_dir.join("projects").join(key.as_str());
+    if dest.join("disk.raw").is_file() {
+        return fsutil::remove_via_trash(staged, &trash);
     }
-    rename_durable(&staging, &dest).map_err(io_err)
+    fsutil::remove_via_trash(&dest, &trash)?;
+    fsutil::rename_durable(staged, &dest)
 }
 
 /// Hex sha256 of a file, as a runtime error.
@@ -631,6 +672,26 @@ fn in_own_netns(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An orb may be built on the one that is there: another that arrives, fetched or published,
+    /// does not take its place. One without a disk is none.
+    #[test]
+    fn a_project_snapshot_is_not_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let key = ProjectSnapshotKey("k".into());
+        let place = |what: &str| {
+            let staged = state.join("staged");
+            std::fs::create_dir(&staged).unwrap();
+            std::fs::write(staged.join("disk.raw"), what).unwrap();
+            place_project(state, &key, &staged).unwrap();
+            assert!(!staged.exists());
+            std::fs::read_to_string(state.join("projects/k/disk.raw")).unwrap()
+        };
+        std::fs::create_dir_all(state.join("projects/k")).unwrap();
+        assert_eq!(place("first"), "first");
+        assert_eq!(place("second"), "first");
+    }
 
     /// A host that was slow does not begin what it cannot end, until it proves faster.
     #[test]

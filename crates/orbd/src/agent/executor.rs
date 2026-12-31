@@ -1004,10 +1004,30 @@ impl Run {
         })
     }
 
-    /// Writes sleeps held in RAM (oldest first) while the host lacks the memory this
-    /// orb needs, up to `busy_wait` for busy orbs' (None: until the deadline, for an orb
-    /// whose disk is on this host; see `hold::make_room`).
+    /// Deletes snapshots that the store has too until [`admit`](Self::admit) finds enough disk, or
+    /// what a `new` orb should find, if that can be had.
+    async fn make_disk_room(&self, new: bool) -> Result<(), Flow> {
+        let sh = &self.sh;
+        let make = async {
+            if new {
+                super::gc::make_room(sh, super::gc::orb_room()).await;
+            }
+            super::gc::need(sh, sh.disk_reserve + sh.disk_committed()).await;
+        };
+        tokio::select! {
+            biased;
+            _ = self.ctx.cancel.cancelled() => Err(Flow::Interrupted),
+            () = make => Ok(()),
+        }
+    }
+
+    /// Deletes snapshots that the store has too if the host is short of disk, and
+    /// writes sleeps held in RAM (oldest first) while it lacks the memory this orb needs, up to
+    /// `busy_wait` for busy orbs' (None: until the deadline, for an orb whose disk is on this
+    /// host; see `hold::make_room`).
     async fn make_room(&self, busy_wait: Option<Duration>) -> Result<(), Flow> {
+        // A wake does not wait for more than it must have.
+        self.make_disk_room(busy_wait.is_some()).await?;
         let need = self.orb().spec.template.resources;
         let short = |freed: u64| {
             self.memory_short_freed(need.memory_bytes, freed).is_some()
@@ -1160,8 +1180,23 @@ impl Run {
                     ));
                 }
                 self.image_not_ready()?;
+                let mut wanted = super::snapshots::want(&self.sh, self.orb()).await;
                 self.make_room(Some(super::hold::NEW_ORB_WAIT)).await?;
+                let in_the_way = self.sh.disk_room() < self.sh.disk_reserve;
+                if in_the_way {
+                    // Rather without its snapshot than not at all.
+                    drop(wanted);
+                    self.make_disk_room(false).await?;
+                    wanted = super::snapshots::want(&self.sh, self.orb()).await;
+                }
                 self.admit()?;
+                let gave_up = match in_the_way {
+                    true => Some("no_room"),
+                    false => {
+                        super::snapshots::have(&self.sh, &*self.rt, self.orb(), &self.ctx).await
+                    }
+                };
+                let mut missing = gave_up.unwrap_or("missing");
                 self.check()?;
                 if !planned_new {
                     self.progress.start = Some(StartPlan {
@@ -1187,7 +1222,7 @@ impl Run {
                 // no longer has: start from the spawn's image instead of failing forever.
                 let mut fell_back = false;
                 if let (
-                    Err(RuntimeError::NotFound(why)),
+                    Err(RuntimeError::NotFound(why) | RuntimeError::InsufficientDisk(why)),
                     InitialDiskSource::ProjectSnapshot { image_ref, .. },
                 ) = (&result, &self.orb().spec.initial_disk)
                     && matches!(
@@ -1195,8 +1230,13 @@ impl Run {
                         Ok(RuntimeObservation::Absent)
                     )
                 {
-                    tracing::warn!(orb_id = %orb_id, %why, image_ref, "project snapshot missing; creating the disk from the image");
+                    tracing::warn!(orb_id = %orb_id, %why, image_ref, "no disk from the project snapshot; creating it from the image");
                     fell_back = true;
+                    if matches!(result, Err(RuntimeError::InsufficientDisk(_))) {
+                        missing = "no_room";
+                    }
+                    // It may be what takes the room.
+                    drop(wanted);
                     self.log(&format!(
                         "{why}; creating the disk from {image_ref} instead"
                     ));
@@ -1217,12 +1257,12 @@ impl Run {
                             .await?;
                     } else if fell_back {
                         // Its disk exists: a later start does not come this way again.
-                        crate::runtime::vm::count_snapshot_fallback("missing");
+                        crate::runtime::vm::count_snapshot_fallback(missing);
                     }
                     return Err(e.into());
                 }
                 if fell_back {
-                    crate::runtime::vm::count_snapshot_fallback("missing");
+                    crate::runtime::vm::count_snapshot_fallback(missing);
                 }
                 crate::crash_point!("agent::spawn::after_start");
                 StartKind::NewDisk
@@ -1315,8 +1355,9 @@ impl Run {
         let orb_id = self.orb().id;
         // Held in RAM: its memory is there already, and it resumes in place.
         let held = super::hold::is_held(&*self.rt, orb_id);
-        if !held {
-            self.make_room(None).await?;
+        match held {
+            true => self.make_disk_room(false).await?,
+            false => self.make_room(None).await?,
         }
         self.admit_as(held)?;
         self.progress.start = Some(StartPlan {

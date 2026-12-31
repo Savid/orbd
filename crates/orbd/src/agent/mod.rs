@@ -42,7 +42,7 @@ mod copies;
 pub(crate) mod db;
 mod detect;
 mod executor;
-mod gc;
+pub(crate) mod gc;
 mod hold;
 mod identity;
 mod load;
@@ -50,6 +50,7 @@ mod logs;
 mod maintenance;
 mod objects;
 mod session;
+mod snapshots;
 
 use crate::config::agent::AgentConfig;
 use crate::model::{GIB, OperationId, OrbId, Resources, RuntimeKind};
@@ -97,6 +98,8 @@ pub(crate) struct Shared {
     pub backing_up: Mutex<HashMap<OrbId, backup::Running>>,
     /// Last measurement of the bytes allocated under the state directory.
     pub disk_allocated: AtomicU64,
+    /// The part of it that goes as soon as the room is needed: see [`gc::count_cache`].
+    pub disk_cached: AtomicU64,
     /// The same measurement per orb directory.
     pub orb_disk: Mutex<Vec<pb::OrbDiskUsage>>,
     /// Orbs asleep on a checkpoint on disk whose wake would free it, as of the last
@@ -133,6 +136,7 @@ pub(crate) struct Shared {
     pub orb_deleted: tokio::sync::Notify,
     /// Project snapshots deleted since the last heartbeat, which tells the coordinator.
     pub deleted_snapshots: Mutex<Vec<String>>,
+    pub snapshots: snapshots::Snapshots,
 }
 
 impl Shared {
@@ -174,6 +178,7 @@ impl Shared {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|k| k != key);
+        self.snapshots.published.notify_one();
     }
 
     pub(crate) fn reserved_total(&self) -> Resources {
@@ -251,6 +256,24 @@ impl Shared {
         self.disk_stats().0.saturating_sub(self.disk_committed())
     }
 
+    /// How many bytes are missing for `want` above the reserve and within the agent's disk limit.
+    pub(crate) fn room_short(&self, want: u64) -> u64 {
+        let allocated = self.disk_allocated.load(Ordering::Relaxed);
+        let limits = [
+            (allocated, self.capacity.disk_bytes),
+            (self.disk_reserve, self.disk_room()),
+        ];
+        room_short(want, limits)
+    }
+
+    /// `orb` holds its reservation, and will not use the memory for a while yet.
+    pub(crate) fn still_starting(&self, orb: OrbId) {
+        let mut recent = self.recent_admits.lock().unwrap_or_else(|e| e.into_inner());
+        for (at, _, _) in recent.iter_mut().filter(|(_, _, o)| *o == orb) {
+            *at = std::time::Instant::now();
+        }
+    }
+
     /// Free and total bytes of the filesystem holding the state directory.
     pub(crate) fn disk_stats(&self) -> (u64, u64) {
         disk_stats(&self.config)
@@ -325,9 +348,22 @@ async fn watch_orb_limits(sh: Arc<Shared>) {
     }
 }
 
+/// How much `want` more exceeds the worst of `limits`, each with what counts against it already:
+/// that may be more than it allows.
+fn room_short(want: u64, limits: [(u64, u64); 2]) -> u64 {
+    let short = limits.map(|(used, limit)| used.saturating_add(want).saturating_sub(limit));
+    short[0].max(short[1])
+}
+
 /// Free and total bytes of the filesystem holding the state directory (0, 0 if it
 /// cannot be read).
 pub(crate) fn disk_stats(config: &AgentConfig) -> (u64, u64) {
+    // So many MiB, less what project snapshots take.
+    fail::fail_point!("agent::disk_free", |mib| {
+        let free = mib.and_then(|m| m.parse::<u64>().ok()).expect("MiB") << 20;
+        let taken = measure(&config.agent.state_dir.join("projects")).total;
+        (free.saturating_sub(taken), 2000 * GIB)
+    });
     if let Some(d) = config.runtime.fake.as_ref().and_then(|f| f.disk) {
         return (d.free_gib * GIB, d.total_gib * GIB);
     }
@@ -484,6 +520,9 @@ async fn measure_disk(sh: &Arc<Shared>) {
         .await
         .unwrap_or_default();
     sh.disk_allocated.store(used.total, Ordering::Relaxed);
+    // What orbs write fills it too.
+    gc::need(sh, sh.disk_reserve + sh.disk_committed()).await;
+    gc::count_cache(sh).await;
     // Asked after that: an orb is recorded before it has files.
     let recorded = sh.db.call(|c| db::recorded_orbs(c)).await.ok();
     let orbs = sh.config.agent.state_dir.join("orbs");
@@ -688,6 +727,7 @@ pub async fn run(
         save_rate: AtomicU64::new(0),
         backing_up: Mutex::default(),
         disk_allocated: AtomicU64::new(0),
+        disk_cached: AtomicU64::new(0),
         orb_disk: Mutex::default(),
         disk_wake_releases: Mutex::default(),
         disk_reserve,
@@ -704,6 +744,7 @@ pub async fn run(
         fetching: Default::default(),
         orb_deleted: tokio::sync::Notify::new(),
         deleted_snapshots: Mutex::default(),
+        snapshots: Default::default(),
     });
     tracing::info!(agent = %shared.identity.agent_id, boot_id = %shared.boot_id, "agent starting");
     #[cfg(target_os = "linux")]
@@ -711,12 +752,18 @@ pub async fn run(
         start_flow_log(&shared, socket);
     }
 
+    let sh = shared.clone();
+    let _ = crate::runtime::vm::MAKE_ROOM.set(Box::new(move |need| {
+        let sh = sh.clone();
+        Box::pin(async move { gc::room_to_write(&sh, need).await })
+    }));
     empty_trash(shared.config.agent.state_dir.join("trash"));
     copies::recover(&shared).await?;
     // Ready (Hello) only after interrupted work is requeued.
     executor::recover(&shared).await?;
     tokio::spawn(executor::watch(shared.clone()));
     tokio::spawn(gc::run_loop(shared.clone()));
+    shared.tasks.spawn(snapshots::run_loop(shared.clone()));
     tokio::spawn(checkpoint_age::run_loop(shared.clone()));
     tokio::spawn(hold::run_loop(shared.clone()));
     tokio::spawn(watch_orb_limits(shared.clone()));
@@ -820,6 +867,15 @@ fn start_flow_log(sh: &Arc<Shared>, socket: crate::runtime::vm::flowlog::Socket)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host below its reserve lacks that too.
+    #[test]
+    fn what_is_missing_below_the_reserve_counts() {
+        assert_eq!(room_short(10, [(50, 100), (20, 35)]), 0);
+        assert_eq!(room_short(10, [(95, 100), (20, 35)]), 5);
+        assert_eq!(room_short(10, [(50, 100), (20, 12)]), 18);
+        assert_eq!(room_short(0, [(50, 100), (20, 12)]), 8);
+    }
 
     #[test]
     fn only_leftovers_are_removed() {

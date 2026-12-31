@@ -14,7 +14,8 @@ pub struct Db {
 }
 
 /// Bump on any schema change. There are no upgrade paths: a database with another
-/// version is refused, unchanged ([`crate::other_schema`]).
+/// version is refused, unchanged ([`crate::other_schema`]). Only the table of project snapshots
+/// is no part of it: it is made at every start if it is not there, and may be lost.
 const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
@@ -252,7 +253,8 @@ CREATE TABLE memories (
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with(path, SCHEMA, SCHEMA_VERSION, "")
+        let snapshots = crate::backend::fleet::backup::snapshots::TABLE;
+        Self::open_with(path, SCHEMA, SCHEMA_VERSION, snapshots)
     }
 
     /// Opens a database with its own schema (backend-private stores, e.g. Boat's).

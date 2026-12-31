@@ -136,6 +136,12 @@ fn undo(v: &mut [u32]) {
 }
 
 impl Manifest {
+    /// What its chunks take in the packs, each counted once.
+    pub fn distinct_bytes(&self) -> u64 {
+        let chunks: std::collections::HashSet<_> = self.entries.iter().map(|e| e.loc).collect();
+        chunks.iter().map(|l| u64::from(l.len)).sum()
+    }
+
     fn encode(&self) -> Vec<u8> {
         let e = &self.entries;
         let mut o = Vec::with_capacity(

@@ -126,22 +126,31 @@ pub(super) fn store_support(
     }
 }
 
+/// Whether orbs of `rt` start here from project snapshots of the store, also if they are not kept
+/// there themselves.
+pub(super) fn shares_snapshots(sh: &Shared, rt: &dyn crate::runtime::Runtime) -> bool {
+    sh.config.agent.store == StoreUse::On && rt.shares_snapshots()
+}
+
 async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     let project_snapshot_keys = sh.db.call(|c| db::list_project_snapshots(c)).await?;
     let highest_epoch = sh.db.call(|c| db::highest_epoch(c)).await?;
     let mut runtimes: Vec<_> = sh
         .runtimes
         .values()
-        .map(|r| (r.capabilities(), store_support(sh, &**r)))
+        .map(|r| {
+            let shares = shares_snapshots(sh, &**r);
+            (r.capabilities(), store_support(sh, &**r), shares)
+        })
         .collect();
-    runtimes.sort_by_key(|(c, _)| c.kind.as_str());
+    runtimes.sort_by_key(|(c, ..)| c.kind.as_str());
     Ok(ev(pb::agent_event::Event::Hello(pb::Hello {
         agent_id: sh.identity.agent_id.0.clone(),
         boot_id: sh.boot_id.clone(),
         protocol_versions: vec![CONTROL_PROTOCOL_VERSION],
         runtimes: runtimes
             .into_iter()
-            .map(|(c, store)| pb::RuntimeInfo {
+            .map(|(c, store, fetches_snapshots)| pb::RuntimeInfo {
                 kind: pb::RuntimeKind::from(c.kind) as i32,
                 version: c.version,
                 // Every runtime can; a coordinator reads false as "disk only".
@@ -156,9 +165,11 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                         refused: String::new(),
                         disks: s.disks,
                         memory: s.memory,
+                        fetches_snapshots,
                     },
                     Err(refused) => pb::StoreSupport {
                         refused,
+                        fetches_snapshots,
                         ..Default::default()
                     },
                 }),
@@ -175,6 +186,8 @@ pub(super) fn heartbeat(sh: &Shared) -> pb::AgentEvent {
     let (_, total) = sh.disk_stats();
     // Committed writes (held sleeps' checkpoints, restores) are not free to place on.
     let free = sh.disk_room();
+    // Snapshots that the store has too go as soon as an orb needs the room.
+    let cached = sh.disk_cached.load(std::sync::atomic::Ordering::Relaxed);
     // Held sleeps' memory is available only while their checkpoints fit on disk.
     let held = match free >= sh.disk_reserve {
         true => sh.memory_held(),
@@ -184,13 +197,14 @@ pub(super) fn heartbeat(sh: &Shared) -> pb::AgentEvent {
     ev(pb::agent_event::Event::Heartbeat(pb::Heartbeat {
         capacity: Some(sh.capacity.into()),
         reserved: Some(sh.reserved_total().into()),
-        disk_free_bytes: free,
+        disk_free_bytes: free.saturating_add(cached),
         draining: sh.draining.is_cancelled(),
         disk_total_bytes: total,
         // Held checkpoints are as good as allocated (see `disk_committed`).
         disk_allocated_bytes: sh
             .disk_allocated
             .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(cached)
             .saturating_add(sh.disk_committed()),
         disk_reserve_bytes: sh.disk_reserve,
         // Sleeps held in RAM give their memory up as soon as an orb needs it.

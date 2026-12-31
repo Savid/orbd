@@ -314,9 +314,9 @@ async fn job(
     })
 }
 
-/// Of the memory only the whole counts, and it is recorded with the disk.
+/// Only the whole counts, and it is recorded later: of memory, with the disk.
 #[derive(Default)]
-struct Whole(Mutex<Option<Ref>>);
+pub(super) struct Whole(pub Mutex<Option<Ref>>);
 #[async_trait::async_trait]
 impl Recorder for Whole {
     async fn save(&self, s: Saved) -> Result<()> {

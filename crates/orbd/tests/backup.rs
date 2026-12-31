@@ -11,6 +11,8 @@ mod deletions;
 mod model;
 #[path = "../../orbd-store/tests/s3/mod.rs"]
 mod s3;
+#[path = "backup/snapshots.rs"]
+mod snapshots;
 use common::*;
 use orbd::model::OrbId;
 use orbd::runtime::fake::{load_orb_state, payload_file};

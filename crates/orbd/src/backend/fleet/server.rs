@@ -423,6 +423,25 @@ impl AgentControl for Service {
         Ok(Response::new(pb::CheckReportResponse {}))
     }
 
+    async fn begin_snapshot(
+        &self,
+        request: Request<pb::BeginSnapshotRequest>,
+    ) -> Result<Response<pb::BeginSnapshotResponse>, Status> {
+        let agent = self.agent_of(&request)?;
+        let said = self.inner.begin_snapshot(&agent, request.into_inner());
+        said.await.map(Response::new)
+    }
+
+    async fn end_snapshot(
+        &self,
+        request: Request<pb::EndSnapshotRequest>,
+    ) -> Result<Response<pb::EndSnapshotResponse>, Status> {
+        let agent = self.agent_of(&request)?;
+        let done = self.inner.end_snapshot(&agent, request.into_inner());
+        done.await?;
+        Ok(Response::new(pb::EndSnapshotResponse {}))
+    }
+
     async fn enroll(
         &self,
         request: Request<pb::EnrollRequest>,

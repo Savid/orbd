@@ -52,6 +52,7 @@
 mod check;
 mod clear;
 mod owner;
+pub(crate) mod snapshots;
 
 pub use check::Checked;
 
@@ -418,6 +419,7 @@ struct Now {
     hurried: HashSet<OrbId>,
     /// What agents may read for each trip under way.
     trips: HashMap<FetchId, Arc<HashSet<String>>>,
+    snapshots: snapshots::Snapshots,
 }
 
 impl Now {
@@ -1246,6 +1248,7 @@ impl Backups {
         if first {
             db.call(|c| store::confirm_hosts(c)).await?;
         }
+        self.load_snapshots(db).await?;
         // Agents go on with theirs as soon as it is open.
         let tasks = self.load_tasks(db).await?;
         {
@@ -1757,14 +1760,14 @@ impl Backups {
     }
 
     /// Waits a while as long as agents fetch orbs, unless `orb` is about to be moved.
-    async fn let_fetches_pass(&self, orb: OrbId) {
+    async fn let_fetches_pass(&self, orb: Option<OrbId>) {
         let until = Instant::now() + crate::wait(GIVE_WAY);
         loop {
             {
                 let now = self.now();
                 let mut all = now.restores.values();
                 let busy = all.any(|(_, got)| got.elapsed() < crate::wait(FETCHING))
-                    && !now.hurried.contains(&orb);
+                    && !orb.is_some_and(|o| now.hurried.contains(&o));
                 if !busy || Instant::now() >= until {
                     return;
                 }
@@ -1806,7 +1809,11 @@ impl Backups {
     /// Without what only the caller can count.
     fn status(&self) -> pb::BackupStatus {
         let now = self.now();
+        let (snapshots, snapshot_bytes, snapshot_failed) = now.snapshots.status();
         pb::BackupStatus {
+            snapshots,
+            snapshot_bytes,
+            snapshot_failed,
             problem: now.unusable().unwrap_or_default(),
             unreadable: now.unreadable.clone(),
             stored_bytes: now.sizes.values().sum(),
@@ -2474,7 +2481,16 @@ impl Inner {
         let b = self.store_open()?;
         let no = |m: &str| Err(Status::permission_denied(format!("{}: {m}", r.name)));
         let signer = &b.remote.signer;
+        let digests = |d: &pb::ObjectDigests| {
+            let (len, md5, sha256) = (d.length, d.md5[..].try_into(), d.sha256[..].try_into());
+            let (Ok(md5), Ok(sha256)) = (md5, sha256) else {
+                return None;
+            };
+            (len <= MAX_OBJECT).then_some(Digests { len, md5, sha256 })
+        };
+        let of_snapshot = b.snapshot_leave(agent, &r);
         let its = match b.checking(agent, &r.id) {
+            _ if of_snapshot.is_some() => None,
             Some(scope) => Some(object(&r.name, &scope?).is_some()),
             // Tasks have no dashes in their ids, fetches do.
             None if r.id.contains('-') => {
@@ -2483,7 +2499,16 @@ impl Inner {
             }
             None => None,
         };
-        let signed = if let Some(its) = its {
+        let signed = if let Some(its) = of_snapshot {
+            match (&r.store, r.store.as_ref().and_then(digests)) {
+                (None, _) if its => signer.get(&r.name).await,
+                (Some(_), Some(d)) if its => {
+                    b.let_fetches_pass(None).await;
+                    signer.put(&r.name, &d).await
+                }
+                _ => return no("not for this snapshot"),
+            }
+        } else if let Some(its) = its {
             if r.store.is_some() || !its {
                 return no("not part of the backup");
             }
@@ -2499,17 +2524,11 @@ impl Inner {
                 .is_some_and(|(task, _)| task == t.id || Some(task) == memory);
             match &r.store {
                 Some(d) => {
-                    let (md5, sha256) =
-                        (d.md5.as_slice().try_into(), d.sha256.as_slice().try_into());
-                    let (true, Ok(md5), Ok(sha256)) = (own, md5, sha256) else {
-                        return no("not for this backup");
+                    let Some(d) = digests(d).filter(|_| own) else {
+                        return no("not for this backup, or too large");
                     };
-                    if d.length > MAX_OBJECT {
-                        return no("too large");
-                    }
-                    b.let_fetches_pass(t.orb.id).await;
-                    let len = d.length;
-                    signer.put(&r.name, &Digests { len, md5, sha256 }).await
+                    b.let_fetches_pass(Some(t.orb.id)).await;
+                    signer.put(&r.name, &d).await
                 }
                 // What it stored it reads back.
                 None if own || t.base.is_some_and(|m| m.name(&t.scope) == r.name) => {

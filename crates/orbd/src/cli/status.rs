@@ -1400,7 +1400,7 @@ fn files_without_record(agents: &[AgentJson], orbs: &[OrbJson]) -> Vec<Problem> 
     all.map(problem).collect()
 }
 
-/// How the backups are, in one line.
+/// How the backups are, in one line, and the project snapshots in the store in another.
 fn backup_line(b: &pb::BackupStatus, now: u64) -> String {
     let mut out = format!(
         "\nbackups: {} orbs stored as they are, {} waiting, {} failing",
@@ -1420,6 +1420,13 @@ fn backup_line(b: &pb::BackupStatus, now: u64) -> String {
     }
     if b.stored_bytes > 0 {
         out += &format!("; the store holds {}", gib_short(b.stored_bytes));
+    }
+    if b.snapshots > 0 || !b.snapshot_failed.is_empty() {
+        let size = gib_short(b.snapshot_bytes);
+        out += &format!("\nproject snapshots in the store: {}, {size}", b.snapshots);
+    }
+    if !b.snapshot_failed.is_empty() {
+        out += &format!("; the last one was not stored: {}", b.snapshot_failed);
     }
     out + "\n"
 }
@@ -1699,6 +1706,9 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                     "waiting_since_unix_ms": since,
                     "stored_bytes": b.stored_bytes,
                     "copies_stay": b.copies_stay,
+                    "snapshots": b.snapshots,
+                    "snapshot_bytes": b.snapshot_bytes,
+                    "snapshot_failed": Some(&b.snapshot_failed).filter(|p| !p.is_empty()),
                     "not_cleared": Some(&b.not_cleared).filter(|p| !p.is_empty()),
                     "problem": Some(&b.problem).filter(|p| !p.is_empty()),
                 })

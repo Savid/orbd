@@ -55,10 +55,30 @@ there, orbs of other hosts start from their disks.
 
 - Orbs that run, and those that fell asleep in the last minutes
 - Orbs with `/dev/kvm`, orbs on Macs, and orbs on Boat
-- Orbs that started on an agent with `ORBD_STORE=off`
+- Orbs that started on an agent with `ORBD_STORE=off`: they are not backed up
 
 These are lost with their host. Until they are stored, they wake only there, and not while it is full. An
 orb that is stored and runs again loses what it did since.
+
+## Project snapshots on every host
+
+A snapshot that Amp makes of a project goes to the store too, and any Linux host can start new orbs from
+it, also those with `/dev/kvm`. A host that lacks it fetches it first. One made from another takes only the
+space of what is new.
+
+The host's copy is a cache. It goes after four hours in which no orb started from it, after ten minutes if
+there is a newer one, and at once if the host needs the room.
+`ORBD_SNAPSHOT_CACHE_HOURS=24` keeps it longer, unless there is a newer one.
+
+The store's goes after a day in which nobody used it, or an hour if there is a newer one. So a project that
+was left alone for longer runs its setup once more, and then has a snapshot again.
+
+If the store is away, or the fetch would take too long for Amp, the orb starts from its image, and the
+project's setup runs again. `orbd status` says how many snapshots the store has, and if one could not be
+stored.
+
+Hosts trust the snapshots of all others. `ORBD_STORE=off` keeps a host out of it, but then its orbs are
+not backed up either.
 
 ## Hosts on a slow network
 
