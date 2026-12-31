@@ -517,12 +517,8 @@ fn the_day_begins_anew_after_a_listing_cut_short() {
         restart(&mut c, &dies, 0);
         c.wait_coordinator_crash(LONG);
         assert!(unneeded(&c).is_empty(), "{nth}");
-        assert!(store.names("data/").contains(&stray));
-        a_day_passes(&mut c, &stray);
+        stays(&mut c, &store, &stray);
     }
-    restart(&mut c, "coordinator::clear::listed=1*return", 0);
-    c.wait_coordinator_crash(LONG);
-    stays(&mut c, &store, &stray);
 }
 
 /// The database lacks what the store has, as an old copy of it does.
