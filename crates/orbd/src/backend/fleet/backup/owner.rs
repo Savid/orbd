@@ -35,8 +35,8 @@ pub(super) struct Claim {
     number: u64,
     name: String,
     seen: Instant,
-    /// The name of the claim before this one, whoever's; its own if the same process opened the
-    /// store again.
+    /// The name of the claim before this one, whoever's. Empty if there is none, or if the same
+    /// process opens the store again: what an earlier try found, or changed, is not known then.
     pub(super) after: String,
 }
 
@@ -104,7 +104,7 @@ impl Backups {
         let mine = self.now().claimed.clone();
         if let Some(last) = all.last() {
             if let Some(mut mine) = mine.clone().filter(|m| m.name == last.name) {
-                mine.after.clone_from(&mine.name);
+                mine.after.clear();
                 self.now().claim = Some(mine);
                 return Ok(others);
             }

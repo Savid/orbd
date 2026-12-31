@@ -397,9 +397,8 @@ struct Now {
     claim: Option<owner::Claim>,
     /// With it, this coordinator has read what the store has.
     open: bool,
-    /// Whose word on what nothing needs still counts ([`clear`]): the claim that this coordinator
-    /// had, or its last process, if nobody had the bucket since, and this database and the store
-    /// had the same records when it was opened.
+    /// Whose word on what nothing needs still counts ([`clear`]): the last claim before this one, if
+    /// this database and the store had the same records when it was opened.
     follows: Option<String>,
     /// Since when, first of all.
     opened_ms: u64,

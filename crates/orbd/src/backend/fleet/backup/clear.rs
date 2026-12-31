@@ -17,8 +17,8 @@
 //!   of day, nor what passed while no coordinator ran. The next process goes on from what the last
 //!   one had ([`TABLE`]), if this database and the store are as that left them. The day begins anew
 //!   if another coordinator, or an orbd that knows nothing of this, had the store in between; if
-//!   either has a record that the other lacks, as when an old copy of one is back; and if the last
-//!   process ended while it was comparing.
+//!   either has a record that the other lacks, as when an old copy of one is back; if the last
+//!   process ended while it was comparing; and if the store was closed here and is opened again.
 //! * With any doubt about an orb ([`super::doubt`]) nothing of it is touched, and its day begins
 //!   anew. Nor is anything of one that a host is just storing, fetching or checking.
 //! * A record that a listing lacks is read, and written again if it is lost. One that is not known
@@ -93,8 +93,8 @@ pub(super) struct Clearing {
     left: BTreeMap<OrbId, Vec<String>>,
     /// What no listing showed to be needed, since the one from then.
     since: HashMap<String, Since>,
-    /// As it was when the last process, or this one before the store was away, last had compared
-    /// all: for what the first listing here shows not to be needed either.
+    /// As it was when the last process last had compared all: for what the first listing here shows
+    /// not to be needed either.
     before: HashMap<String, Duration>,
     /// All was compared, and that is still to be written down.
     unsaved: bool,
@@ -136,6 +136,7 @@ impl Clearing {
     /// Until the next listing.
     pub(super) fn give_up(&mut self) {
         self.left.clear();
+        self.unsaved = false; // not all was compared
         self.snapshots = None;
         self.listed.get_or_insert_with(Instant::now);
     }

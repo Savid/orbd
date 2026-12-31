@@ -511,9 +511,17 @@ fn the_day_begins_anew_after_a_listing_cut_short() {
     let store = Store::new("");
     let (mut c, stray) = with_stray(&store);
     a_day_passes(&mut c, &stray);
+    // At the first listing, and at one after what the first showed was written down.
+    for nth in ["1*return", "1*off->1*return"] {
+        let dies = format!("{SOON};coordinator::clear::listed={nth}");
+        restart(&mut c, &dies, 0);
+        c.wait_coordinator_crash(LONG);
+        assert!(unneeded(&c).is_empty(), "{nth}");
+        assert!(store.names("data/").contains(&stray));
+        a_day_passes(&mut c, &stray);
+    }
     restart(&mut c, "coordinator::clear::listed=1*return", 0);
     c.wait_coordinator_crash(LONG);
-    assert!(unneeded(&c).is_empty());
     stays(&mut c, &store, &stray);
 }
 
@@ -539,4 +547,28 @@ fn stays(c: &mut Cluster, store: &Store, stray: &String) {
     std::thread::sleep(CLEARED);
     assert!(store.names("data/").contains(stray));
     store.check(c);
+}
+
+/// Nor is anything written down of a listing after which not all could be compared.
+#[test]
+fn a_failure_while_it_compares_is_not_written_down() {
+    let store = Store::new("");
+    let (mut c, stray) = with_stray(&store);
+    restart(&mut c, TIMES, 1);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.keeps_all = true);
+    // It may have been cleared before that.
+    store.put(&stray);
+    wait_until(LONG, "a failure", || {
+        c_log(&c).contains("the store is not cleared")
+    });
+    for _ in 0..30 {
+        assert!(unneeded(&c).is_empty());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    s.with(|s| s.keeps_all = false);
+    wait_until(LONG, "the stray object to go", || {
+        !store.names("data/").contains(&stray)
+    });
+    store.check(&c);
 }
