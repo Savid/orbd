@@ -4449,3 +4449,27 @@ fn a_move_goes_on_to_a_host_that_becomes_short() {
     assert_ok(&to, "move away from it");
     refused(&move_to_b(&c, &[]), "the host is short of it");
 }
+
+/// Memory that VMs have mapped is not there for new orbs, but for one that only the store has.
+#[test]
+fn a_wake_from_the_store_may_take_memory_that_new_orbs_may_not() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A], 4);
+    c.overbook(&[A]);
+    let mut c = asleep_in(c, &store, &[A], 2, "  keep_copy_secs: 0\n");
+    wait_until(LONG, "no copy to be left", || {
+        let i = info(&c);
+        i["stored"] == true && i["copies_on"] == serde_json::json!([])
+    });
+    c.kill_agent(A);
+    // An orb needs 2 GiB. With 4 in reserve, it is not short with 5.
+    let path = c.root().join(format!("agent-{A}.yaml"));
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let yaml = format!("{yaml}    available_gib: 8\n    mapped_gib: 3\n");
+    std::fs::write(&path, yaml).unwrap();
+    c.start_agent_with(A, "", &[("ORBD_MEMORY_RESERVE_GIB", "4")]);
+    c.wait_connected(1);
+    let no = "needs 2.0 GiB, 1.0 GiB usable on the host";
+    refused(&c.dispatch("spawn", "amp-2", &[]), no);
+    woke_with_its_programs(&c, &c.dispatch("spawn", "amp-1", &[]), A);
+}

@@ -740,16 +740,21 @@ impl Core {
             }
             let pool = self.orb_host(&first.at, orb).pool;
             // Where an operator sent it, if that one's copy is gone. No room is kept from that.
+            // A host that is short of memory only if no other of these can take it.
             let named = hosts_asked.iter().filter(|h| h.named);
-            let named = named.map(|h| h.at.clone()).collect();
-            let all = hosts_asked.iter().map(|h| h.at.clone()).collect();
+            let named: Vec<_> = named.map(|h| h.at.clone()).collect();
+            let all: Vec<_> = hosts_asked.iter().map(|h| h.at.clone()).collect();
             let mut room = Err(no_copy.clone());
-            for (ask, guest) in [(named, false), (all, guest)] {
-                let ask: Vec<Location> = ask;
+            for (ask, guest, short_too) in [
+                (&named, false, false),
+                (&all, guest, false),
+                (&named, false, true),
+                (&all, guest, true),
+            ] {
                 if room.is_err() && !ask.is_empty() {
                     let bytes = s.bytes(memory);
                     room = self
-                        .room_to_fetch(orb, ask, bytes, pool.clone(), guest, true)
+                        .room_to_fetch(orb, ask.clone(), bytes, pool.clone(), guest, short_too)
                         .await?;
                 }
             }

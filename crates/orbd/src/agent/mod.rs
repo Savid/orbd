@@ -203,19 +203,23 @@ impl Shared {
     /// Firecracker has mapped, which Linux counts as available: running VMs use them.
     pub(crate) fn memory_available(&self) -> Option<u64> {
         let all = self.memory_for_wakes()?;
-        Some(match self.config.agent.capacity.overbooks() {
-            true => all.saturating_sub(detect::mapped_files("firecracker")),
-            false => all,
-        })
+        if !self.config.agent.capacity.overbooks() {
+            return Some(all);
+        }
+        let mapped = match &self.config.runtime.fake {
+            Some(fake) => fake.mapped_gib * GIB,
+            None => detect::mapped_files("firecracker"),
+        };
+        Some(all.saturating_sub(mapped))
     }
 
     /// The same for an orb that sleeps here, which may have nowhere else to wake: all that Linux
     /// counts as available.
     pub(crate) fn memory_for_wakes(&self) -> Option<u64> {
-        if self.config.runtime.fake.is_some() {
-            return None;
+        match &self.config.runtime.fake {
+            Some(fake) => fake.available_gib.map(|g| g * GIB),
+            None => detect::mem_available(),
         }
-        detect::mem_available()
     }
 
     /// How busy the host is; None if that is not known (yet).

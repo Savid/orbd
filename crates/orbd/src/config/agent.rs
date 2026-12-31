@@ -898,6 +898,11 @@ pub struct FakeRuntimeConfig {
     pub load: Option<crate::model::LoadReport>,
     /// Read this instead of `/proc/pressure/memory`.
     pub pressure: Option<PathBuf>,
+    /// Report so much available memory, and so much of it mapped by VMs; by default none is
+    /// reported.
+    pub available_gib: Option<u64>,
+    #[serde(default)]
+    pub mapped_gib: u64,
     /// The architecture it reports (default amd64, whatever the host's), to test
     /// placement by architecture.
     #[serde(default)]

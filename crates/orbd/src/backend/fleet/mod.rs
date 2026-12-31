@@ -1051,12 +1051,16 @@ impl ComputeBackend for FleetBackend {
                     .heartbeat
                     .as_ref()
                     .filter(|(hb, _)| hb.memory_available_bytes > 0)
-                    .map(|(hb, _)| crate::model::MemoryReport {
-                        available_bytes: match restrict {
-                            Some(_) => hb.memory_available_bytes.max(hb.memory_for_wakes_bytes),
-                            None => hb.memory_available_bytes,
-                        },
-                        reserve_bytes: hb.memory_reserve_bytes,
+                    .map(|(hb, _)| {
+                        let all = hb.memory_available_bytes.max(hb.memory_for_wakes_bytes);
+                        crate::model::MemoryReport {
+                            available_bytes: match restrict {
+                                Some(_) => all,
+                                None => hb.memory_available_bytes,
+                            },
+                            for_wakes_bytes: all,
+                            reserve_bytes: hb.memory_reserve_bytes,
+                        }
                     }),
                 short: (slot.heartbeat.as_ref())
                     .is_some_and(|(hb, _)| hb.memory_shortage.is_some()),
