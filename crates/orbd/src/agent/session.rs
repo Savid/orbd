@@ -126,22 +126,33 @@ pub(super) fn store_support(
     }
 }
 
+/// Whether orbs of `rt` start here from project snapshots of the store, also if they are not kept
+/// there themselves.
+pub(super) fn shares_snapshots(sh: &Shared, rt: &dyn crate::runtime::Runtime) -> bool {
+    sh.config.agent.store == StoreUse::On
+        && !cfg!(target_os = "macos")
+        && rt.capabilities().project_snapshots
+}
+
 async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
     let project_snapshot_keys = sh.db.call(|c| db::list_project_snapshots(c)).await?;
     let highest_epoch = sh.db.call(|c| db::highest_epoch(c)).await?;
     let mut runtimes: Vec<_> = sh
         .runtimes
         .values()
-        .map(|r| (r.capabilities(), store_support(sh, &**r)))
+        .map(|r| {
+            let shares = shares_snapshots(sh, &**r);
+            (r.capabilities(), store_support(sh, &**r), shares)
+        })
         .collect();
-    runtimes.sort_by_key(|(c, _)| c.kind.as_str());
+    runtimes.sort_by_key(|(c, ..)| c.kind.as_str());
     Ok(ev(pb::agent_event::Event::Hello(pb::Hello {
         agent_id: sh.identity.agent_id.0.clone(),
         boot_id: sh.boot_id.clone(),
         protocol_versions: vec![CONTROL_PROTOCOL_VERSION],
         runtimes: runtimes
             .into_iter()
-            .map(|(c, store)| pb::RuntimeInfo {
+            .map(|(c, store, fetches_snapshots)| pb::RuntimeInfo {
                 kind: pb::RuntimeKind::from(c.kind) as i32,
                 version: c.version,
                 // Every runtime can; a coordinator reads false as "disk only".
@@ -156,10 +167,11 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                         refused: String::new(),
                         disks: s.disks,
                         memory: s.memory,
-                        fetches_snapshots: c.project_snapshots,
+                        fetches_snapshots,
                     },
                     Err(refused) => pb::StoreSupport {
                         refused,
+                        fetches_snapshots,
                         ..Default::default()
                     },
                 }),

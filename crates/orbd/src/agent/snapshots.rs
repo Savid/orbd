@@ -8,7 +8,7 @@
 
 use super::arrivals::{make_dir, remove_dir, track};
 use super::objects::{self, within};
-use super::{Shared, backup::Whole, db, gc, session::store_support};
+use super::{Shared, backup::Whole, db, gc, session::shares_snapshots};
 use crate::model::{
     FetchId, InitialDiskSource, OrbDefinition, OrbId, ProjectSnapshotKey, unix_ms_now,
 };
@@ -23,7 +23,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -32,14 +32,14 @@ const EVERY: Duration = Duration::from_secs(300);
 /// How soon again one that could not be stored: later each time, as with orbs.
 const RETRY: Duration = Duration::from_secs(300);
 const RETRY_MAX: Duration = Duration::from_secs(1800);
-/// Only what was used within this is offered, as the store deletes what is unused for a day. That
-/// one was replaced the coordinator knows, however late it is offered.
-const LATELY: Duration = Duration::from_secs(6 * 3600);
+/// Only what was used within this is offered: the store deletes nothing sooner, so that what it
+/// deleted does not come back.
+const LATELY: Duration = Duration::from_secs(3600);
 /// Of a spawn's time, what is kept for copying the disk and booting.
 const SPARE: Duration = Duration::from_secs(60);
 /// A fetch goes on this long before it is judged by its speed.
 const JUDGE_AFTER: Duration = Duration::from_secs(15);
-/// An orb no longer waits once nothing has arrived for this long.
+/// An orb no longer waits once nothing more has arrived for this long.
 const STALLED: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
@@ -89,7 +89,7 @@ impl Snapshots {
         wanted.values().map(|k| format!("projects/{k}")).collect()
     }
 
-    fn set_stored(&self, key: &str, replaced: Option<bool>) {
+    pub(super) fn set_stored(&self, key: &str, replaced: Option<bool>) {
         let mut stored = lock(&self.stored);
         match replaced {
             Some(r) => stored.insert(key.into(), r),
@@ -133,6 +133,14 @@ fn in_time(all: u64, written: u64, elapsed: Duration, left: Duration) -> bool {
     rest * elapsed.as_secs_f64() <= written as f64 * left.as_secs_f64()
 }
 
+/// Whether one of `all` bytes is not worth waiting for any longer, `elapsed` after its fetch began
+/// and `quiet` after anything arrived.
+fn is_too_slow(all: u64, written: u64, elapsed: Duration, quiet: Duration, left: Duration) -> bool {
+    left.is_zero()
+        || (1..all).contains(&written) && quiet > crate::wait(STALLED)
+        || elapsed > crate::wait(JUDGE_AFTER) && !in_time(all, written, elapsed, left)
+}
+
 /// Sees to it that the project snapshot `orb` is to start from is here, if that can be in time.
 /// Returns why it gave up, if it did.
 pub(super) async fn have(
@@ -150,7 +158,12 @@ pub(super) async fn have(
     };
     let key = &snapshot.key;
     let is_here = || dir(sh, key.as_str()).join("disk.raw").is_file();
-    if is_here() || store_support(sh, rt).is_err() {
+    if !shares_snapshots(sh, rt) {
+        return None;
+    }
+    // A deletion that began before it was wanted is over then.
+    drop(vm::BASES.read().await);
+    if is_here() {
         return None;
     }
     // Prepares the image if it is not: the orb may need it yet.
@@ -193,10 +206,7 @@ pub(super) async fn have(
                 &format!("fetching the project's snapshot, {} MiB", all >> 20),
             );
         }
-        if left.is_zero()
-            || last.1.elapsed() > crate::wait(STALLED)
-            || elapsed > crate::wait(JUDGE_AFTER) && !in_time(all, written, elapsed, left)
-        {
+        if is_too_slow(all, written, elapsed, last.1.elapsed(), left) {
             vm::log(ctx, "the project's snapshot does not arrive in time");
             tracing::warn!(orb = %orb.id, %key, mib = written >> 20, of_mib = all >> 20,
                 "a new orb does not wait for its project snapshot any longer");
@@ -336,20 +346,17 @@ async fn bring(
 
 /// Offers the store what is here, whenever there is more, until the agent stops.
 pub(super) async fn run_loop(sh: Arc<Shared>) {
-    if sh
-        .runtimes
-        .values()
-        .all(|r| store_support(&sh, &**r).is_err())
-    {
+    if !sh.runtimes.values().any(|r| shares_snapshots(&sh, &**r)) {
         return;
     }
     loop {
         match offer_all(&sh).await {
             // One that it is built on may be replaced now.
             Ok(true) => continue,
-            Ok(false) => sh.snapshots.asked.notify_one(),
+            Ok(false) => {}
             // The coordinator is away, too old, or has no store: that is said elsewhere.
             Err(e) => {
+                lock(&sh.snapshots.stored).clear();
                 tracing::debug!(error = %format!("{e:#}"), "offering project snapshots to the store");
             }
         }
@@ -361,32 +368,39 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
     }
 }
 
-/// Whether any was stored. Fails if none can be offered now.
+/// Whether one was stored, and there may be more. Fails if none can be offered now.
 async fn offer_all(sh: &Arc<Shared>) -> Result<bool> {
-    let mut all = Vec::new();
-    for key in sh.db.call(|c| db::list_project_snapshots(c)).await? {
-        if let (Ok(m), Ok(used)) = (gc::read_meta(&dir(sh, &key)), vm::last_used(&dir(sh, &key))) {
-            all.push((m.created, key, used));
-        }
-    }
-    // Parents first: what builds on them shares what they have.
-    all.sort_by_key(|(created, ..)| *created);
-    let mut any = false;
-    for (_, key, used) in all {
-        if sh.draining.is_cancelled() {
-            break;
-        }
-        let unused = SystemTime::now().duration_since(used).unwrap_or_default();
-        let only_ask = unused >= LATELY || !sh.snapshots.is_due(&key);
+    let ask = async |key: &str, only_ask| {
         let ask = pb::BeginSnapshotRequest {
-            key: key.clone(),
+            key: key.into(),
             only_ask,
             ..Default::default()
         };
-        let leave = within(objects::client(sh).await?.begin_snapshot(ask)).await?;
+        within(objects::client(sh).await?.begin_snapshot(ask)).await
+    };
+    // About all of them before the first upload, which may take long.
+    let mut new = Vec::new();
+    for key in sh.db.call(|c| db::list_project_snapshots(c)).await? {
+        let said = ask(&key, true).await?;
+        let stored = said.stored.then_some(said.replaced);
+        sh.snapshots.set_stored(&key, stored);
+        let dir = dir(sh, &key);
+        if let (None, Ok(m), Ok(used)) = (stored, gc::read_meta(&dir), vm::last_used(&dir))
+            && used.elapsed().unwrap_or_default() < LATELY
+            && sh.snapshots.is_due(&key)
+        {
+            new.push((m.created, key));
+        }
+    }
+    sh.snapshots.asked.notify_one();
+    // Parents first: what builds on them shares what they have.
+    new.sort();
+    for (_, key) in new {
+        if sh.draining.is_cancelled() {
+            break;
+        }
+        let leave = ask(&key, false).await?;
         if leave.id.is_empty() {
-            let stored = leave.stored.then_some(leave.replaced);
-            sh.snapshots.set_stored(&key, stored);
             continue;
         }
         let result = match put(sh, &key, leave).await {
@@ -399,11 +413,12 @@ async fn offer_all(sh: &Arc<Shared>) -> Result<bool> {
         };
         metrics::counter!("orbd_project_snapshot_uploads_total", "result" => result).increment(1);
         let worked = result == "stored";
-        sh.snapshots.set_stored(&key, worked.then_some(false));
         sh.snapshots.note(&key, worked);
-        any |= worked;
+        if worked {
+            return Ok(true);
+        }
     }
-    Ok(any)
+    Ok(false)
 }
 
 /// Stores one that the coordinator takes, and tells it how that ended.
@@ -487,5 +502,12 @@ mod tests {
         // Nothing came: it never ends. All came: it is as good as there.
         assert!(!in_time(1000, 0, s(20), s(180)));
         assert!(in_time(1000, 1000, s(20), s(1)));
+
+        // Silence counts only in the middle.
+        let slow = |all, written, elapsed| is_too_slow(all, written, s(elapsed), s(11), s(60));
+        assert!(slow(1000, 999, 14));
+        assert!(!slow(1000, 0, 14) && slow(1000, 0, 16));
+        assert!(!slow(1000, 1000, 100));
+        assert!(is_too_slow(1000, 1000, s(1), s(0), s(0)), "no time is left");
     }
 }

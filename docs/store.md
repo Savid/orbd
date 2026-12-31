@@ -62,13 +62,16 @@ orb that is stored and runs again loses what it did since.
 
 ## Project snapshots on every host
 
-A snapshot that Amp makes of a project goes to the store too, and any host with Firecracker can start new
-orbs from it. A host that lacks it fetches it first. One made from another takes only the space of what is
-new.
+A snapshot that Amp makes of a project goes to the store too, and any Linux host can start new orbs from
+it, also those with `/dev/kvm`. A host that lacks it fetches it first. One made from another takes only the
+space of what is new.
 
 The host's copy is a cache. It goes after four hours in which no orb started from it, after ten minutes if
-there is a newer one, and at once if the host needs the room. `ORBD_SNAPSHOT_CACHE_HOURS=24` keeps it
-longer, unless there is a newer one. The store's goes after a day in which nobody used it, or an hour if there is a newer one.
+there is a newer one, and sooner than four hours if a new orb needs the room.
+`ORBD_SNAPSHOT_CACHE_HOURS=24` keeps it longer, unless there is a newer one.
+
+The store's goes after a day in which nobody used it, or an hour if there is a newer one. So a project that
+was left alone for longer runs its setup once more, and then has a snapshot again.
 
 If the store is away, or the fetch would take too long for Amp, the orb starts from its image, and the
 project's setup runs again. `orbd status` says how many snapshots the store has, and if one could not be
@@ -94,7 +97,7 @@ Orbs on a host go on, sleep and wake there. Those that only the store has wait u
 
 ## Watch the size
 
-orbd deletes what is not needed any more, about a day later. That day starts anew when the coordinator
+orbd deletes what no orb needs any more, about a day later. That day starts anew when the coordinator
 restarts. While anything about an orb is in doubt, all of it stays. For a warning at a size, set
 `warn_gib`.
 

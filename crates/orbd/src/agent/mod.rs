@@ -505,7 +505,6 @@ async fn measure_disk(sh: &Arc<Shared>) {
         .await
         .unwrap_or_default();
     sh.disk_allocated.store(used.total, Ordering::Relaxed);
-    gc::make_room(sh, gc::ROOM).await;
     let cached = gc::cache_bytes(sh).await;
     sh.disk_cached.store(cached, Ordering::Relaxed);
     // Asked after that: an orb is recorded before it has files.

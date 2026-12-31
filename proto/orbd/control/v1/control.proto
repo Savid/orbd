@@ -614,7 +614,7 @@ message StoreSupport {
   // microcode, host kernel and paths).
   string memory = 3;
   // New orbs of this runtime can start from a project snapshot that the agent first fetches from
-  // the store.
+  // the store, also if they are refused there themselves.
   bool fetches_snapshots = 4;
 }
 

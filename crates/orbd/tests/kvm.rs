@@ -2194,10 +2194,6 @@ fn an_orb_wakes_on_another_host_through_the_store() {
 #[ignore = "needs KVM; see the module docs"]
 #[cfg(target_os = "linux")]
 fn a_project_snapshot_starts_an_orb_on_another_host() {
-    if runtime() != "firecracker" {
-        eprintln!("NOTICE: only agents with Firecracker use the store; skipped");
-        return;
-    }
     let mut c = cluster(2);
     let (_rt, store) = with_store(&c);
     let second = SecondHost::new(&c);

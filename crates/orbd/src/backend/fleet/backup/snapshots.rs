@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use tonic::Status;
 use uuid::Uuid;
 
-/// Made at every start, beside the schema. One that was replaced stays, with nothing in `sealed`.
+/// Made at every start, beside the schema.
 pub(crate) const TABLE: &str = "CREATE TABLE IF NOT EXISTS snapshots (
     key TEXT PRIMARY KEY, used_ms INTEGER NOT NULL, sealed BLOB NOT NULL);";
 /// One is deleted once no spawn named it for this long, or for the second if it was replaced.
@@ -100,8 +100,6 @@ struct Leave {
 pub(super) struct Snapshots {
     all: HashMap<String, Snapshot>,
     leaves: HashMap<FetchId, Leave>,
-    /// Those that were replaced and deleted, and what these were made from: not to be stored again.
-    past: HashSet<String>,
     /// Why the last try to store one failed, if it did.
     failed: String,
 }
@@ -146,11 +144,11 @@ impl Snapshots {
 /// The architecture of the agent's orbs of `runtime`, or of any, if these can start from
 /// snapshots of the store.
 fn arch_of(hello: &pb::Hello, runtime: Option<RuntimeKind>) -> Option<Arch> {
-    let can = |r: &&pb::RuntimeInfo| r.store.as_ref().is_some_and(|s| s.fetches_snapshots);
-    let mut hosts = hello.runtimes.iter().filter(can);
-    let mut hosts = hosts.by_ref().filter_map(super::super::store_host);
-    let host = hosts.find(|h| runtime.is_none_or(|r| h.needs.runtime == r));
-    host.map(|h| h.needs.arch)
+    let kind = runtime.map(|r| pb::RuntimeKind::from(r) as i32);
+    let mut can = hello.runtimes.iter().filter(|r| {
+        kind.is_none_or(|k| k == r.kind) && r.store.as_ref().is_some_and(|s| s.fetches_snapshots)
+    });
+    crate::model::wire::arch(can.next()?.arch).ok()
 }
 
 /// What the snapshot `key` was made of, if the agent at `at` was told to publish it: what its orb
@@ -194,12 +192,8 @@ impl Backups {
             let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<(String, i64, Vec<u8>)>>>()?)
         });
-        let (mut all, mut past) = (HashMap::new(), HashSet::new());
+        let mut all = HashMap::new();
         for (key, used_ms, sealed) in rows.await? {
-            if sealed.is_empty() {
-                past.insert(key);
-                continue;
-            }
             // One that cannot be read counts as unknown.
             let read = crypto::open_record(self.master()?, &key, &sealed);
             if let Some(Ok(mut s)) = read.ok().map(|b| serde_json::from_slice::<Snapshot>(&b)) {
@@ -207,8 +201,7 @@ impl Backups {
                 all.insert(key, s);
             }
         }
-        let mut now = self.now();
-        (now.snapshots.all, now.snapshots.past) = (all, past);
+        self.now().snapshots.all = all;
         Ok(())
     }
 
@@ -258,29 +251,6 @@ impl Backups {
                 .await?;
         }
         Ok(())
-    }
-
-    /// Forgets those that were replaced, but not that they were.
-    async fn snapshots_past(&self, db: &Db, keys: Vec<String>) -> Result<()> {
-        let mut past = Vec::new();
-        for key in keys {
-            tracing::info!(snapshot = %&key[..12], why = "replaced", "a project snapshot leaves the store");
-            let mut now = self.now();
-            let s = now.snapshots.all.remove(&key);
-            // What it replaced itself may never have been stored.
-            let before = s.and_then(|s| s.of.parent);
-            past.extend(before.filter(|p| !now.snapshots.all.contains_key(p)));
-            past.push(key);
-            now.snapshots.past.extend(past.iter().cloned());
-        }
-        db.call(move |c| {
-            let sql = "INSERT OR REPLACE INTO snapshots(key, used_ms, sealed) VALUES (?1, 0, x'')";
-            for key in past {
-                c.execute(sql, [key])?;
-            }
-            Ok(())
-        })
-        .await
     }
 
     /// Forgets all that need one of `names`, which are missing or damaged.
@@ -347,7 +317,7 @@ impl Backups {
                 }
             }
         }
-        self.snapshots_past(db, past).await?;
+        self.forget_snapshots(db, past, "replaced").await?;
         self.forget_snapshots(db, old, "unused").await?;
         self.forget_snapshots(db, lost, "not all of it is there")
             .await?;
@@ -418,7 +388,8 @@ impl Inner {
         }
         let fetches = !r.orb_id.is_empty();
         let (at, mut published) = (self.location(agent), None);
-        if !fetches && !r.only_ask {
+        let known = b.now().snapshots.all.contains_key(&r.key);
+        if !fetches && !r.only_ask && !known {
             let key = r.key.clone();
             let told = self.db.call(move |c| told_to_publish(c, &at, &key));
             published = told.await.map_err(fine)?;
@@ -462,8 +433,7 @@ impl Inner {
                 let Some((parent, size)) = published else {
                     return Ok(nothing);
                 };
-                let past = &now.snapshots;
-                if past.past.contains(&r.key) || past.is_past(&r.key, &size, 0) {
+                if now.snapshots.is_past(&r.key, &size, 0) {
                     return Ok(nothing);
                 }
                 let base = parent.as_deref().and_then(of_arch).cloned();
@@ -671,14 +641,13 @@ mod tests {
         assert!(!snapshot(5, 20).is_base());
     }
 
-    /// Only agents that say so fetch, and only for a runtime of theirs that starts from what they
-    /// fetch: neither one of an older version, nor QEMU.
+    /// Only agents that say so fetch, and only for a runtime of which they say it: none of an older
+    /// version. Whether they store orbs of it does not matter.
     #[test]
     fn not_every_agent_fetches() {
         let runtime = |kind: pb::RuntimeKind, refused: &str, fetches| pb::RuntimeInfo {
             kind: kind.into(),
             arch: pb::Arch::Amd64.into(),
-            project_snapshots: true,
             store: Some(pb::StoreSupport {
                 refused: refused.into(),
                 fetches_snapshots: fetches,
@@ -687,18 +656,12 @@ mod tests {
             ..Default::default()
         };
         let (fc, qemu) = (pb::RuntimeKind::Firecracker, pb::RuntimeKind::Qemu);
-        let of = |runtimes: Vec<_>, of| {
-            let hello = pb::Hello {
-                runtimes,
-                ..Default::default()
-            };
-            arch_of(&hello, of).is_some()
+        let hello = pb::Hello {
+            runtimes: vec![runtime(fc, "", false), runtime(qemu, "not yet", true)],
+            ..Default::default()
         };
-        let both = || vec![runtime(qemu, "it cannot", false), runtime(fc, "", true)];
-        assert!(of(both(), Some(RuntimeKind::Firecracker)));
-        assert!(!of(both(), Some(RuntimeKind::Qemu)));
-        assert!(of(both(), None));
-        let older = vec![runtime(fc, "", false)];
-        assert!(!of(older, Some(RuntimeKind::Firecracker)));
+        assert!(arch_of(&hello, Some(RuntimeKind::Firecracker)).is_none());
+        assert!(arch_of(&hello, Some(RuntimeKind::Qemu)).is_some());
+        assert!(arch_of(&hello, None).is_some());
     }
 }

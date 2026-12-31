@@ -1010,7 +1010,7 @@ impl Run {
     /// host; see `hold::make_room`).
     async fn make_room(&self, busy_wait: Option<Duration>) -> Result<(), Flow> {
         // A wake does not wait for more than it must have.
-        let disk = busy_wait.map_or(1, |_| super::gc::ROOM);
+        let disk = busy_wait.map_or(1, |_| super::gc::orb_room());
         tokio::select! {
             biased;
             _ = self.ctx.cancel.cancelled() => return Err(Flow::Interrupted),

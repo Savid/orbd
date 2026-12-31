@@ -77,8 +77,8 @@ on their host: they do not go to the [store](store.md) and cannot be moved.
 New orbs go to the host with the most room, but not to one that is much busier than another. The same
 goes for orbs that wake from the [store](store.md) on another host. `orbd status` shows how busy each is.
 
-New orbs start much faster from their project's snapshot. With a [store](store.md), any host with
-Firecracker can fetch it, so the snapshot only decides between hosts that are about equally busy. Without
+New orbs start much faster from their project's snapshot. With a [store](store.md), any Linux
+host can fetch it, so the snapshot only decides between hosts that are about equally busy. Without
 one, they go to the host that has it, unless that is full, closed, or much busier than another and
 overloaded, or needs the room to wake orbs that sleep there.
 

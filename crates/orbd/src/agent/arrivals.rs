@@ -99,7 +99,7 @@ pub(super) async fn remove_dir(sh: &Shared, id: Option<FetchId>) -> std::io::Res
 /// Whether this agent would take `orb`, writing `bytes` and with `spare` bytes of room left
 /// to unpack and wake it: everything the coordinator cannot see. Its runtime, if so.
 pub(super) async fn would_take(
-    sh: &Shared,
+    sh: &Arc<Shared>,
     orb: &OrbDefinition,
     bytes: u64,
     spare: u64,

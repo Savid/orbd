@@ -446,7 +446,8 @@ struct AgentArgs {
           value_parser = clap::value_parser!(u64).range(30..=86400))]
     stop_secs: u64,
     /// Whether this agent's orbs use the coordinator's store, if it has one: `on` or `off`.
-    /// Off, they sleep and wake here only, and none is sent to the store or fetched.
+    /// Off, they sleep and wake here only. Neither they nor project snapshots are sent to the store
+    /// or fetched.
     #[arg(long, env = "ORBD_STORE", value_enum, default_value_t)]
     store: orbd::config::agent::StoreUse,
     /// The most this host sends to the store, in Mbit/s, all orbs together, e.g. to leave some of
