@@ -430,7 +430,7 @@ struct AgentArgs {
     #[arg(long, env = "ORBD_MEMORY_RESERVE_GIB")]
     memory_reserve_gib: Option<u64>,
     /// Offer the memory for running orbs this many times over, 1 to 2, as orbs seldom use all of
-    /// theirs. Above 1, orbs are moved away while the host is short of memory.
+    /// theirs: at most RAM and free swap, less the reserve.
     #[arg(long, env = "ORBD_MEMORY_OVERBOOK", default_value_t = 1.0, value_parser = overbook)]
     memory_overbook: f64,
     /// Drop the memory checkpoint of an orb asleep longer than this: it cold-boots on
@@ -903,7 +903,7 @@ fn main() -> anyhow::Result<()> {
                 disk_gib: a.capacity_disk_gib,
                 disk_reserve_gib: a.disk_reserve_gib,
                 memory_reserve_gib: a.memory_reserve_gib,
-                memory_overbook: Some(a.memory_overbook),
+                memory_overbook: a.memory_overbook,
             };
             s.metrics_listen = a.metrics_listen;
             s.coordinator_url = a.coordinator_url;

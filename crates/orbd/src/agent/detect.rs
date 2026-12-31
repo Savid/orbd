@@ -108,6 +108,22 @@ pub(crate) fn runtime(config: &mut AgentConfig) -> Result<()> {
     Ok(())
 }
 
+/// What to offer for `memory` times `factor`, and what that is. No more than `swap` on top, or than
+/// `usable` RAM and `swap` hold; no less than `memory`, which is offered without overbooking too.
+fn overbooked(memory: u64, factor: f64, usable: u64, swap: u64) -> (u64, u64) {
+    let wanted = (memory as f64 * factor) as u64;
+    let most = usable.min(memory).saturating_add(swap);
+    (wanted.min(most).max(memory), wanted)
+}
+
+/// Memory that stays available on the host.
+pub(super) fn memory_reserve(config: &AgentConfig) -> u64 {
+    match config.agent.capacity.memory_reserve_gib {
+        Some(g) => g.saturating_mul(GIB),
+        None => (4 * GIB).max(mem_total().unwrap_or(0) / 10),
+    }
+}
+
 /// The capacity ceiling: detected resources minus a reserve for the host, with
 /// per-field overrides.
 pub(crate) fn capacity(config: &AgentConfig) -> Result<Resources> {
@@ -119,12 +135,27 @@ pub(crate) fn capacity(config: &AgentConfig) -> Result<Resources> {
     };
     let (_, disk) = super::disk_stats(config);
     let detected = memory.saturating_sub((2 * GIB).max(memory / 10));
-    let memory = o.memory_mib.map_or(detected, |m| m.saturating_mul(MIB));
+    let mut memory = o.memory_mib.map_or(detected, |m| m.saturating_mul(MIB));
+    if o.overbooks() {
+        let (ram, reserve) = (local_memory()?, memory_reserve(config));
+        let swap = swap().map_or(0, |(_, free)| free);
+        let usable = ram.saturating_sub(reserve);
+        let (offered, wanted) = overbooked(memory, o.memory_overbook, usable, swap);
+        memory = offered;
+        if memory < wanted {
+            tracing::warn!(
+                wanted_mib = wanted / MIB,
+                offered_mib = memory / MIB,
+                free_swap_mib = swap / MIB,
+                "ORBD_MEMORY_OVERBOOK asks for more than RAM and free swap, less the reserve"
+            );
+        }
+    }
     let c = Resources {
         vcpus: o
             .vcpus
             .unwrap_or_else(|| cpus.saturating_sub(1).min(u32::MAX as u64) as u32),
-        memory_bytes: (memory as f64 * o.memory_overbook.unwrap_or(1.0)) as u64,
+        memory_bytes: memory,
         // A limit on what orbd allocates; by default the filesystem's size, so only its
         // free space (less a reserve, see `disk_reserve`) limits orbs.
         disk_bytes: o.disk_gib.map(|g| g.saturating_mul(GIB)).unwrap_or(disk),
@@ -173,25 +204,38 @@ pub(crate) fn mem_available() -> Option<u64> {
     meminfo("MemAvailable:")
 }
 
-/// The percentage of the last minute in which something waited for memory. macOS has none.
-pub(crate) fn memory_pressure() -> Option<f32> {
-    some_avg60(&std::fs::read_to_string("/proc/pressure/memory").ok()?)
-}
-
-fn some_avg60(pressure: &str) -> Option<f32> {
-    let some = pressure.lines().find_map(|l| l.strip_prefix("some "))?;
-    some.split(' ')
-        .find_map(|v| v.strip_prefix("avg60="))?
-        .parse()
-        .ok()
-}
-
 /// A `/proc/meminfo` field in bytes, e.g. `MemAvailable:`.
 #[cfg(not(target_os = "macos"))]
 fn meminfo(field: &str) -> Option<u64> {
-    std::fs::read_to_string("/proc/meminfo")
-        .ok()?
-        .lines()
+    kib(&std::fs::read_to_string("/proc/meminfo").ok()?, field)
+}
+
+/// The host's swap, and what is free of it. None on macOS, which sizes it as it needs.
+pub(super) fn swap() -> Option<(u64, u64)> {
+    let all = std::fs::read_to_string("/proc/meminfo").ok()?;
+    Some((kib(&all, "SwapTotal:")?, kib(&all, "SwapFree:")?))
+}
+
+/// The percentage of the last 10 seconds in which something waited for memory, by a file like
+/// `/proc/pressure/memory`.
+pub(super) fn pressure(path: &std::path::Path) -> Option<f32> {
+    let all = std::fs::read_to_string(path).ok()?;
+    let some = all.strip_prefix("some avg10=")?;
+    some.split(' ').next()?.parse().ok()
+}
+
+/// What processes of this name have in memory of files that they mapped.
+pub(super) fn mapped_files(process: &str) -> u64 {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|p| std::fs::read_to_string(p.path().join("status")).ok())
+        .filter(|s| s.lines().next().and_then(|l| l.strip_prefix("Name:\t")) == Some(process))
+        .filter_map(|s| kib(&s, "RssFile:"))
+        .sum()
+}
+
+/// The bytes that `field` has in a file like `/proc/meminfo`.
+fn kib(all: &str, field: &str) -> Option<u64> {
+    all.lines()
         .find_map(|l| l.strip_prefix(field))?
         .trim()
         .trim_end_matches("kB")
@@ -239,11 +283,47 @@ mod tests {
     use crate::config::agent::AgentSection;
 
     #[test]
-    fn memory_pressure_is_that_of_the_last_minute() {
-        let said = "some avg10=1.00 avg60=12.50 avg300=3.00 total=9\n\
-                    full avg10=0.00 avg60=0.50 avg300=0.00 total=1\n";
-        assert_eq!(some_avg60(said), Some(12.5));
-        assert_eq!(some_avg60(""), None);
+    fn only_swap_allows_overbooking() {
+        // Of 60 GiB, 54 are offered without it.
+        let offered = |usable, swap| overbooked(54, 1.25, usable, swap).0;
+        assert_eq!([offered(54, 49), offered(54, 5)], [67, 59]);
+        assert_eq!(offered(50, 5), 55, "a large reserve");
+        assert_eq!([offered(54, 0), offered(58, 0), offered(50, 0)], [54; 3]);
+    }
+
+    #[test]
+    fn memory_pressure_is_that_of_the_last_seconds() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let said = "some avg10=12.50 avg60=1.00 avg300=3.00 total=9\n\
+                    full avg10=0.50 avg60=0.00 avg300=0.00 total=1\n";
+        std::fs::write(f.path(), said).unwrap();
+        assert_eq!(pressure(f.path()), Some(12.5));
+        assert_eq!(pressure(std::path::Path::new("/no/such/file")), None);
+    }
+
+    /// A process that has read a file of 64 MiB through a mapping: this one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mapped_files_of_a_process_are_counted() {
+        use nix::libc;
+        const SIZE: usize = 64 << 20;
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let name = status.lines().next().unwrap().strip_prefix("Name:\t");
+        let before = mapped_files(name.unwrap());
+        let f = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut &f, &vec![1; SIZE]).unwrap();
+        let flags = libc::MAP_PRIVATE | libc::MAP_POPULATE;
+        // SAFETY: a new mapping of a file that stays as it is.
+        let at = unsafe {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+            libc::mmap(std::ptr::null_mut(), SIZE, libc::PROT_READ, flags, fd, 0)
+        };
+        assert_ne!(at, libc::MAP_FAILED);
+        let after = mapped_files(name.unwrap());
+        // SAFETY: mapped above, and not used any more.
+        unsafe { libc::munmap(at, SIZE) };
+        assert!(after >= before + SIZE as u64 / 2, "{before}, then {after}");
+        assert_eq!(mapped_files("no such process"), 0);
     }
 
     /// However a config is made (flags, a default, a file), it allows no nested

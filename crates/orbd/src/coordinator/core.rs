@@ -188,7 +188,6 @@ pub struct Core {
     pub(super) freeing: super::freeing::Freeing,
     pub(super) pulls: super::pull::Pulls,
     pub(super) errands: HashMap<OrbId, super::errand::Errand>,
-    pub(super) guard: super::guard::Guard,
     /// Orbs that agents list and this database does not know, or has elsewhere.
     pub(super) unknown_orbs: HashMap<(Location, OrbId), super::found::Unknown>,
     /// The hosts that have listed all their orbs since this process started.
@@ -294,7 +293,6 @@ impl Core {
             freeing: Default::default(),
             pulls: Default::default(),
             errands: HashMap::new(),
-            guard: Default::default(),
             unknown_orbs: HashMap::new(),
             listed: HashSet::new(),
             listing: HashMap::new(),
@@ -2151,7 +2149,7 @@ impl Core {
             if short.is_empty() && seen.guest {
                 short = self.short_for_its_own(&cand, &used, demand).await?;
             }
-            if short.is_empty() && cand.memory.is_some_and(|m| m.short_bytes > 0) {
+            if cand.memory.is_some_and(|m| m.short) {
                 let why = "memory: the host is short of it, and gets no orbs until that is over";
                 short.push((FailureCode::InsufficientMemory, why.into()));
             }
@@ -2951,7 +2949,6 @@ impl Core {
             self.tick_copies().await?;
             self.tick_trips().await?;
             self.tick_errands().await?;
-            self.tick_guard().await?;
         }
 
         // 5. Housekeeping and metrics.
@@ -4696,7 +4693,7 @@ mod tests {
             memory: Some(MemoryReport {
                 available_bytes: available_gib * GIB,
                 reserve_bytes: 8 * GIB,
-                short_bytes: 0,
+                short: false,
             }),
             load: None,
             has_project_snapshot: false,

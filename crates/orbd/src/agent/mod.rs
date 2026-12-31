@@ -114,7 +114,8 @@ pub(crate) struct Shared {
     /// available memory does not show it yet.
     pub recent_admits: Mutex<Vec<(std::time::Instant, u64, OrbId)>>,
     pub load: Mutex<load::Load>,
-    pub shortage: Mutex<shortage::Shortage>,
+    /// How it stands, while the host is short of memory.
+    pub shortage: Mutex<Option<orbd_proto::control::v1::MemoryShortage>>,
     /// Writes of held sleeps that failed, by orb: the hold's expiry is not retried
     /// before then (see [`hold`]).
     pub flush_backoff: Mutex<HashMap<OrbId, std::time::Instant>>,
@@ -200,10 +201,12 @@ impl Shared {
     /// The host's available memory; None where it does not bound orbs (the fake
     /// runtime, whose orbs use none).
     pub(crate) fn memory_available(&self) -> Option<u64> {
-        match &self.config.runtime.fake {
-            Some(fake) => fake.memory().map(|(available, _)| available),
-            None => detect::mem_available(),
+        // A fake host has no memory, unless a test is about that.
+        let fake = self.config.runtime.fake.as_ref();
+        if fake.is_some_and(|f| f.pressure.is_none()) {
+            return None;
         }
+        detect::mem_available()
     }
 
     /// How busy the host is; None if that is not known (yet).
@@ -634,10 +637,7 @@ pub async fn run(
         None => crate::model::disk_reserve(disk_stats(&config).1),
     };
     tracing::info!(disk_reserve_gib = disk_reserve / GIB, "disk reserve");
-    let memory_reserve = match config.agent.capacity.memory_reserve_gib {
-        Some(g) => g.saturating_mul(GIB),
-        None => (4 * GIB).max(detect::mem_total().unwrap_or(0) / 10),
-    };
+    let memory_reserve = detect::memory_reserve(&config);
     tracing::info!(memory_reserve_gib = memory_reserve / GIB, "memory reserve");
     #[cfg(target_os = "linux")]
     if config.runtime.qemu.is_some() || config.runtime.firecracker.is_some() {
@@ -769,6 +769,7 @@ pub async fn run(
     shared.tasks.spawn(snapshots::run_loop(shared.clone()));
     tokio::spawn(checkpoint_age::run_loop(shared.clone()));
     tokio::spawn(hold::run_loop(shared.clone()));
+    tokio::spawn(shortage::run_loop(shared.clone()));
     tokio::spawn(watch_orb_limits(shared.clone()));
     measure_disk(&shared).await;
     tokio::spawn({

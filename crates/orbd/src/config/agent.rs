@@ -727,13 +727,13 @@ pub struct CapacityOverrides {
     pub disk_reserve_gib: Option<u64>,
     /// Memory to keep available on the host (default: max(4 GiB, 10% of it)).
     pub memory_reserve_gib: Option<u64>,
-    /// The memory for orbs is offered this many times over (default: 1).
-    pub memory_overbook: Option<f64>,
+    /// The memory for orbs is offered this many times over; 0, the default, is once.
+    pub memory_overbook: f64,
 }
 
 impl CapacityOverrides {
     pub fn overbooks(&self) -> bool {
-        self.memory_overbook.is_some_and(|f| f > 1.0)
+        self.memory_overbook > 1.0
     }
 }
 
@@ -896,9 +896,8 @@ pub struct FakeRuntimeConfig {
     pub disk: Option<FakeDisk>,
     /// Report this load, to test placement by it; by default none is reported.
     pub load: Option<crate::model::LoadReport>,
-    /// A file that says the host's available memory in MiB and its memory pressure in percent, to
-    /// test what follows from them; by default neither is known.
-    pub memory: Option<PathBuf>,
+    /// Read this instead of `/proc/pressure/memory`, and heed this machine's available memory.
+    pub pressure: Option<PathBuf>,
     /// The architecture it reports (default amd64, whatever the host's), to test
     /// placement by architecture.
     #[serde(default)]
@@ -919,15 +918,6 @@ pub struct FakeRuntimeConfig {
     /// after a move.
     #[serde(default)]
     pub restore_identity: String,
-}
-
-impl FakeRuntimeConfig {
-    /// Available bytes and pressure, if a file says them.
-    pub(crate) fn memory(&self) -> Option<(u64, f32)> {
-        let said = std::fs::read_to_string(self.memory.as_ref()?).ok()?;
-        let (mib, pressure) = said.trim().split_once(' ')?;
-        Some((mib.parse::<u64>().ok()? << 20, pressure.parse().ok()?))
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]

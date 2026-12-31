@@ -780,8 +780,8 @@ impl Inner {
                     }
                     let d = disk_report(&hb);
                     let a = agent.to_string();
-                    metrics::gauge!("orbd_agent_memory_short_bytes", "agent" => a.clone())
-                        .set(hb.memory_short_bytes as f64);
+                    metrics::gauge!("orbd_agent_memory_short", "agent" => a.clone())
+                        .set(hb.memory_shortage.is_some() as u8 as f64);
                     metrics::gauge!("orbd_agent_disk_free_bytes", "agent" => a.clone())
                         .set(d.free_bytes as f64);
                     metrics::gauge!("orbd_agent_disk_total_bytes", "agent" => a.clone())
@@ -1054,7 +1054,7 @@ impl ComputeBackend for FleetBackend {
                     .map(|(hb, _)| crate::model::MemoryReport {
                         available_bytes: hb.memory_available_bytes,
                         reserve_bytes: hb.memory_reserve_bytes,
-                        short_bytes: hb.memory_short_bytes,
+                        short: hb.memory_shortage.is_some(),
                     }),
                 load: slot.load(),
                 has_project_snapshot: request
@@ -1339,16 +1339,6 @@ impl ComputeBackend for FleetBackend {
                 event: Some(pb::coordinator_event::Event::Saved(answer)),
             },
         )
-    }
-
-    fn short_of_memory(&self) -> Vec<(Location, u64)> {
-        let st = self.inner.lock();
-        let short = st.agents.iter().filter_map(|(id, s)| {
-            let (hb, _) = s.heartbeat.as_ref().filter(|_| s.session.is_some())?;
-            let bytes = hb.memory_short_bytes;
-            (bytes > 0).then(|| (self.inner.location(id), bytes))
-        });
-        short.collect()
     }
 
     fn wake_releases(

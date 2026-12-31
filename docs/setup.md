@@ -96,16 +96,14 @@ stay where they are.
 
 ## Fit more orbs
 
-Orbs seldom use all of their memory. With `ORBD_MEMORY_OVERBOOK=1.25`, an [agent](#change-an-agents-settings)
-offers a quarter more than it has. An orb still starts only if the host has all of its memory available.
+Orbs seldom use all of their memory. Update the coordinator first, then set `ORBD_MEMORY_OVERBOOK=1.25` on an
+[agent](#change-an-agents-settings) whose host has swap: orbs may then book a quarter more memory. A host with
+60 GiB of RAM offers 67 instead of 54, if it had 14 GiB of swap free when its agent started: only free swap
+allows more. If all orbs use all of their memory at once, the host swaps and gets slow.
 
-If orbs grow until the host is short of memory for a minute, it gets no more of them, and sleeps held in
-RAM are written to disk. If it is still short a minute later, one running orb moves through the
-[store](store.md) to another host of the pool that has plenty. The orb stands still meanwhile, for some
-minutes if it is large, and keeps its programs. Then both hosts rest for 15 minutes.
-
-Without a store, or a host with plenty, nothing moves, and Linux may end an orb. `orbd status` shows a host
-that is short. The metric is `orbd_agent_memory_short_bytes`.
+A host that is short of memory for a minute gets no new orbs until that is over. Orbs that sleep there still
+wake if their memory fits. `orbd status` shows it, and so does the metric `orbd_agent_memory_short`.
+[Move an orb](operations.md#move-an-orb) to relieve it.
 
 ## Put orb disks on XFS
 
