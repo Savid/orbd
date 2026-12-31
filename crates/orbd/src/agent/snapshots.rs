@@ -3,12 +3,15 @@
 //! the snapshot here is a copy, which [`super::gc`] deletes sooner.
 //!
 //! Nothing waits for an upload, and none of this can fail a spawn: an orb whose snapshot does not
-//! arrive, or not in time, starts from its image.
+//! arrive, or not in time, starts from its image. The coordinator knows who published what, and
+//! takes a snapshot only from that host.
 
 use super::arrivals::{make_dir, remove_dir, track};
 use super::objects::{self, within};
 use super::{Shared, backup::Whole, db, gc, session::store_support};
-use crate::model::{FetchId, InitialDiskSource, OrbDefinition, ProjectSnapshotKey, unix_ms_now};
+use crate::model::{
+    FetchId, InitialDiskSource, OrbDefinition, OrbId, ProjectSnapshotKey, unix_ms_now,
+};
 use crate::runtime::{OpContext, Runtime, vm};
 use anyhow::{Context, Result, ensure};
 use orbd_proto::control::v1 as pb;
@@ -19,40 +22,96 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-/// How often what is here is offered to the store, and how soon again if that failed.
-const EVERY: Duration = Duration::from_secs(3600);
+/// How often what is here is offered to the store, which also says what was replaced.
+const EVERY: Duration = Duration::from_secs(300);
+/// How soon again one that could not be stored: later each time, as with orbs.
 const RETRY: Duration = Duration::from_secs(300);
+const RETRY_MAX: Duration = Duration::from_secs(1800);
+/// Only what was used within this is offered, as the store deletes what is unused for a day. That
+/// one was replaced the coordinator knows, however late it is offered.
+const LATELY: Duration = Duration::from_secs(6 * 3600);
 /// Of a spawn's time, what is kept for copying the disk and booting.
 const SPARE: Duration = Duration::from_secs(60);
 /// A fetch goes on this long before it is judged by its speed.
 const JUDGE_AFTER: Duration = Duration::from_secs(15);
+/// An orb no longer waits once nothing has arrived for this long.
+const STALLED: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(crate) struct Snapshots {
-    /// Those here that the store has, as the coordinator said last.
-    stored: Mutex<HashSet<String>>,
+    /// Those here that the store has, as the coordinator said last, and whether there is a newer
+    /// one of the family.
+    stored: Mutex<HashMap<String, bool>>,
     fetches: Mutex<HashMap<String, Arc<Arrival>>>,
+    /// The one that each new orb is about to start from.
+    wanted: Mutex<HashMap<OrbId, String>>,
+    /// Those that could not be stored: until when they are not tried again, and how long that is.
+    failed: Mutex<HashMap<String, (Instant, Duration)>>,
     /// There is a new one.
     pub published: Notify,
+    /// The coordinator said which are stored.
+    pub asked: Notify,
+    /// Held by [`gc::make_room`].
+    pub making_room: tokio::sync::Mutex<()>,
+}
+
+/// The snapshot `orb` is to start from is not deleted before this is dropped.
+pub(super) struct Wanted(Arc<Shared>, OrbId);
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        lock(&self.0.snapshots.wanted).remove(&self.1);
+    }
+}
+pub(super) fn want(sh: &Arc<Shared>, orb: &OrbDefinition) -> Wanted {
+    if let InitialDiskSource::ProjectSnapshot { snapshot, .. } = &orb.spec.initial_disk {
+        lock(&sh.snapshots.wanted).insert(orb.id, snapshot.key.0.clone());
+    }
+    Wanted(sh.clone(), orb.id)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Snapshots {
-    pub(super) fn stored(&self) -> HashSet<String> {
-        let stored = self.stored.lock().unwrap_or_else(|e| e.into_inner());
-        stored.clone()
+    pub(super) fn stored(&self) -> HashMap<String, bool> {
+        lock(&self.stored).clone()
     }
 
-    fn set_stored(&self, key: &str, is: bool) {
-        let mut stored = self.stored.lock().unwrap_or_else(|e| e.into_inner());
-        match is {
-            true => stored.insert(key.into()),
-            false => stored.remove(key),
+    /// As [`gc`] names what an orb is built on.
+    pub(super) fn wanted(&self) -> HashSet<String> {
+        let wanted = lock(&self.wanted);
+        wanted.values().map(|k| format!("projects/{k}")).collect()
+    }
+
+    fn set_stored(&self, key: &str, replaced: Option<bool>) {
+        let mut stored = lock(&self.stored);
+        match replaced {
+            Some(r) => stored.insert(key.into(), r),
+            None => stored.remove(key),
         };
+    }
+
+    /// Whether `key` may be tried now.
+    fn is_due(&self, key: &str) -> bool {
+        let failed = lock(&self.failed);
+        failed
+            .get(key)
+            .is_none_or(|(until, _)| *until <= Instant::now())
+    }
+
+    fn note(&self, key: &str, worked: bool) {
+        let mut failed = lock(&self.failed);
+        let last = failed.remove(key);
+        if !worked {
+            let wait = last.map_or(RETRY, |(_, w)| (w * 2).min(RETRY_MAX));
+            failed.insert(key.into(), (Instant::now() + crate::wait(wait), wait));
+        }
     }
 }
 
@@ -75,36 +134,47 @@ fn in_time(all: u64, written: u64, elapsed: Duration, left: Duration) -> bool {
 }
 
 /// Sees to it that the project snapshot `orb` is to start from is here, if that can be in time.
-pub(super) async fn have(sh: &Arc<Shared>, rt: &dyn Runtime, orb: &OrbDefinition, ctx: &OpContext) {
+/// Returns why it gave up, if it did.
+pub(super) async fn have(
+    sh: &Arc<Shared>,
+    rt: &dyn Runtime,
+    orb: &OrbDefinition,
+    ctx: &OpContext,
+) -> Option<&'static str> {
     let InitialDiskSource::ProjectSnapshot {
         snapshot,
         image_ref,
     } = &orb.spec.initial_disk
     else {
-        return;
+        return None;
     };
     let key = &snapshot.key;
-    if dir(sh, key.as_str()).join("disk.raw").is_file() || store_support(sh, rt).is_err() {
-        return;
+    let is_here = || dir(sh, key.as_str()).join("disk.raw").is_file();
+    if is_here() || store_support(sh, rt).is_err() {
+        return None;
     }
+    // Prepares the image if it is not: the orb may need it yet.
+    let _ = sh.images.as_ref().map(|i| i.get(image_ref));
     let arrival = {
-        let mut now = sh
-            .snapshots
-            .fetches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut now = lock(&sh.snapshots.fetches);
+        // One that just ended: it is placed before it leaves the list.
+        if is_here() {
+            return None;
+        }
         now.entry(key.0.clone())
             .or_insert_with(|| start_fetch(sh, orb, key, image_ref))
             .clone()
     };
     let until = ctx.work_deadline.checked_sub(SPARE);
     let mut said = false;
+    let mut last = (0, Instant::now());
     loop {
         tokio::select! {
-            () = arrival.over.cancelled() => return,
-            () = ctx.cancel.cancelled() => return,
+            () = arrival.over.cancelled() => return None,
+            () = ctx.cancel.cancelled() => return None,
             () = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
+        sh.still_starting(orb.id);
         let left = until.map_or(Duration::ZERO, |u| {
             u.saturating_duration_since(Instant::now())
         });
@@ -113,6 +183,9 @@ pub(super) async fn have(sh: &Arc<Shared>, rt: &dyn Runtime, orb: &OrbDefinition
             Some((all, written)) => (*all, written.load(Relaxed)),
             None => (1, 0),
         };
+        if written > last.0 {
+            last = (written, Instant::now());
+        }
         if !said && written > 0 {
             said = true;
             vm::log(
@@ -121,12 +194,13 @@ pub(super) async fn have(sh: &Arc<Shared>, rt: &dyn Runtime, orb: &OrbDefinition
             );
         }
         if left.is_zero()
+            || last.1.elapsed() > crate::wait(STALLED)
             || elapsed > crate::wait(JUDGE_AFTER) && !in_time(all, written, elapsed, left)
         {
             vm::log(ctx, "the project's snapshot does not arrive in time");
             tracing::warn!(orb = %orb.id, %key, mib = written >> 20, of_mib = all >> 20,
                 "a new orb does not wait for its project snapshot any longer");
-            return;
+            return Some("too_slow");
         }
     }
 }
@@ -159,8 +233,7 @@ fn start_fetch(
             }
         };
         metrics::counter!("orbd_project_snapshot_fetches_total", "result" => result).increment(1);
-        let mut now = sh.snapshots.fetches.lock().unwrap_or_else(|e| e.into_inner());
-        now.remove(key.as_str());
+        lock(&sh.snapshots.fetches).remove(key.as_str());
         a.over.cancel();
     });
     arrival
@@ -212,9 +285,11 @@ async fn bring(
     let store = crate::model::wire::store_access(leave.store.as_ref())?;
     let manifest = serde_json::from_str(&leave.manifest)?;
     // The orb gets a copy of it.
+    let both = leave.bytes.saturating_mul(2);
+    gc::make_room(sh, both).await;
     let room = sh.disk_room().saturating_sub(sh.disk_reserve);
     ensure!(
-        room >= leave.bytes.saturating_mul(2),
+        room >= both,
         "it takes twice {} MiB, {} MiB are free above the agent's reserve",
         leave.bytes >> 20,
         room >> 20
@@ -237,7 +312,9 @@ async fn bring(
     let disk = dir.join("disk.raw");
     v.download(&disk, &written, &token).await?;
     // As `vm::publish_project` leaves them: jailed VMMs read through to it.
-    std::fs::set_permissions(&disk, PermissionsExt::from_mode(0o444))?;
+    let f = std::fs::File::open(&disk)?;
+    f.set_permissions(PermissionsExt::from_mode(0o444))?;
+    tokio::task::spawn_blocking(move || f.sync_all()).await??;
     std::fs::set_permissions(&dir, PermissionsExt::from_mode(0o755))?;
     vm::fsutil::write_json_atomic(&dir.join("meta.json"), &meta)?;
     vm::fsutil::fsync_dir(&dir)?;
@@ -253,7 +330,7 @@ async fn bring(
         sh.db.call(record).await?;
     }
     sh.snapshot_published(key.as_str());
-    sh.snapshots.set_stored(key.as_str(), true);
+    sh.snapshots.set_stored(key.as_str(), Some(false));
     Ok(true)
 }
 
@@ -267,81 +344,81 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
         return;
     }
     loop {
-        let wait = match offer_all(&sh).await {
-            Ok(true) => EVERY,
-            Ok(false) => RETRY,
+        match offer_all(&sh).await {
+            // One that it is built on may be replaced now.
+            Ok(true) => continue,
+            Ok(false) => sh.snapshots.asked.notify_one(),
+            // The coordinator is away, too old, or has no store: that is said elsewhere.
             Err(e) => {
                 tracing::debug!(error = %format!("{e:#}"), "offering project snapshots to the store");
-                RETRY
             }
-        };
+        }
         tokio::select! {
             () = sh.draining.cancelled() => return,
-            () = tokio::time::sleep(crate::wait(wait)) => {}
+            () = tokio::time::sleep(crate::wait(EVERY)) => {}
             () = sh.snapshots.published.notified() => {}
         }
     }
 }
 
-/// False: some are to be offered again soon.
+/// Whether any was stored. Fails if none can be offered now.
 async fn offer_all(sh: &Arc<Shared>) -> Result<bool> {
     let mut all = Vec::new();
     for key in sh.db.call(|c| db::list_project_snapshots(c)).await? {
         if let (Ok(m), Ok(used)) = (gc::read_meta(&dir(sh, &key)), vm::last_used(&dir(sh, &key))) {
-            all.push((m.created, key, m, used));
+            all.push((m.created, key, used));
         }
     }
     // Parents first: what builds on them shares what they have.
     all.sort_by_key(|(created, ..)| *created);
-    let mut done = true;
-    for (_, key, meta, used) in all {
+    let mut any = false;
+    for (_, key, used) in all {
         if sh.draining.is_cancelled() {
             break;
         }
         let unused = SystemTime::now().duration_since(used).unwrap_or_default();
-        // One that is about to go is not worth it.
-        let only_ask = unused >= gc::SUPERSEDED_IDLE;
-        match offer(sh, &key, meta, only_ask).await {
-            Ok(stored) => {
-                sh.snapshots.set_stored(&key, stored);
-                done &= stored || only_ask;
-            }
+        let only_ask = unused >= LATELY || !sh.snapshots.is_due(&key);
+        let ask = pb::BeginSnapshotRequest {
+            key: key.clone(),
+            only_ask,
+            ..Default::default()
+        };
+        let leave = within(objects::client(sh).await?.begin_snapshot(ask)).await?;
+        if leave.id.is_empty() {
+            let stored = leave.stored.then_some(leave.replaced);
+            sh.snapshots.set_stored(&key, stored);
+            continue;
+        }
+        let result = match put(sh, &key, leave).await {
+            Ok(()) => "stored",
             Err(e) if e.is::<Cancelled>() => break,
             Err(e) => {
                 tracing::warn!(key, error = %format!("{e:#}"), "storing a project snapshot");
-                sh.snapshots.set_stored(&key, false);
-                done = false;
+                "failed"
             }
-        }
+        };
+        metrics::counter!("orbd_project_snapshot_uploads_total", "result" => result).increment(1);
+        let worked = result == "stored";
+        sh.snapshots.set_stored(&key, worked.then_some(false));
+        sh.snapshots.note(&key, worked);
+        any |= worked;
     }
-    Ok(done)
+    Ok(any)
 }
 
-/// Whether the store has it, now.
-async fn offer(sh: &Arc<Shared>, key: &str, meta: gc::Meta, only_ask: bool) -> Result<bool> {
-    let size = meta.size.context("its orb's size is not known")?;
-    let ask = pb::BeginSnapshotRequest {
-        key: key.into(),
-        only_ask,
-        parent: meta.parent.unwrap_or_default(),
-        vcpus: size.vcpus,
-        memory_bytes: size.memory_bytes,
-        ..Default::default()
-    };
-    let leave = within(objects::client(sh).await?.begin_snapshot(ask)).await?;
-    if leave.id.is_empty() {
-        return Ok(leave.stored);
-    }
+/// Stores one that the coordinator takes, and tells it how that ended.
+async fn put(sh: &Arc<Shared>, key: &str, leave: pb::BeginSnapshotResponse) -> Result<()> {
     let began = Instant::now();
     let r = store(sh, key, &leave).await;
-    // Said also if there is none, so that another host may store it.
-    let manifest = match &r {
-        Ok((m, _)) => serde_json::to_string(m)?,
-        Err(_) => String::new(),
+    let (manifest, error) = match &r {
+        Ok((m, _)) => (serde_json::to_string(m)?, String::new()),
+        Err(e) if e.is::<Cancelled>() => Default::default(),
+        Err(e) => (String::new(), format!("{e:#}")),
     };
     let end = pb::EndSnapshotRequest {
         id: leave.id,
         manifest,
+        error,
         ..Default::default()
     };
     let mut tries = 5;
@@ -363,7 +440,7 @@ async fn offer(sh: &Arc<Shared>, key: &str, meta: gc::Meta, only_ask: bool) -> R
         secs = began.elapsed().as_secs(),
         "project snapshot stored"
     );
-    Ok(true)
+    Ok(())
 }
 
 async fn store(

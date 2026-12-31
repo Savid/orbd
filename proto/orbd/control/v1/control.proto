@@ -497,16 +497,11 @@ message CheckReportResponse {}
 
 message BeginSnapshotRequest {
   string key = 1;
-  // To fetch it: the orb that this agent is to start from it. Empty: this agent has it, and the
-  // rest says what it is.
+  // To fetch it: the orb that this agent is to start from it. Empty: this agent has it. It may
+  // store it if it was told to publish it.
   string orb_id = 2;
   // Only to know whether it is stored.
   bool only_ask = 3;
-  // The snapshot that its source orb started from; empty: an image.
-  string parent = 4;
-  // Of its source orb.
-  uint32 vcpus = 5;
-  uint64 memory_bytes = 6;
 }
 
 message BeginSnapshotResponse {
@@ -518,6 +513,8 @@ message BeginSnapshotResponse {
   string manifest = 4;
   // What a fetch writes at most.
   uint64 bytes = 5;
+  // It is stored, and so is a newer one of its family and size, since when no orb started from it.
+  bool replaced = 6;
 }
 
 message EndSnapshotRequest {
@@ -528,6 +525,8 @@ message EndSnapshotRequest {
   bool fetched = 3;
   // The names of objects that a fetch found missing or damaged.
   repeated string damaged = 4;
+  // Why it could not be stored.
+  string error = 5;
 }
 
 message EndSnapshotResponse {}
@@ -614,6 +613,9 @@ message StoreSupport {
   // Hosts with equal, non-empty values can restore each other's memory (same VMM build, CPU,
   // microcode, host kernel and paths).
   string memory = 3;
+  // New orbs of this runtime can start from a project snapshot that the agent first fetches from
+  // the store.
+  bool fetches_snapshots = 4;
 }
 
 message Hello {
@@ -650,7 +652,8 @@ message Heartbeat {
   // Size of that filesystem (0 = not reported).
   uint64 disk_total_bytes = 6;
   // Bytes allocated under the state directory (orb disks, checkpoints, images, project
-  // snapshots; sparse files count only their allocated blocks). Measured periodically.
+  // snapshots; sparse files count only their allocated blocks). Measured periodically. Project
+  // snapshots that the store has too count as free: they go as soon as the room is needed.
   uint64 disk_allocated_bytes = 7;
   // Free space the agent keeps: orbs are refused once free space would drop below it.
   uint64 disk_reserve_bytes = 8;
@@ -1256,6 +1259,11 @@ message BackupStatus {
   // does not show the orb whole: how many, and why the first is.
   uint32 copies_stay = 13;
   string copies_stay_why = 14;
+  // Project snapshots in the store, their size there, and why the last that an agent tried to
+  // store failed, if it did.
+  uint32 snapshots = 15;
+  uint64 snapshot_bytes = 16;
+  string snapshot_failed = 17;
 }
 
 // An orb on its way to an agent, by way of the store.

@@ -179,7 +179,8 @@ pub struct OrbSize {
 }
 
 /// Counts an orb whose disk was created from its image although it was placed for a
-/// project snapshot (`reason`: `missing`, `lineage`), once its disk exists.
+/// project snapshot (`reason`: `missing`, `lineage`, or `too_slow` to arrive), once its disk
+/// exists.
 pub fn count_snapshot_fallback(reason: &'static str) {
     metrics::counter!("orbd_project_snapshot_fallbacks_total", "reason" => reason).increment(1);
 }
@@ -578,17 +579,22 @@ pub async fn publish_project<F: Future<Output = Result<(), RuntimeError>>>(
     place_project(state_dir, key, &staging).map_err(io_err)
 }
 
-/// Makes `staged` the project snapshot `key`, in place of any there is. The caller holds
-/// [`BASES`].
+/// Makes `staged` the project snapshot `key`, unless it is there by now: if it is published here
+/// and fetched from the store at once, the first stays, as orbs may be built on it. The caller
+/// holds [`BASES`].
 pub fn place_project(
     state_dir: &Path,
     key: &ProjectSnapshotKey,
     staged: &Path,
 ) -> std::io::Result<()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let trash = state_dir.join("trash");
     let dest = state_dir.join("projects").join(key.as_str());
-    if dest.exists() {
-        fsutil::remove_via_trash(&dest, &state_dir.join("trash"))?;
+    if dest.join("disk.raw").is_file() {
+        return fsutil::remove_via_trash(staged, &trash);
     }
+    fsutil::remove_via_trash(&dest, &trash)?;
     fsutil::rename_durable(staged, &dest)
 }
 
@@ -641,6 +647,26 @@ fn in_own_netns(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An orb may be built on the one that is there: another that arrives, fetched or published,
+    /// does not take its place. One without a disk is none.
+    #[test]
+    fn a_project_snapshot_is_not_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let key = ProjectSnapshotKey("k".into());
+        let place = |what: &str| {
+            let staged = state.join("staged");
+            std::fs::create_dir(&staged).unwrap();
+            std::fs::write(staged.join("disk.raw"), what).unwrap();
+            place_project(state, &key, &staged).unwrap();
+            assert!(!staged.exists());
+            std::fs::read_to_string(state.join("projects/k/disk.raw")).unwrap()
+        };
+        std::fs::create_dir_all(state.join("projects/k")).unwrap();
+        assert_eq!(place("first"), "first");
+        assert_eq!(place("second"), "first");
+    }
 
     /// A host that was slow does not begin what it cannot end, until it proves faster.
     #[test]

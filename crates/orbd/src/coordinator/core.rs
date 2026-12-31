@@ -1859,16 +1859,13 @@ impl Core {
                     }
                 };
                 let snapshot_placement = snap_key.as_ref().map(|k| SnapshotReport {
-                    placement: match chosen.can_fetch_snapshot && !chosen.has_project_snapshot {
-                        true => SnapshotPlacement::Fetch,
-                        false => SnapshotPlacement::of(
-                            chosen.has_project_snapshot,
-                            chosen.capabilities.project_snapshots
-                                != SnapshotCapability::Unsupported,
-                            !seen.holders.is_empty(),
-                            seen.holder_passed_over,
-                        ),
-                    },
+                    placement: SnapshotPlacement::of(
+                        chosen.has_project_snapshot,
+                        chosen.capabilities.project_snapshots != SnapshotCapability::Unsupported,
+                        !seen.holders.is_empty(),
+                        seen.holder_passed_over,
+                    ),
+                    fetches: chosen.can_fetch_snapshot && !chosen.has_project_snapshot,
                     snapshot: k.as_str().get(..12).unwrap_or(k.as_str()).to_owned(),
                     host: chosen.capacity_pool.clone(),
                     holders: seen.holders_said(),
@@ -3836,8 +3833,6 @@ fn command_digest(plan: &CreatePlan, spec_digest: &SpecDigest) -> String {
 enum SnapshotPlacement {
     /// On a host that holds it.
     Hit,
-    /// On one that can fetch it from the store.
-    Fetch,
     /// On a host of a backend without project snapshots (e.g. Boat).
     Unsupported,
     /// Elsewhere: the hosts holding it could not take the orb (full, unavailable, of
@@ -3877,7 +3872,6 @@ impl SnapshotPlacement {
     fn label(self) -> &'static str {
         match self {
             Self::Hit => "hit",
-            Self::Fetch => "fetch",
             Self::Unsupported => "unsupported",
             Self::Elsewhere => "elsewhere",
             Self::PassedOver(PassedOver::WakeRoom) => "wake_room",
@@ -3977,6 +3971,8 @@ impl PlacementReport {
 /// A new orb's [`SnapshotPlacement`], reported once its command is committed.
 #[derive(Debug)]
 struct SnapshotReport {
+    /// The host fetches it from the store. The placement says why none that holds it was taken.
+    fetches: bool,
     placement: SnapshotPlacement,
     /// The start of the snapshot's (storage) key.
     snapshot: String,
@@ -3988,10 +3984,20 @@ struct SnapshotReport {
 impl SnapshotReport {
     /// Counts the placement, and logs a miss a host could have avoided.
     fn report(&self, amp_orb_id: &impl std::fmt::Display) {
-        let result = self.placement.label();
+        let why = self.placement.label();
+        let result = if self.fetches { "fetch" } else { why };
         metrics::counter!("orbd_project_snapshot_placements_total", "result" => result)
             .increment(1);
-        if matches!(
+        if self.fetches {
+            tracing::info!(
+                %amp_orb_id,
+                snapshot = %self.snapshot,
+                why,
+                host = %self.host,
+                holders = %self.holders,
+                "the new orb's host fetches its project snapshot from the store"
+            );
+        } else if matches!(
             self.placement,
             SnapshotPlacement::Elsewhere
                 | SnapshotPlacement::PassedOver(_)

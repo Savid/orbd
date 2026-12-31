@@ -85,4 +85,7 @@ thread. Give an orb only secrets that all its tools may see.
   `userns-remap` does not work with it.
 - **Hosts:** each sees everything in the orbs that it runs. If an orb wakes on another host, that one
   gets its secrets. A pool is no security boundary, as each agent names its own.
+- **Hosts, about each other:** with a [store](store.md), new orbs start from project snapshots that other
+  hosts made. Whoever controls one of your hosts can put anything into the snapshots that it makes, and
+  so into later orbs of those projects on all hosts.
 - **The store:** it sees names and sizes, but no contents. It can lose data.

@@ -996,7 +996,7 @@ impl ComputeBackend for FleetBackend {
             b.snapshot_named(&self.inner.db, key.as_str()).await;
         }
         let st = self.inner.lock();
-        let fetchable = named.map(|(key, b)| b.fetchable(&st, key.as_str()));
+        let fetchable = named.map(|(key, b)| b.fetchable(&st, key.as_str(), runtime));
         let mut out = Vec::new();
         for (agent, slot) in &st.agents {
             if restrict.as_ref().is_some_and(|r| r != agent) {

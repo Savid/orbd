@@ -60,6 +60,10 @@ fn publish(c: &Cluster, orb: &str, snap: &[(&str, &str)]) {
 /// there too.
 fn published(store: &Store, mib: u64) -> Cluster {
     let c = asleep(store, &[A, B], mib);
+    for a in [A, B] {
+        // Where VMs have theirs: without it nothing is known to be unused.
+        std::fs::create_dir_all(state_dir(&c, a).join("orbs")).unwrap();
+    }
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
     publish(&c, "amp-1", &SNAP);
     c
@@ -114,6 +118,19 @@ fn a_snapshot_starts_orbs_on_another_host() {
     assert!(size() < one + MIB, "{one} and then {}", size());
     assert_eq!(families(&store).len(), 1);
 
+    // The first is replaced: it leaves the host ten minutes after its last use.
+    let of_second = snapshot_dir(&c, B, SNAP2);
+    for dir in [&there, &of_second] {
+        let _ = std::fs::File::create(dir.join("last_used")).unwrap();
+        for f in [dir.join("last_used"), dir.clone()] {
+            let t = std::time::SystemTime::now() - Duration::from_secs(660);
+            std::fs::File::open(f).unwrap().set_modified(t).unwrap();
+        }
+    }
+    assert_ok(&c.dispatch("delete", "amp-3", &[]), "delete");
+    wait_until(LONG, "the first to go", || !there.exists());
+    assert!(of_second.exists());
+
     // The same on the first host, which has what the new one is built on.
     c.start_agent(A, "");
     c.wait_connected(2);
@@ -130,28 +147,21 @@ fn a_snapshot_starts_orbs_on_another_host() {
     }
 }
 
-/// While the store is away orbs start from their image, at once, or soon if it goes away in the
-/// middle of a fetch. Later ones have the snapshot.
+/// While the store is away orbs start from their image, at once. Later ones have the snapshot.
 #[test]
 fn without_the_store_orbs_start_from_their_image() {
     let store = Store::new("");
     let mut c = published(&store, 8);
-    c.kill_agent(A);
-    c.kill_agent(B);
-    c.start_agent(B, "");
-    c.wait_connected(1);
+    only_b(&mut c);
     let s = store.fake.as_ref().unwrap();
-    for (n, hold) in [(2, None), (3, Some("/data/".to_owned()))] {
-        s.with(|s| (s.fail, s.hold) = (hold.is_none().then_some(503), hold));
-        let orb = format!("amp-{n}");
-        let t = Instant::now();
-        let job = c.dispatch("spawn", &orb, &[SNAP[0], TIME]);
-        assert_ok(&job, "spawn without the store");
-        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
-        assert!(!payload(&c, B, &orb).exists());
-        s.with(|s| (s.fail, s.hold) = (None, None));
-        store_open(&c);
-    }
+    s.with(|s| s.fail = Some(503));
+    let t = Instant::now();
+    let job = c.dispatch("spawn", "amp-2", &[SNAP[0], TIME]);
+    assert_ok(&job, "spawn without the store");
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(!payload(&c, B, "amp-2").exists());
+    s.with(|s| s.fail = None);
+    store_open(&c);
     wait_until(LONG, "the snapshot after all", || {
         c.dispatch("spawn", "amp-4", &SNAP);
         let there = payload(&c, B, "amp-4").exists();
@@ -160,23 +170,107 @@ fn without_the_store_orbs_start_from_their_image() {
     });
 }
 
+/// An orb does not wait for a fetch of which nothing more arrives, but the fetch goes on.
+#[test]
+fn a_fetch_that_stalls_holds_no_orb_up() {
+    let store = Store::new("");
+    let mut c = published(&store, 40);
+    only_b(&mut c);
+    let s = store.fake.as_ref().unwrap();
+    let pack = largest(s);
+    s.with(|s| s.hold = Some(pack));
+    let job = c.dispatch_bg("spawn", "amp-2", &[SNAP[0], TIME]);
+    wait_until(LONG, "the fetch to hang", || s.with(|s| s.held > 0));
+    let t = Instant::now();
+    assert_ok(&job.join().unwrap(), "spawn");
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    assert!(!payload(&c, B, "amp-2").exists());
+    let log = agent_log(&c, B);
+    let gave_up = log.lines().find(|l| l.contains("does not wait for its"));
+    let arrived = gave_up.unwrap().split(" mib=").nth(1).unwrap();
+    assert!(!arrived.starts_with("0 "), "some of it had: {arrived}");
+    s.with(|s| s.hold = None);
+    let there = snapshot_dir(&c, B, SNAP);
+    wait_until(LONG, "the snapshot after all", || there.exists());
+}
+
+/// The name of the largest object of any snapshot.
+fn largest(s: &S3) -> String {
+    s.with(|s| {
+        let all = s.objects.iter();
+        let all = all.filter(|(n, _)| n.starts_with("data/snap-"));
+        all.max_by_key(|(_, o)| o.len()).unwrap().0.clone()
+    })
+}
+
+/// A host that needs the room gives up what the store has too, but not for an orb the snapshot it
+/// starts from.
+#[test]
+fn snapshots_make_room() {
+    let store = Store::new("");
+    let mut c = published(&store, 24);
+    let was = std::fs::read(snapshot_dir(&c, A, SNAP).join("disk.raw")).unwrap();
+    c.kill_agent(B);
+    c.kill_agent(A);
+    // 15 GiB above its reserve.
+    let yaml = "runtime:\n  fake:\n    disk: { free_gib: 115, total_gib: 2000 }\n";
+    c.set_agent_yaml(A, yaml);
+    c.start_agent(A, "");
+    c.wait_connected(1);
+    std::thread::sleep(A_WHILE); // it has asked what the store has
+    let here = snapshot_dir(&c, A, SNAP);
+    assert_ok(&c.dispatch("spawn", "amp-2", &SNAP), "spawn");
+    assert!(here.exists(), "the orb started from it");
+    assert_eq!(fetched(&c, A), 0);
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "spawn without");
+    assert!(!here.exists());
+    assert_ok(&c.dispatch("spawn", "amp-4", &[SNAP[0], TIME]), "spawn");
+    assert_eq!(fetched(&c, A), 1);
+    assert!(std::fs::read(payload(&c, A, "amp-4")).unwrap() == was);
+}
+
+/// A host that cannot take the orb says so before it fetches anything.
+#[test]
+fn a_full_host_fetches_nothing() {
+    let store = Store::new("");
+    let mut c = published(&store, 8);
+    c.kill_agent(B);
+    only_b_with(&mut c, "agent::admit=return");
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.log.clear());
+    let job = c.dispatch("spawn", "amp-2", &[SNAP[0], SOON[0]]);
+    assert_ne!(job.code, 0, "{}", job.stderr);
+    assert!(job.stderr.contains("memory: injected"), "{}", job.stderr);
+    assert!(!s.with(|s| s.log.iter().any(|l| l.starts_with("GET data/snap-"))));
+}
+
+/// Without a store at the coordinator agents say nothing of it.
+#[test]
+fn no_store_is_no_trouble() {
+    let mut c = Cluster::new(&[A], 4);
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    make_disk(&payload(&c, A, "amp-1"), 1);
+    assert_ok(&c.dispatch("pause", "amp-1", &SNAP), "pause");
+    assert!(snapshot_dir(&c, A, SNAP).exists());
+    std::thread::sleep(A_WHILE);
+    let log = agent_log(&c, A);
+    let said = log.lines().find(|l| l.contains("orbd::agent::snapshots"));
+    assert!(said.is_none_or(|l| l.contains("DEBUG")), "{said:?}");
+}
+
 /// A damaged snapshot is not used, and is forgotten. The host that has it stores it anew.
 #[test]
 fn a_damaged_snapshot_is_stored_anew() {
     let store = Store::new("");
     let mut c = published(&store, 8);
     let s = store.fake.as_ref().unwrap();
-    let pack = s.with(|s| {
-        let packs = s.objects.iter_mut();
-        let (name, o) = packs
-            .filter(|(n, _)| n.starts_with("data/snap-"))
-            .max_by_key(|(_, o)| o.len())
-            .unwrap();
-        let mut b = o.to_vec();
+    let pack = largest(s);
+    s.with(|s| {
+        let mut b = s.objects[&pack].to_vec();
         let half = b.len() / 2;
         b[half] ^= 1;
-        *o = b.into();
-        name.clone()
+        s.objects.insert(pack.clone(), b.into());
     });
     only_b(&mut c);
     assert_ok(&c.dispatch("spawn", "amp-2", &SNAP), "spawn");
@@ -206,12 +300,8 @@ fn a_fetch_survives_its_agent() {
     c.wait_agent_crash(B, LONG);
     let s = store.fake.as_ref().unwrap();
     s.with(|s| s.hold = Some("/data/".into()));
-    let gets = || s.with(|s| s.log.iter().filter(|l| l.starts_with("GET data/")).count());
-    let before = gets();
     c.start_agent(B, "");
-    c.wait_connected(1);
-    std::thread::sleep(A_WHILE);
-    assert_eq!(gets(), before);
+    wait_until(LONG, "the fetch to hang", || s.with(|s| s.held > 0));
     c.kill_agent(B);
     s.with(|s| s.hold = None);
     c.start_agent(B, "");
@@ -275,6 +365,44 @@ fn unused_snapshots_leave_the_store() {
     }
     wait_until(LONG, "all of them to go", || families(&store).is_empty());
     assert!(!store.names("records/").is_empty(), "orbs stay");
+}
+
+/// One that was replaced goes from the store and stays away, though a host has it still, and also
+/// once what replaced it is gone too.
+#[test]
+fn replaced_snapshots_stay_away() {
+    let store = Store::new("");
+    let mut c = published(&store, 4);
+    let snaps = [SNAP, SNAP2, [("ORB_SNAPSHOT_ID", "snap-3")]];
+    for n in [1, 2] {
+        let orb = format!("amp-{}", n + 1);
+        assert_ok(&c.dispatch("spawn", &orb, &snaps[n - 1]), "spawn");
+        publish(&c, &orb, &snaps[n]);
+    }
+    assert_ok(&c.dispatch("spawn", "amp-4", &snaps[2]), "spawn");
+    let count = |c: &Cluster| {
+        let out = c.admin(&["status"]).stdout;
+        let n = out.split("project snapshots in the store: ").nth(1);
+        n.map(|n| n.split(',').next().unwrap().to_owned())
+    };
+    assert_eq!(count(&c).as_deref(), Some("3"));
+    restart(&mut c, &keep(3600, 1), 2);
+    wait_until(LONG, "two to go", || count(&c).as_deref() == Some("1"));
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.log.clear());
+    for a in [A, B] {
+        c.kill_agent(a);
+    }
+    restart(&mut c, &keep(3600, 1), 0);
+    for a in [A, B] {
+        c.start_agent(a, "");
+    }
+    c.wait_connected(2);
+    std::thread::sleep(A_WHILE);
+    let there = |snap| [A, B].iter().any(|a| snapshot_dir(&c, a, snap).exists());
+    assert!(there(snaps[0]) && there(snaps[1]));
+    assert_eq!(count(&c).as_deref(), Some("1"));
+    assert!(!s.with(|s| s.log.iter().any(|l| l.starts_with("PUT data/snap-"))));
 }
 
 /// Of two hosts with the same snapshot one stores it, and an agent that does not use the store

@@ -456,9 +456,10 @@ struct AgentArgs {
     /// The same for what it fetches from there.
     #[arg(long, env = "ORBD_STORE_DOWNLOAD_MBIT")]
     store_download_mbit: Option<std::num::NonZeroU64>,
-    /// Hours that a project snapshot stays on this host unused once the store has it. A new orb
-    /// that needs it after that fetches it again.
-    #[arg(long, env = "ORBD_SNAPSHOT_CACHE_HOURS", default_value_t = 24)]
+    /// Hours that a project snapshot stays on this host unused once the store has it. One that was
+    /// replaced goes after ten minutes, and any if the disk is short. A new orb that needs it
+    /// after that fetches it again.
+    #[arg(long, env = "ORBD_SNAPSHOT_CACHE_HOURS", default_value_t = 4)]
     snapshot_cache_hours: u64,
     /// The memory of orbs that went to sleep on other agents: `accept` or `refuse` it. Refused,
     /// such an orb can only boot here from its disk, without its programs.

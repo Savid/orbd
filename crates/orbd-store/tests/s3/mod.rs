@@ -36,6 +36,8 @@ pub struct State {
     pub slow_get: Duration,
     /// GETs of what has this in its name wait.
     pub hold: Option<String>,
+    /// How many do now.
+    pub held: usize,
     /// Listings leave it out.
     pub hide: Option<String>,
 }
@@ -135,9 +137,12 @@ async fn serve(c: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
             let s = state.lock().unwrap();
             method == "GET" && s.hold.as_ref().is_some_and(|h| target.contains(h.as_str()))
         };
+        let holds = held();
+        state.lock().unwrap().held += usize::from(holds);
         while began.elapsed() < slow() || held() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        state.lock().unwrap().held -= usize::from(holds);
         let (status, body) = {
             let mut s = state.lock().unwrap();
             answer(&mut s, &method, &target, &headers, body.into())

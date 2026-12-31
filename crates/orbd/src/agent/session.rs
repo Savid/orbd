@@ -156,6 +156,7 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
                         refused: String::new(),
                         disks: s.disks,
                         memory: s.memory,
+                        fetches_snapshots: c.project_snapshots,
                     },
                     Err(refused) => pb::StoreSupport {
                         refused,
@@ -175,6 +176,8 @@ pub(super) fn heartbeat(sh: &Shared) -> pb::AgentEvent {
     let (_, total) = sh.disk_stats();
     // Committed writes (held sleeps' checkpoints, restores) are not free to place on.
     let free = sh.disk_room();
+    // Snapshots that the store has too go as soon as an orb needs the room.
+    let cached = sh.disk_cached.load(std::sync::atomic::Ordering::Relaxed);
     // Held sleeps' memory is available only while their checkpoints fit on disk.
     let held = match free >= sh.disk_reserve {
         true => sh.memory_held(),
@@ -184,13 +187,14 @@ pub(super) fn heartbeat(sh: &Shared) -> pb::AgentEvent {
     ev(pb::agent_event::Event::Heartbeat(pb::Heartbeat {
         capacity: Some(sh.capacity.into()),
         reserved: Some(sh.reserved_total().into()),
-        disk_free_bytes: free,
+        disk_free_bytes: free.saturating_add(cached),
         draining: sh.draining.is_cancelled(),
         disk_total_bytes: total,
         // Held checkpoints are as good as allocated (see `disk_committed`).
         disk_allocated_bytes: sh
             .disk_allocated
             .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(cached)
             .saturating_add(sh.disk_committed()),
         disk_reserve_bytes: sh.disk_reserve,
         // Sleeps held in RAM give their memory up as soon as an orb needs it.

@@ -1004,10 +1004,18 @@ impl Run {
         })
     }
 
-    /// Writes sleeps held in RAM (oldest first) while the host lacks the memory this
-    /// orb needs, up to `busy_wait` for busy orbs' (None: until the deadline, for an orb
-    /// whose disk is on this host; see `hold::make_room`).
+    /// Deletes snapshots that the store has too if the host is short of disk, and
+    /// writes sleeps held in RAM (oldest first) while it lacks the memory this orb needs, up to
+    /// `busy_wait` for busy orbs' (None: until the deadline, for an orb whose disk is on this
+    /// host; see `hold::make_room`).
     async fn make_room(&self, busy_wait: Option<Duration>) -> Result<(), Flow> {
+        // A wake does not wait for more than it must have.
+        let disk = busy_wait.map_or(1, |_| super::gc::ROOM);
+        tokio::select! {
+            biased;
+            _ = self.ctx.cancel.cancelled() => return Err(Flow::Interrupted),
+            () = super::gc::make_room(&self.sh, disk) => {}
+        }
         let need = self.orb().spec.template.resources;
         let short = |freed: u64| {
             self.memory_short_freed(need.memory_bytes, freed).is_some()
@@ -1160,10 +1168,12 @@ impl Run {
                     ));
                 }
                 self.image_not_ready()?;
-                super::snapshots::have(&self.sh, &*self.rt, self.orb(), &self.ctx).await;
-                self.check()?;
+                let _wanted = super::snapshots::want(&self.sh, self.orb());
                 self.make_room(Some(super::hold::NEW_ORB_WAIT)).await?;
                 self.admit()?;
+                let gave_up =
+                    super::snapshots::have(&self.sh, &*self.rt, self.orb(), &self.ctx).await;
+                let missing = gave_up.unwrap_or("missing");
                 self.check()?;
                 if !planned_new {
                     self.progress.start = Some(StartPlan {
@@ -1219,12 +1229,12 @@ impl Run {
                             .await?;
                     } else if fell_back {
                         // Its disk exists: a later start does not come this way again.
-                        crate::runtime::vm::count_snapshot_fallback("missing");
+                        crate::runtime::vm::count_snapshot_fallback(missing);
                     }
                     return Err(e.into());
                 }
                 if fell_back {
-                    crate::runtime::vm::count_snapshot_fallback("missing");
+                    crate::runtime::vm::count_snapshot_fallback(missing);
                 }
                 crate::crash_point!("agent::spawn::after_start");
                 StartKind::NewDisk

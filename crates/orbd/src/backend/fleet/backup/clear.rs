@@ -36,9 +36,9 @@ const KEEP: Duration = Duration::from_secs(24 * 3600);
 /// How long the store keeps what says that an orb was deleted, before it is not needed.
 const KEEP_WORD: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Requests at a time.
-pub(super) const AT_ONCE: usize = 16;
+const AT_ONCE: usize = 16;
 /// How many objects go before the coordinator looks after the backups again.
-const IN_A_ROW: usize = 200;
+pub(super) const IN_A_ROW: usize = 200;
 
 /// How often, and [`KEEP`].
 fn times() -> (Duration, Duration) {
@@ -137,6 +137,15 @@ fn needs(c: &Connection, orb: OrbId) -> Result<Option<Needs>> {
 }
 
 impl Backups {
+    pub(super) async fn delete_all(&self, names: Vec<String>) -> Result<()> {
+        let each = names
+            .into_iter()
+            .map(|n| async move { self.remote.delete(&n).await });
+        let all = futures::stream::iter(each).buffer_unordered(AT_ONCE);
+        let all = all.try_collect::<Vec<()>>().await;
+        all.map(drop).context("clearing the store")
+    }
+
     /// Which of the objects `listed` of `orb` nothing needs, records first.
     async fn unneeded(
         &self,
@@ -314,14 +323,7 @@ impl Inner {
             let (records, data): (Vec<_>, Vec<_>) =
                 part.into_iter().partition(|n| n.starts_with("records/"));
             for names in [records, data] {
-                let each = names
-                    .into_iter()
-                    .map(|n| async move { b.remote.delete(&n).await });
-                futures::stream::iter(each)
-                    .buffer_unordered(AT_ONCE)
-                    .try_collect::<Vec<()>>()
-                    .await
-                    .context("clearing the store")?;
+                b.delete_all(names).await?;
             }
             crate::crash_point!("coordinator::clear::deleted");
             tracing::info!(%orb, objects = gone.len(), "deleted from the store what nothing needs any more");
@@ -362,7 +364,8 @@ impl Inner {
         if state.left.is_empty()
             && let Some((listed, at)) = state.snapshots.take()
         {
-            b.clear_snapshots(&self.db, &listed, at).await?;
+            let left = b.clear_snapshots(&self.db, listed, at).await?;
+            state.snapshots = (!left.is_empty()).then_some((left, at));
         }
         Ok(())
     }

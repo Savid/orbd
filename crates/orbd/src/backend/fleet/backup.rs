@@ -1809,7 +1809,11 @@ impl Backups {
     /// Without what only the caller can count.
     fn status(&self) -> pb::BackupStatus {
         let now = self.now();
+        let (snapshots, snapshot_bytes, snapshot_failed) = now.snapshots.status();
         pb::BackupStatus {
+            snapshots,
+            snapshot_bytes,
+            snapshot_failed,
             problem: now.unusable().unwrap_or_default(),
             unreadable: now.unreadable.clone(),
             stored_bytes: now.sizes.values().sum(),

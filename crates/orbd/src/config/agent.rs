@@ -649,7 +649,7 @@ impl AgentSection {
             store: StoreUse::default(),
             store_upload_mbit: None,
             store_download_mbit: None,
-            snapshot_cache: std::time::Duration::from_secs(24 * 3600),
+            snapshot_cache: std::time::Duration::from_secs(4 * 3600),
             foreign_memory: ForeignMemory::default(),
             vmm_jail: JailMode::On,
             vmm_jail_uid_base: DEFAULT_JAIL_UID_BASE,

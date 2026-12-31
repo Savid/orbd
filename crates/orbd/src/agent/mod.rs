@@ -98,6 +98,8 @@ pub(crate) struct Shared {
     pub backing_up: Mutex<HashMap<OrbId, backup::Running>>,
     /// Last measurement of the bytes allocated under the state directory.
     pub disk_allocated: AtomicU64,
+    /// The part of it that goes as soon as the room is needed: [`gc::cache_bytes`].
+    pub disk_cached: AtomicU64,
     /// The same measurement per orb directory.
     pub orb_disk: Mutex<Vec<pb::OrbDiskUsage>>,
     /// Orbs asleep on a checkpoint on disk whose wake would free it, as of the last
@@ -252,6 +254,22 @@ impl Shared {
     /// Free disk less what is committed ([`disk_committed`](Self::disk_committed)).
     pub(crate) fn disk_room(&self) -> u64 {
         self.disk_stats().0.saturating_sub(self.disk_committed())
+    }
+
+    /// What may still be written: above the reserve, and within the agent's disk limit.
+    pub(crate) fn room(&self) -> u64 {
+        let allocated = self.disk_allocated.load(Ordering::Relaxed);
+        let within = self.capacity.disk_bytes.saturating_sub(allocated);
+        let free = self.disk_room().saturating_sub(self.disk_reserve);
+        free.min(within)
+    }
+
+    /// `orb` holds its reservation, and will not use the memory for a while yet.
+    pub(crate) fn still_starting(&self, orb: OrbId) {
+        let mut recent = self.recent_admits.lock().unwrap_or_else(|e| e.into_inner());
+        for (at, _, _) in recent.iter_mut().filter(|(_, _, o)| *o == orb) {
+            *at = std::time::Instant::now();
+        }
     }
 
     /// Free and total bytes of the filesystem holding the state directory.
@@ -487,6 +505,9 @@ async fn measure_disk(sh: &Arc<Shared>) {
         .await
         .unwrap_or_default();
     sh.disk_allocated.store(used.total, Ordering::Relaxed);
+    gc::make_room(sh, gc::ROOM).await;
+    let cached = gc::cache_bytes(sh).await;
+    sh.disk_cached.store(cached, Ordering::Relaxed);
     // Asked after that: an orb is recorded before it has files.
     let recorded = sh.db.call(|c| db::recorded_orbs(c)).await.ok();
     let orbs = sh.config.agent.state_dir.join("orbs");
@@ -691,6 +712,7 @@ pub async fn run(
         save_rate: AtomicU64::new(0),
         backing_up: Mutex::default(),
         disk_allocated: AtomicU64::new(0),
+        disk_cached: AtomicU64::new(0),
         orb_disk: Mutex::default(),
         disk_wake_releases: Mutex::default(),
         disk_reserve,

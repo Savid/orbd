@@ -14,16 +14,22 @@
 //! from it (see [`SUPERSEDED_IDLE`]). Collection runs at startup, hourly and after every
 //! orb delete, under
 //! [`crate::runtime::vm::BASES`], so no disk is created from a base while it runs.
+//!
+//! What the store has too is but a cache here. It goes after `ORBD_SNAPSHOT_CACHE_HOURS`
+//! unused, or [`REPLACED_IDLE`] if there is a newer one, which is looked at every
+//! [`LOOK`], and at once when the host needs the room ([`make_room`]).
 
 use super::{Shared, db};
-use crate::runtime::vm::{self, BASES, OrbSize};
+use crate::model::GIB;
+use crate::runtime::vm::{self, BASES, OrbSize, reflink};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long an unused base is kept: Amp names a project snapshot for at most 72 hours.
-pub const IDLE: Duration = Duration::from_secs(72 * 3600);
+const IDLE: Duration = Duration::from_secs(72 * 3600);
 /// How long a prepared image no reference resolves to any more (its tag moved on to a
 /// newer digest) is kept once unused: spawns of the tag now get the newer one.
 pub const STALE_IMAGE_IDLE: Duration = Duration::from_secs(6 * 3600);
@@ -31,7 +37,10 @@ pub const STALE_IMAGE_IDLE: Duration = Duration::from_secs(6 * 3600);
 /// published from it (see [`doomed_projects`]). Amp may still name the old one (it keeps
 /// one per member on some repositories, which nothing here can tell); an orb it names
 /// it for after it went starts from its image.
-pub const SUPERSEDED_IDLE: Duration = Duration::from_secs(12 * 3600);
+const SUPERSEDED_IDLE: Duration = Duration::from_secs(12 * 3600);
+/// The same for one that the store has, with a newer one of its family: no longer than a spawn
+/// under way may name it.
+const REPLACED_IDLE: Duration = Duration::from_secs(600);
 /// How long an unused project snapshot is kept once its lineage is none of those the
 /// images here resolve to ([`vm::initial_source`] passes it over for each of them). A
 /// publication counts as a use, so the hour also keeps one from going before the pause
@@ -43,17 +52,52 @@ pub const DEAD_IDLE: Duration = Duration::from_secs(3600);
 /// to notice and roll back, against the 72 hours they would otherwise wait.
 pub const LINEAGE_SETTLE: Duration = Duration::from_secs(12 * 3600);
 const EVERY: Duration = Duration::from_secs(3600);
+/// How often in between, for what the store has too.
+const LOOK: Duration = Duration::from_secs(120);
+/// What stays free above the agent's reserve, for as long as deleting snapshots that the store
+/// has too can see to it.
+pub(super) const ROOM: u64 = 20 * GIB;
 
-/// Collects now, then hourly and whenever an orb was deleted, until shutdown.
+/// Collects now, then hourly, whenever an orb was deleted, and as soon as a snapshot that the
+/// store has too is due, until shutdown.
 pub(super) async fn run_loop(sh: Arc<Shared>) {
     loop {
         collect(&sh).await;
-        tokio::select! {
-            _ = sh.shutdown.cancelled() => break,
-            _ = tokio::time::sleep(EVERY) => {}
-            _ = sh.orb_deleted.notified() => {}
+        let next = tokio::time::Instant::now() + EVERY;
+        loop {
+            tokio::select! {
+                _ = sh.shutdown.cancelled() => return,
+                _ = tokio::time::sleep_until(next) => break,
+                _ = sh.orb_deleted.notified() => break,
+                _ = tokio::time::sleep(LOOK) => {}
+                _ = sh.snapshots.asked.notified() => {}
+            }
+            if is_due(&sh) {
+                break;
+            }
         }
     }
+}
+
+/// How long one that the store has stays unused.
+fn stays(replaced: bool, cache: Duration) -> Duration {
+    match replaced {
+        true => REPLACED_IDLE.min(cache),
+        false => cache,
+    }
+}
+
+/// Whether one that the store has was unused for long enough.
+fn is_due(sh: &Shared) -> bool {
+    let projects = sh.config.agent.state_dir.join("projects");
+    let wanted = sh.snapshots.wanted();
+    sh.snapshots.stored().iter().any(|(key, replaced)| {
+        let used = vm::last_used(&projects.join(key)).ok();
+        let unused = used.and_then(|t| t.elapsed().ok()).unwrap_or_default();
+        unused >= stays(*replaced, sh.config.agent.snapshot_cache)
+            && !wanted.contains(&format!("projects/{key}"))
+            && used.is_some()
+    })
 }
 
 async fn collect(sh: &Arc<Shared>) {
@@ -76,8 +120,10 @@ async fn collect(sh: &Arc<Shared>) {
     let found = {
         let (state, images) = (state.clone(), sh.images.clone());
         let stored = (sh.snapshots.stored(), sh.config.agent.snapshot_cache);
+        let wanted = sh.snapshots.wanted();
         tokio::task::spawn_blocking(move || {
-            let in_use = orb_bases(&state)?;
+            let mut in_use = orb_bases(&state)?;
+            in_use.extend(wanted);
             let lineages = images
                 .as_ref()
                 .and_then(|s| s.current_lineages(IDLE, LINEAGE_SETTLE));
@@ -115,6 +161,50 @@ async fn collect(sh: &Arc<Shared>) {
             return;
         }
     };
+    let projects = take_away(sh, doomed).await;
+    drop(bases);
+
+    let mut trashed: Vec<_> = projects
+        .iter()
+        .map(|p| p.trashed.clone())
+        .chain(images.iter().map(|(_, t)| t.clone()))
+        .collect();
+    if let Some(store) = sh.images.clone() {
+        trashed.extend(
+            tokio::task::spawn_blocking(move || store.collect_blobs(IDLE))
+                .await
+                .unwrap_or_default(),
+        );
+    }
+    remove(trashed).await;
+    let projects_for = |why: Why| {
+        projects
+            .iter()
+            .filter(|p| p.why == why)
+            .map(|p| p.key.clone())
+            .collect::<Vec<_>>()
+    };
+    if !projects.is_empty() || !images.is_empty() {
+        tracing::info!(
+            projects = ?projects_for(Why::Idle),
+            stored_projects = ?projects_for(Why::Stored),
+            superseded_projects = ?projects_for(Why::Superseded),
+            dead_lineage_projects = ?projects_for(Why::DeadLineage),
+            images = ?images.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+            "deleted project snapshots and images no orb is built on: unused for {}h ({}h if the \
+             store has it), superseded and unused for {}h ({} min), or of a lineage no image here \
+             has and unused for {}h",
+            IDLE.as_secs() / 3600,
+            sh.config.agent.snapshot_cache.as_secs() / 3600,
+            SUPERSEDED_IDLE.as_secs() / 3600,
+            REPLACED_IDLE.as_secs() / 60,
+            DEAD_IDLE.as_secs() / 3600,
+        );
+    }
+}
+
+/// Forgets `doomed` and moves them into the trash. The caller holds [`BASES`].
+async fn take_away(sh: &Shared, doomed: Vec<Doomed>) -> Vec<Trashed> {
     // Forgotten first, so the agent never records (or tells the coordinator it holds) a
     // snapshot that is gone; one forgotten but not moved (a crash between) is still
     // collected later.
@@ -131,63 +221,134 @@ async fn collect(sh: &Arc<Shared>) {
         }
     }
     sh.snapshots_deleted(forgotten.iter().map(|d| d.key.clone()));
-    let projects = {
-        let state = state.clone();
-        tokio::task::spawn_blocking(move || trash_projects(&state, forgotten))
-            .await
-            .unwrap_or_default()
-    };
-    drop(bases);
-
-    let mut trashed: Vec<_> = projects
-        .iter()
-        .map(|p| p.trashed.clone())
-        .chain(images.iter().map(|(_, t)| t.clone()))
-        .collect();
-    if let Some(store) = sh.images.clone() {
-        trashed.extend(
-            tokio::task::spawn_blocking(move || store.collect_blobs(IDLE))
-                .await
-                .unwrap_or_default(),
-        );
+    let state = sh.config.agent.state_dir.clone();
+    let gone = tokio::task::spawn_blocking(move || trash_projects(&state, forgotten))
+        .await
+        .unwrap_or_default();
+    for t in &gone {
+        metrics::counter!("orbd_project_snapshots_deleted_total", "reason" => t.why.label())
+            .increment(1);
     }
+    gone
+}
+
+async fn remove(trashed: Vec<PathBuf>) {
     let removed = tokio::task::spawn_blocking(move || {
         for t in &trashed {
             if let Err(e) = vm::fsutil::remove(t) {
                 tracing::warn!(path = %t.display(), error = %e, "deleting from the trash");
             }
         }
-    })
-    .await;
-    if let Err(e) = removed {
+    });
+    if let Err(e) = removed.await {
         tracing::warn!("garbage collection failed: {e}");
     }
-    let projects_for = |why: Why| {
-        projects
-            .iter()
-            .filter(|p| p.why == why)
-            .map(|p| p.key.clone())
-            .collect::<Vec<_>>()
-    };
-    for why in [Why::Idle, Why::Stored, Why::Superseded, Why::DeadLineage] {
-        metrics::counter!("orbd_project_snapshots_deleted_total", "reason" => why.label())
-            .increment(projects.iter().filter(|p| p.why == why).count() as u64);
+}
+
+/// A project snapshot that may go whenever its room is needed.
+#[derive(Debug)]
+struct Cached {
+    key: String,
+    path: PathBuf,
+    used: SystemTime,
+    bytes: u64,
+}
+
+/// Those that the store has too, which no orb is built on or about to start from, the least
+/// recently used first.
+fn cached(
+    state: &Path,
+    stored: &HashMap<String, bool>,
+    wanted: HashSet<String>,
+) -> Result<Vec<Cached>, String> {
+    let mut in_use = wanted;
+    in_use.extend(orb_bases(state)?);
+    let free = stored
+        .keys()
+        .filter(|k| !in_use.contains(&format!("projects/{k}")));
+    let mut all: Vec<_> = free
+        .filter_map(|key| {
+            let path = state.join("projects").join(key);
+            Some(Cached {
+                used: vm::last_used(&path).ok()?,
+                bytes: super::measure(&path).total,
+                key: key.clone(),
+                path,
+            })
+        })
+        .collect();
+    all.sort_by_key(|c| c.used);
+    Ok(all)
+}
+
+/// The first of `all` that free `short` bytes, or all of them.
+fn enough(all: Vec<Cached>, short: u64) -> Vec<Cached> {
+    let mut freed = 0;
+    let mut out = Vec::new();
+    for c in all {
+        if freed >= short {
+            break;
+        }
+        freed += c.bytes;
+        out.push(c);
     }
-    if !projects.is_empty() || !images.is_empty() {
-        tracing::info!(
-            projects = ?projects_for(Why::Idle),
-            stored_projects = ?projects_for(Why::Stored),
-            superseded_projects = ?projects_for(Why::Superseded),
-            dead_lineage_projects = ?projects_for(Why::DeadLineage),
-            images = ?images.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
-            "deleted project snapshots and images no orb is built on: unused for {}h, \
-             in the store and unused for {}h, superseded and unused for {}h, or of a lineage no image here has and unused \
-             for {}h",
-            IDLE.as_secs() / 3600,
-            sh.config.agent.snapshot_cache.as_secs() / 3600,
-            SUPERSEDED_IDLE.as_secs() / 3600,
-            DEAD_IDLE.as_secs() / 3600,
-        );
+    out
+}
+
+async fn cached_here(sh: &Shared) -> Vec<Cached> {
+    let state = sh.config.agent.state_dir.clone();
+    let (stored, wanted) = (sh.snapshots.stored(), sh.snapshots.wanted());
+    if stored.is_empty() {
+        return Vec::new();
+    }
+    match tokio::task::spawn_blocking(move || cached(&state, &stored, wanted)).await {
+        Ok(Ok(all)) => all,
+        Ok(Err(e)) => {
+            tracing::warn!("no project snapshot makes room: {e}");
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The room that [`make_room`] could make. None is promised where deleting a snapshot may free
+/// little, as orbs share its blocks.
+pub(super) async fn cache_bytes(sh: &Shared) -> u64 {
+    match reflink::expected() {
+        true => 0,
+        false => cached_here(sh).await.iter().map(|c| c.bytes).sum(),
+    }
+}
+
+/// Deletes project snapshots that the store has too, the least recently used first, until `want`
+/// bytes are free above the agent's reserve or there are no more.
+pub(super) async fn make_room(sh: &Shared, want: u64) {
+    if sh.room() >= want {
+        return;
+    }
+    let _one = sh.snapshots.making_room.lock().await;
+    while sh.room() < want && !cached_here(sh).await.is_empty() {
+        // No disk is made from one meanwhile.
+        let bases = BASES.write().await;
+        let short = want.saturating_sub(sh.room());
+        let doomed = enough(cached_here(sh).await, short);
+        let freed: u64 = doomed.iter().map(|c| c.bytes).sum();
+        let doomed = doomed.into_iter().map(|c| Doomed {
+            key: c.key,
+            path: c.path,
+            why: Why::Room,
+        });
+        let gone = take_away(sh, doomed.collect()).await;
+        drop(bases);
+        if gone.is_empty() {
+            return;
+        }
+        tracing::info!(projects = ?gone.iter().map(|t| &t.key).collect::<Vec<_>>(),
+            "deleted project snapshots that the store has too: the host needs the room");
+        remove(gone.into_iter().map(|t| t.trashed).collect()).await;
+        for n in [&sh.disk_allocated, &sh.disk_cached] {
+            n.fetch_sub(freed.min(n.load(Relaxed)), Relaxed);
+        }
     }
 }
 
@@ -226,8 +387,10 @@ enum Why {
     Idle,
     /// In the store, and unused for `ORBD_SNAPSHOT_CACHE_HOURS`.
     Stored,
-    /// Superseded and unused for [`SUPERSEDED_IDLE`].
+    /// Superseded and unused for [`SUPERSEDED_IDLE`], or [`REPLACED_IDLE`].
     Superseded,
+    /// In the store, and the host needed the room.
+    Room,
     /// Of a lineage no image here has, and unused for [`DEAD_IDLE`].
     DeadLineage,
 }
@@ -238,6 +401,7 @@ impl Why {
             Why::Idle => "idle",
             Why::Stored => "stored",
             Why::Superseded => "superseded",
+            Why::Room => "room",
             Why::DeadLineage => "dead_lineage",
         }
     }
@@ -298,8 +462,9 @@ pub(super) fn read_meta(dir: &Path) -> std::io::Result<Meta> {
 }
 
 /// The project snapshots to delete, none of them in `in_use`:
-/// - unused for [`IDLE`], or if it is among `stored`, which can be fetched again, for as long as
-///   is said there;
+/// - unused for [`IDLE`];
+/// - among `stored`, which can be fetched again and may be replaced, and unused for as long as
+///   [`stays`] says;
 /// - dead: with `lineages` (see [`crate::image::ImageStore::current_lineages`]) known,
 ///   of none of them (or of no recorded lineage), and unused for [`DEAD_IDLE`];
 /// - superseded and unused for [`SUPERSEDED_IDLE`]. P is superseded by C when C was
@@ -309,7 +474,7 @@ pub(super) fn read_meta(dir: &Path) -> std::io::Result<Meta> {
 fn doomed_projects(
     state: &Path,
     in_use: &HashSet<String>,
-    stored: &(HashSet<String>, Duration),
+    stored: &(HashMap<String, bool>, Duration),
     lineages: Option<&HashSet<String>>,
     recorded: &HashSet<String>,
     now: SystemTime,
@@ -363,10 +528,13 @@ fn doomed_projects(
         if in_use.contains(&format!("projects/{}", s.key)) {
             continue;
         }
+        let replaced = stored.0.get(&s.key).copied();
         if unused(s) >= IDLE {
             doomed.insert(&s.key, Why::Idle);
-        } else if stored.0.contains(&s.key) && unused(s) >= stored.1 {
-            doomed.insert(&s.key, Why::Stored);
+        } else if let Some(r) = replaced
+            && unused(s) >= stays(r, stored.1)
+        {
+            doomed.insert(&s.key, if r { Why::Superseded } else { Why::Stored });
         } else if s.dead && unused(s) >= DEAD_IDLE {
             doomed.insert(&s.key, Why::DeadLineage);
         }
@@ -498,7 +666,12 @@ mod tests {
         let mut d: Vec<_> = doomed_projects(
             state,
             &in_use,
-            &(HashSet::from(["p-stored".to_owned()]), 24 * HOUR),
+            &(
+                [("p-stored", false), ("p-replaced", true)]
+                    .map(|(k, r)| (k.to_owned(), r))
+                    .into(),
+                4 * HOUR,
+            ),
             lineages.as_ref(),
             &recorded,
             SystemTime::now(),
@@ -610,8 +783,9 @@ mod tests {
         snapshot(state, "idle", none.clone(), 96 * HOUR, None);
         snapshot(state, "fresh", none.clone(), HOUR, None);
         // One can be fetched again.
-        snapshot(state, "p-stored", none.clone(), 30 * HOUR, None);
+        snapshot(state, "p-stored", none.clone(), 5 * HOUR, None);
         snapshot(state, "p-only-here", none.clone(), 30 * HOUR, None);
+        snapshot(state, "p-replaced", none.clone(), HOUR / 4, None);
         snapshot(state, "used-lately", none, 96 * HOUR, Some(HOUR));
 
         assert_eq!(
@@ -620,8 +794,15 @@ mod tests {
         );
         assert_eq!(
             doomed(state, None, &[]),
-            of(&[("idle", Why::Idle), ("p-stored", Why::Stored)])
+            of(&[
+                ("idle", Why::Idle),
+                ("p-replaced", Why::Superseded),
+                ("p-stored", Why::Stored)
+            ])
         );
+        vm::mark_used(&state.join("projects/p-replaced"));
+        vm::mark_used(&state.join("projects/p-stored"));
+        assert_eq!(doomed(state, None, &[]), of(&[("idle", Why::Idle)]));
 
         let broken = state.join("orbs/01a17b00-0000-7000-8000-000000000009");
         std::fs::create_dir_all(&broken).unwrap();
@@ -631,6 +812,37 @@ mod tests {
         );
         std::fs::write(broken.join("vm.json"), b"{").unwrap();
         assert!(orb_bases(state).is_err(), "an unreadable vm.json");
+    }
+
+    /// What makes room is in the store, and no orb is built on it or about to start from it. The
+    /// least recently used goes first, and no more than it takes.
+    #[test]
+    fn the_least_recently_used_make_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        orb(state, 0, qemu_recipe(state, "projects/built-on"));
+        let none = serde_json::json!({});
+        let ages = [("built-on", 9), ("b", 3), ("a", 5), ("wanted", 8), ("c", 1)];
+        for (key, hours) in ages.into_iter().chain([("only-here", 9)]) {
+            snapshot(state, key, none.clone(), hours * HOUR, None);
+        }
+        let stored = ages.map(|(k, _)| (k.to_owned(), false)).into();
+        let wanted = HashSet::from(["projects/wanted".to_owned()]);
+        let mut all = cached(state, &stored, wanted).unwrap();
+        assert!(all.iter().all(|c| c.bytes > 0));
+        all.iter_mut().for_each(|c| c.bytes = 10);
+        let keys = |all: Vec<Cached>| all.into_iter().map(|c| c.key).collect::<Vec<_>>();
+        let again = || {
+            all.iter().map(|c| Cached {
+                key: c.key.clone(),
+                path: c.path.clone(),
+                ..*c
+            })
+        };
+        assert_eq!(keys(enough(again().collect(), 0)), [""; 0]);
+        assert_eq!(keys(enough(again().collect(), 10)), ["a"]);
+        assert_eq!(keys(enough(again().collect(), 11)), ["a", "b"]);
+        assert_eq!(keys(enough(again().collect(), 99)), ["a", "b", "c"]);
     }
 
     /// With the current lineages known, a snapshot of none of them (or of no recorded

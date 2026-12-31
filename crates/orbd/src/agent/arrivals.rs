@@ -146,6 +146,7 @@ pub(super) async fn would_take(
             ),
         );
     }
+    super::gc::make_room(sh, bytes.saturating_add(spare)).await;
     let room = sh.disk_room().saturating_sub(sh.disk_reserve);
     if room < bytes.saturating_add(spare) {
         return refuse(
