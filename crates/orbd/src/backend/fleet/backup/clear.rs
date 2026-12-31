@@ -10,22 +10,26 @@
 //!
 //! * Once an hour the store is listed and compared with the rows here, orb by orb. Only what no
 //!   listing of a whole day ([`KEEP`]) showed to be needed is deleted.
-//! * Memory that a later whole backup replaced goes after an hour ([`SOON`]): nothing here names it
-//!   any more, and it is most of what piles up. Not the memory of the last one, though the orb woke
-//!   since: if its host is lost, the orb goes on from there.
+//! * Memory is of no use from when the orb woke. Once a later whole backup replaced it, an hour of
+//!   that is enough ([`SOON`]), also if it had passed by then: nothing here names it any more, and
+//!   it is most of what piles up. Not the memory of the last one, though the orb woke since: if its
+//!   host is lost, the orb goes on from there.
 //! * Only time between listings counts, by the clock of the process that made them: never the time
 //!   of day, nor what passed while no coordinator ran. The next process goes on from what the last
-//!   one had ([`TABLE`]), if this database and the store are as that left them. The day begins anew
-//!   if another coordinator, or an orbd that knows nothing of this, had the store in between; if
-//!   either has a record that the other lacks, as when an old copy of one is back; if the last
-//!   process ended while it was comparing; and if the store was closed here and is opened again.
+//!   one had ([`TABLE`]), if this database and the store fit together as that left them. The day
+//!   begins anew if another coordinator, or an orbd that knows nothing of this, had the store in
+//!   between; if either has a record that the other lacks, as when an old copy of one is back; if
+//!   the last process ended before it had compared all of its last listing, or failed to; and if
+//!   the store was closed here and is opened again. Copies of both from one moment are what they
+//!   were then, and so is the time that had passed.
 //! * With any doubt about an orb ([`super::doubt`]) nothing of it is touched, and its day begins
 //!   anew. Nor is anything of one that a host is just storing, fetching or checking.
 //! * A record that a listing lacks is read, and written again if it is lost. One that is not known
 //!   here is read in, and until then the orb may need anything.
 //! * Nor does anything go before an operator said that all hosts are back (`confirm-hosts`): the
 //!   database that has the memory's keys may be lost only for now.
-//! * Records go before what they name, and memory's key before the memory.
+//! * Records go before what they name, and memory's key before the memory. What is left of memory
+//!   without a key is of no use to anybody: it has no other day to wait for ([`GOING`]).
 //! * It never holds up a sleep or a wake: a failure is told and tried again an hour later.
 
 use super::super::Inner;
@@ -55,6 +59,9 @@ pub(super) const IN_A_ROW: usize = 200;
 /// database without it only begins the day anew.
 pub(crate) const TABLE: &str = "CREATE TABLE IF NOT EXISTS unneeded (
     name TEXT PRIMARY KEY, claim TEXT NOT NULL, for_ms INTEGER NOT NULL);";
+
+/// The `backup` of memory whose key is gone, until all of it is: no record has this name.
+const GOING: &str = "";
 
 /// How often, [`KEEP`] and [`SOON`].
 fn times() -> (Duration, Duration, Duration) {
@@ -152,7 +159,8 @@ struct Needs {
     place: Option<String>,
     /// The orb sleeps with the memory of this record.
     memory: Option<String>,
-    /// The tasks that stored memory for whole backups before the last one.
+    /// The tasks that stored memory for whole backups before the last one, or whose memory has lost
+    /// its key.
     replaced: HashSet<String>,
     /// When it was deleted, by the store.
     deleted_ms: Option<u64>,
@@ -215,9 +223,11 @@ fn needs(c: &Connection, orb: OrbId) -> Result<Option<Needs>> {
     let mut replaced = HashSet::new();
     for of in of {
         let (task, backup): (String, String) = of?;
-        if deleted_ms.is_none()
-            && !rows.iter().any(|r| r.name == backup)
-            && super::seq_of(&backup).is_some_and(|s| last.is_some_and(|last| s < last))
+        let before = |s| last.is_some_and(|last| s < last);
+        if backup == GOING
+            || deleted_ms.is_none()
+                && !rows.iter().any(|r| r.name == backup)
+                && super::seq_of(&backup).is_some_and(before)
         {
             replaced.insert(task);
         }
@@ -388,6 +398,15 @@ impl Inner {
             state.snapshots = Some((snapshots, began));
             let there: HashSet<&String> = state.left.values().flatten().collect();
             state.since.retain(|n, _| there.contains(n));
+            let task = |(orb, names): (&OrbId, &Vec<String>)| {
+                let scope = format!("orb-{orb}");
+                let tasks = names
+                    .iter()
+                    .filter_map(|n| Some(object(n, &scope)?.0.to_owned()));
+                tasks.collect::<Vec<_>>()
+            };
+            let tasks: HashSet<String> = state.left.iter().flat_map(task).collect();
+            self.db.call(move |c| gone(c, &tasks)).await?;
             state.unsaved = true;
             crate::crash_point!("coordinator::clear::listed");
         }
@@ -474,7 +493,10 @@ impl Inner {
         if state.left.is_empty() && state.unsaved {
             state.unsaved = false;
             state.before.clear();
-            self.save_unneeded(b, state, at).await?;
+            if let Err(e) = self.save_unneeded(b, state, at).await {
+                // Then the day begins anew after a restart: no reason to clear nothing at all.
+                tracing::warn!(error = %format!("{e:#}"), "what nothing in the store needs cannot be written down");
+            }
         }
         if state.left.is_empty()
             && let Some((listed, at)) = state.snapshots.take()
@@ -514,7 +536,8 @@ impl Inner {
 }
 
 /// The keys of the memory of `orb` that is among `names`, and of what never was all there: no
-/// backup of it is under way. False if there is a doubt about it by now.
+/// backup of it is under way. False if there is a doubt about it by now. More of that memory may be
+/// left in the store than `names`, also if this fails or ends: what it is stays known.
 fn forget(c: &mut Connection, orb: OrbId, names: &[String]) -> Result<bool> {
     let (id, scope) = (orb.to_string(), format!("orb-{orb}"));
     let tx = c.transaction()?;
@@ -523,10 +546,27 @@ fn forget(c: &mut Connection, orb: OrbId, names: &[String]) -> Result<bool> {
     }
     let tasks = names.iter().filter_map(|n| object(n, &scope));
     for task in tasks.map(|(t, _)| t).collect::<HashSet<_>>() {
-        tx.execute("DELETE FROM memories WHERE task = ?1", [task])?;
+        let sql = "UPDATE memories SET backup = ?2, sealed = x'' WHERE task = ?1";
+        tx.execute(sql, [task, GOING])?;
     }
     let half = "DELETE FROM memories WHERE orb_id = ?1 AND backup IS NULL";
     tx.execute(half, [id])?;
     tx.commit()?;
     Ok(true)
+}
+
+/// Memory without a key of which the store has nothing any more: `there` are all tasks that it has
+/// something of.
+fn gone(c: &mut Connection, there: &HashSet<String>) -> Result<()> {
+    let tx = c.transaction()?;
+    let tasks = {
+        let mut st = tx.prepare("SELECT task FROM memories WHERE backup = ?1")?;
+        let tasks = st.query_map([GOING], |r| r.get::<_, String>(0))?;
+        tasks.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for task in tasks.iter().filter(|t| !there.contains(*t)) {
+        tx.execute("DELETE FROM memories WHERE task = ?1", [task])?;
+    }
+    tx.commit()?;
+    Ok(())
 }

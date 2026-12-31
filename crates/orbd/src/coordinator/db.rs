@@ -243,7 +243,7 @@ CREATE TABLE bad_objects (name TEXT PRIMARY KEY, found_ms INTEGER NOT NULL);
 -- What this database calls itself in the backup store.
 CREATE TABLE backup_owner (id TEXT NOT NULL);
 -- The memory of orbs asleep in the store, with its key: nowhere else. `backup`: the row in
--- `backups` it belongs to, once it is there.
+-- `backups` it belongs to, once it is there; '' without its key, while the store deletes it.
 CREATE TABLE memories (
     task TEXT PRIMARY KEY,
     orb_id TEXT NOT NULL,

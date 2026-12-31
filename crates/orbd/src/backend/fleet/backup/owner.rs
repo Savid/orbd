@@ -124,7 +124,7 @@ impl Backups {
         // Another may have done the same.
         let all = self.owners().await?;
         let last = all.last().context("the store does not list what it has")?;
-        let before = all.iter().rev().find(|o| o.name != name);
+        let before = all.iter().rev().find(|o| o.name != name && mine.is_none());
         let claim = Claim {
             number,
             seen: Instant::now(),
