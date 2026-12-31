@@ -335,6 +335,11 @@ pub trait Runtime: Send + Sync {
         self.capabilities().project_snapshots
     }
 
+    /// Whether an orb's disk needs the project snapshot it started from for as long as it lives.
+    fn builds_on_snapshots(&self) -> bool {
+        false
+    }
+
     /// Judges the header of what is fetched for `orb`, before any of its data is
     /// written. It comes from another host: nothing in it is trusted.
     fn check_import(

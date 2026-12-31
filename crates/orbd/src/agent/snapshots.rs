@@ -21,7 +21,7 @@ use orbd_store::{Bad, Cancel, Cancelled};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -47,6 +47,8 @@ pub(crate) struct Snapshots {
     /// Those here that the store has, as the coordinator said last, and whether there is a newer
     /// one of the family.
     stored: Mutex<HashMap<String, bool>>,
+    /// It could not be asked since.
+    unsure: AtomicBool,
     fetches: Mutex<HashMap<String, Arc<Arrival>>>,
     /// The one that each new orb is about to start from.
     wanted: Mutex<HashMap<OrbId, String>>,
@@ -82,7 +84,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Snapshots {
+    /// None while the coordinator cannot be asked.
     pub(super) fn stored(&self) -> HashMap<String, bool> {
+        match self.unsure.load(Relaxed) {
+            true => HashMap::new(),
+            false => self.last_stored(),
+        }
+    }
+
+    /// The same as it was when the coordinator last answered.
+    pub(super) fn last_stored(&self) -> HashMap<String, bool> {
         lock(&self.stored).clone()
     }
 
@@ -362,7 +373,7 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
             Ok(false) => {}
             // The coordinator is away, too old, or has no store: that is said elsewhere.
             Err(e) => {
-                lock(&sh.snapshots.stored).clear();
+                sh.snapshots.unsure.store(true, Relaxed);
                 gc::count_cache(&sh).await;
                 tracing::debug!(error = %format!("{e:#}"), "offering project snapshots to the store");
             }
@@ -399,6 +410,7 @@ async fn offer_all(sh: &Arc<Shared>) -> Result<bool> {
             new.push((m.created, key));
         }
     }
+    sh.snapshots.unsure.store(false, Relaxed);
     gc::count_cache(sh).await;
     sh.snapshots.asked.notify_one();
     // Parents first: what builds on them shares what they have.

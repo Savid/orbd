@@ -240,6 +240,11 @@ fn injected(arg: Option<String>) -> String {
 
 #[async_trait]
 impl Runtime for FakeRuntime {
+    fn builds_on_snapshots(&self) -> bool {
+        fail::fail_point!("fake::builds_on_snapshots", |_| true);
+        false
+    }
+
     /// Like QEMU's unless configured like Firecracker's (`restore_keeps_checkpoint`).
     fn restore_frees_checkpoint(&self) -> bool {
         !self.restore_keeps_checkpoint
