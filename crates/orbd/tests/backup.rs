@@ -977,6 +977,34 @@ fn a_deleted_orb_is_cleared() {
     refused(&restore(&n, &["--deleted"]), gone);
 }
 
+/// While an orb is restored, the store does not show it whole. That is over soon, and no reason to
+/// keep a host's copy for long, or to warn of it.
+#[test]
+fn what_was_found_during_a_restore_does_not_count() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    stored_on(&c, A);
+    // One look at it ends while the store is told of the restore, and another begins between that
+    // and when the database knows.
+    let slow = "coordinator::backup::prove=1*sleep(4000);coordinator::backup::said=1*sleep(3000)";
+    restart(&mut c, slow, 1);
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    wait_until(LONG, "that it is deleted, in the store", || {
+        store.deleted(&c)
+    });
+    std::thread::sleep(A_WHILE);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.slow_put = Duration::from_secs(5));
+    let r = c.admin(&["orb", "restore", "amp-1", "--deleted"]);
+    s.with(|s| s.slow_put = Duration::ZERO);
+    assert_ok(&r, "restore");
+    std::thread::sleep(A_WHILE);
+    let (status, log) = (c.admin(&["status"]).stdout, c_log(&c));
+    assert!(!status.contains("stay on their hosts"), "{status}\n{log}");
+    let told = |l: &str| l.contains("a copy of an orb stays") && l.contains("is being told");
+    assert!(!log.lines().any(told), "{log}");
+}
+
 /// What is not known here may need anything: nothing of the orb goes then. Nor does anything where
 /// the store does not allow it, which the status says.
 #[test]
@@ -1549,6 +1577,234 @@ fn damage_in_the_store() {
     lose(&mut c, A);
     assert_ok(&move_to_b(&c, &[]), "fetch it");
     has_it(&c, B, &was);
+}
+
+/// Nobody can read any more what the coordinator's database has of the last whole record of amp-1.
+/// Returns the record's name.
+fn spoil_row(c: &Cluster) -> String {
+    let id = info_of(c, "amp-1")["orb_id"].as_str().unwrap().to_owned();
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    db.busy_timeout(LONG).unwrap();
+    let sql = "UPDATE backups SET sealed = x'00' WHERE orb_id = ?1 AND complete RETURNING name";
+    db.query_row(sql, [id], |r| r.get(0)).unwrap()
+}
+fn spoil_object(store: &Store, name: &str) {
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.objects.insert(name.into(), vec![0].into()).unwrap());
+}
+const DAMAGED: &str = "the last backup of amp-1 is missing something in the store, or damaged";
+
+/// A record that cannot be read, here or in the store, is no business of other orbs: they are
+/// backed up, and the store is cleared. Its own orb is backed up anew.
+#[test]
+fn a_record_that_cannot_be_read_holds_up_nothing() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    wait_backup(&c);
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("spawn", orb, &[]), "spawn");
+    }
+    let other = payload_file(&state_dir(&c, A), c.orb_id("amp-2"));
+    make_disk(&other, 3);
+    let id = c.orb_id("amp-1");
+    let name = spoil_row(&c);
+    c.kill_coordinator();
+    spoil_object(&store, &name);
+    let stray = format!("data/orb-{id}/{0}/{0}", "ab".repeat(16));
+    store.put(&stray);
+    c.start_coordinator(TIMES);
+    c.wait_connected(1);
+    store_open(&c);
+    wait_until(LONG, "that the status names it", || {
+        c.admin(&["status"]).stdout.contains(DAMAGED)
+    });
+    // The bad one is first.
+    for orb in ["amp-1", "amp-2"] {
+        assert_ok(&c.dispatch("pause", orb, &[]), "pause");
+    }
+    for orb in ["amp-1", "amp-2"] {
+        wait_until(LONG, orb, || info_of(&c, orb)["backup_current"] == true);
+    }
+    wait_until(LONG, "the stray object to go", || {
+        !store.names("data/").contains(&stray)
+    });
+    let log = c_log(&c);
+    let said = |l: &&str| l.contains("cannot be read, here or in the store") && l.contains(&name);
+    assert_eq!(log.lines().filter(said).count(), 1, "{log}");
+    for wrong in ["backups do not go on", "the store is not cleared"] {
+        assert!(!log.contains(wrong), "{log}");
+    }
+    let status = c.admin(&["status"]).stdout;
+    assert!(status.contains("no problems"), "{status}");
+    store.check(&c);
+}
+
+/// Such a record may need anything of its orb: nothing of that is cleared, also if the record is
+/// found so only then.
+#[test]
+fn nothing_goes_that_a_record_may_need() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    stored_on(&c, A);
+    // What is not needed goes as soon as that is seen.
+    restart(&mut c, "coordinator::clear::times=return(1/0)", 1);
+    // By now all was compared, which is done once a day.
+    std::thread::sleep(A_WHILE);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.fail_data = true);
+    let name = spoil_row(&c);
+    spoil_object(&store, &name);
+    let data = store.names("data/");
+    wait_until(LONG, "that it is found", || {
+        c.admin(&["status"]).stdout.contains(DAMAGED)
+    });
+    std::thread::sleep(A_WHILE);
+    assert_eq!(store.names("data/"), data);
+    assert!(!c_log(&c).contains("the store is not cleared"));
+    // Then a host stores it anew, and the rest goes.
+    s.with(|s| s.fail_data = false);
+    wait_backup(&c);
+    wait_until(LONG, "what is not needed to go", || {
+        store.names("data/").iter().all(|n| !data.contains(n))
+    });
+    store.check(&c);
+}
+
+/// One that is bad does not keep another of the same orb from being found damaged, or whole again.
+#[test]
+fn a_bad_record_beside_a_good_one() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    stored_on(&c, A);
+    let id = c.orb_id("amp-1");
+    let bad = format!("records/orb-{id}/{:012}-{}-part", 900, "ab".repeat(16));
+    c.kill_coordinator();
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    let sql = "INSERT INTO backups(name, orb_id, amp_orb_id, agent, seq, complete, generation,
+                   rest_ms, used_bytes, sealed, orb_json)
+               SELECT ?1, orb_id, amp_orb_id, 'another', 900, 0, generation, rest_ms, 0, x'00', orb_json
+               FROM backups WHERE orb_id = ?2";
+    assert_eq!(db.execute(sql, [&bad, &id.to_string()]).unwrap(), 1);
+    drop(db);
+    store.put(&bad);
+    let s = store.fake.as_ref().unwrap();
+    let pack = store.names("data/").remove(0);
+    let was = s.with(|s| {
+        s.fail_data = true;
+        s.objects.remove(&pack).unwrap()
+    });
+    c.start_coordinator("");
+    c.wait_connected(1);
+    store_open(&c);
+    wait_until(LONG, "that it is damaged", || {
+        c.admin(&["status"]).stdout.contains(DAMAGED)
+    });
+    s.with(|s| s.objects.insert(pack, was));
+    assert_ok(&c.admin(&["orb", "check-backup", "amp-1"]), "check-backup");
+    let status = c.admin(&["status"]).stdout;
+    assert!(!status.contains(DAMAGED), "{status}");
+}
+
+/// What the database has of a record cannot be read: the store's counts, and is not overwritten,
+/// also if a listing lacks it. The orb, of which no host has a copy, wakes from it.
+#[test]
+fn the_record_in_the_store_is_the_truth() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    stored_on(&c, A);
+    // Else the bucket looks empty.
+    for job in ["spawn", "pause"] {
+        assert_ok(&c.dispatch(job, "amp-2", &[]), job);
+    }
+    make_disk(&payload_file(&state_dir(&c, A), c.orb_id("amp-2")), 3);
+    wait_until(LONG, "its backup", || {
+        info_of(&c, "amp-2")["stored"] == true
+    });
+    let name = spoil_row(&c);
+    c.kill_coordinator();
+    let s = store.fake.as_ref().unwrap();
+    let was = s.with(|s| {
+        s.hide = Some(name.clone());
+        s.objects[&name].clone()
+    });
+    c.start_coordinator("");
+    c.wait_connected(2);
+    store_open(&c);
+    s.with(|s| s.hide = None);
+    assert!(s.with(|s| s.objects[&name] == was), "as it was");
+    let status = c.admin(&["status"]).stdout;
+    assert!(status.contains("no problems"), "{status}");
+    lose(&mut c, A);
+    // It goes bad again while the coordinator runs, and for a while in the store too.
+    assert_eq!(spoil_row(&c), name);
+    spoil_object(&store, &name);
+    let check = c.admin(&["orb", "check-backup", "amp-1"]);
+    assert_eq!(check.code, 6, "{}", said(&check));
+    assert!(said(&check).contains(&name), "{}", said(&check));
+    assert!(c.admin(&["status"]).stdout.contains(DAMAGED));
+    s.with(|s| s.objects.insert(name, was));
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_eq!(info_of(&c, "amp-1")["agent_id"], B);
+    let status = c.admin(&["status"]).stdout;
+    assert!(!status.contains(DAMAGED), "{status}");
+}
+
+/// Nothing of a deleted orb is needed, so it goes from the store also if something of it is damaged.
+#[test]
+fn a_damaged_orb_is_cleared_once_it_is_deleted() {
+    std::thread::scope(|s| {
+        for what in ["a pack", "its record", "its record, which is gone"] {
+            s.spawn(move || delete_damaged(what));
+        }
+    });
+}
+
+fn delete_damaged(what: &str) {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A], 3);
+    stored_on(&c, A);
+    let s = store.fake.as_ref().unwrap();
+    // Nor is it stored again.
+    s.with(|s| s.fail_data = true);
+    let gone = what == "its record, which is gone";
+    match what {
+        "a pack" => {
+            let data = store.names("data/");
+            s.with(|s| s.objects.remove(&data[0]).unwrap());
+        }
+        "its record" => spoil_object(&store, &spoil_row(&c)),
+        _ => {}
+    }
+    restart(&mut c, TIMES, 1);
+    if gone {
+        // By now all was compared.
+        std::thread::sleep(A_WHILE);
+        let name = spoil_row(&c);
+        s.with(|s| s.objects.remove(&name).unwrap());
+    }
+    wait_until(LONG, what, || c.admin(&["status"]).stdout.contains(DAMAGED));
+    // Nothing goes while it is not deleted.
+    let data = store.names("data/");
+    std::thread::sleep(2 * A_WHILE);
+    assert_eq!(store.names("data/"), data, "{what}");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+    s.with(|s| s.fail_data = false);
+    wait_until(LONG, "its disk to go", || store.names("data/").is_empty());
+    wait_until(LONG, "that nothing is wrong", || {
+        c.admin(&["status"]).stdout.contains("no problems")
+    });
+    assert_ok(&c.admin(&["orb", "check-backup", "--all"]), "check-backup");
+    // A month later nothing is left of it, here or there.
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    db.busy_timeout(LONG).unwrap();
+    db.execute("UPDATE places SET at_ms = 1", []).unwrap();
+    wait_until(LONG, "all of it to go", || {
+        store.names("records/").is_empty()
+    });
+    wait_until(LONG, "its rows to go", || {
+        let sql = "SELECT count(*) FROM backups";
+        db.query_row(sql, [], |r| r.get::<_, u32>(0)).unwrap() == 0
+    });
 }
 
 /// The bucket is the new coordinator's. The old one lives on, and writes nothing there.
@@ -3781,16 +4037,24 @@ fn an_orb_waits_for_its_programs_rather_than_overflow() {
 }
 
 /// The network of the agent that fetches an orb drops out for longer than another would wait:
-/// it stays that agent's. No other takes the orb, without its programs.
+/// it stays that agent's. No other takes the orb, without its programs. Nor if the agent is back
+/// just as the coordinator looks for another.
 #[test]
 fn a_fetch_outlives_a_network_that_drops_out() {
+    std::thread::scope(|s| {
+        s.spawn(|| fetch_and_drop_out(""));
+        s.spawn(|| fetch_and_drop_out("coordinator::pull::gone=1*sleep(10000)"));
+    });
+}
+
+fn fetch_and_drop_out(failpoints: &str) {
     let store = Store::new("");
     let c = with_another_cpu_beside(&[A, C], 2);
     let mut c = asleep_in(c, &store, &[A, C], 20, "");
     stored_on(&c, A);
     // About 2 MiB/s: 10 s.
     c.start_agent_with(B, "", &[("ORBD_STORE_DOWNLOAD_MBIT", "17")]);
-    c.wait_connected(3);
+    restart(&mut c, failpoints, 3);
     lose(&mut c, A);
     let job = c.dispatch_bg("spawn", "amp-1", &[]);
     let arriving = state_dir(&c, B).join("arriving");

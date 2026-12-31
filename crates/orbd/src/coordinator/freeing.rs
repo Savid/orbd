@@ -46,8 +46,48 @@ fn again() -> Duration {
 pub(super) struct Freeing {
     /// By orb and agent.
     going: HashMap<(OrbId, String), Going>,
-    /// Orbs whose copies stay, as the store did not show them whole: since when, and why.
-    unproven: HashMap<OrbId, (Instant, String)>,
+    /// Orbs whose copies stay, as the store did not show them whole.
+    unproven: HashMap<OrbId, Unproven>,
+}
+
+struct Unproven {
+    asked: Instant,
+    why: String,
+    /// The orb then: it says nothing of one that was used or restored since.
+    orb: OrbRecord,
+}
+
+/// Why the store did not show an orb whole.
+#[derive(Debug)]
+pub(super) struct Unshown {
+    pub why: String,
+    /// It is over soon, or by now: asked again at once.
+    passes: bool,
+}
+
+impl From<anyhow::Error> for Unshown {
+    fn from(e: anyhow::Error) -> Self {
+        Self {
+            passes: e.downcast_ref().is_some_and(|d: &backup::Doubt| d.passes),
+            why: format!("{e:#}"),
+        }
+    }
+}
+
+impl From<&str> for Unshown {
+    fn from(why: &str) -> Self {
+        Self {
+            why: why.into(),
+            passes: false,
+        }
+    }
+}
+
+/// Whether nothing became of an orb from `a` to `b`. One that was deleted and is restored may have
+/// the same place, and no new command.
+fn same(a: &OrbRecord, b: &OrbRecord) -> bool {
+    let of = |o: &OrbRecord| (backup::At::of(o), o.last_issued_generation);
+    a.location == b.location && of(a) == of(b)
 }
 
 struct Going {
@@ -133,16 +173,13 @@ fn record_told(
     was: &OrbRecord,
     agent: &str,
     version: Option<&OrbVersion>,
-) -> Result<std::result::Result<(), String>> {
+) -> Result<std::result::Result<(), Unshown>> {
     let tx = c.transaction()?;
     if let Some(d) = backup::doubt(&tx, was.id)? {
-        return Ok(Err(d.why.into()));
+        return Ok(Err(anyhow::Error::from(d).into()));
     }
     let orb = store::get_orb(&tx, was.id)?;
-    let same = |o: &OrbRecord| {
-        o.location == was.location && o.last_issued_generation == was.last_issued_generation
-    };
-    if !orb.as_ref().is_some_and(same) {
+    if !orb.is_some_and(|o| same(&o, was)) {
         return Ok(Err("it was used meanwhile".into()));
     }
     let sql = "UPDATE copies SET told_ms = ?4
@@ -192,13 +229,13 @@ impl Core {
         let kept = self.kept().await?;
         self.freeing
             .unproven
-            .retain(|o, _| kept.iter().any(|k| k.orb.id == *o));
+            .retain(|o, u| (kept.iter()).any(|k| k.orb.id == *o && same(&k.orb, &u.orb)));
         let mut stay = Vec::new();
         for k in &kept {
             let due = k.outdated || (!k.fetched && now.saturating_sub(k.since_ms) >= keep);
-            if let Some((asked, why)) = self.freeing.unproven.get(&k.orb.id) {
-                stay.push(why.clone());
-                if asked.elapsed() < again() {
+            if let Some(u) = self.freeing.unproven.get(&k.orb.id) {
+                stay.push(u.why.clone());
+                if u.asked.elapsed() < again() {
                     continue;
                 }
                 // Said until the store has shown it.
@@ -244,8 +281,8 @@ impl Core {
             };
             match self.freeing.unproven.get(id) {
                 // What an earlier try found may be over.
-                Some((asked, why)) if asked.elapsed() < AFRESH => {
-                    stay.insert(*id, why.clone());
+                Some(u) if u.asked.elapsed() < AFRESH => {
+                    stay.insert(*id, u.why.clone());
                     continue;
                 }
                 _ => drop(self.freeing.unproven.remove(id)),
@@ -284,17 +321,17 @@ impl Core {
     /// Has the store show the orb's last version whole ([`Msg::Proven`]), for `agent`, which is
     /// to delete what it has of the orb.
     pub(super) async fn prove(&self, orb: &OrbRecord, agent: String) -> Result<()> {
-        let latest = match self.latest(orb).await? {
+        let latest: std::result::Result<(), Unshown> = match self.latest(orb).await? {
             Latest::Yes => Ok(()),
-            Latest::Asked => Err("the store has yet to be read".to_owned()),
-            Latest::No(r) => Err(r.message),
+            Latest::Asked => Err("the store has yet to be read".into()),
+            Latest::No(r) => Err(r.message.as_str().into()),
         };
         let (store, tx, orb) = (self.backups.clone(), self.self_tx.clone(), orb.clone());
         tokio::spawn(async move {
             let shown = async {
                 latest?;
                 match store {
-                    Some(s) => s.prove(&orb).await.map_err(|e| format!("{e:#}")),
+                    Some(s) => s.prove(&orb).await.map_err(Unshown::from),
                     None => Err("no store is configured".into()),
                 }
             };
@@ -316,7 +353,7 @@ impl Core {
         &mut self,
         was: OrbRecord,
         agent: String,
-        shown: std::result::Result<(), String>,
+        shown: std::result::Result<(), Unshown>,
     ) -> Result<()> {
         let id = was.id;
         let Some(orb) = self.db.call(move |c| store::get_orb(c, id)).await? else {
@@ -351,9 +388,17 @@ impl Core {
         let (Some(version), Some(g)) = (version, self.freeing.going.get_mut(&key)) else {
             return Ok(());
         };
-        if let Err(why) = shown {
-            tracing::warn!(orb = %id, agent = %key.1, %why, "a copy of an orb stays: the store does not show the orb whole");
-            self.freeing.unproven.insert(id, (Instant::now(), why));
+        if let Err(Unshown { why, passes }) = shown {
+            if !passes && same(&was, &orb) {
+                tracing::warn!(orb = %id, agent = %key.1, %why, "a copy of an orb stays: the store does not show the orb whole");
+                let asked = Instant::now();
+                let u = Unproven {
+                    asked,
+                    why,
+                    orb: was,
+                };
+                self.freeing.unproven.insert(id, u);
+            }
             // One that was told may be deleting it all the same.
             if g.step == Step::Asked {
                 self.freeing.going.remove(&key);

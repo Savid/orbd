@@ -16,7 +16,7 @@ use crate::model::*;
 use anyhow::Result;
 use orbd_proto::control::v1 as pb;
 use orbd_store::{crypto, manifest::Ref};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -49,6 +49,21 @@ pub struct Checked {
     pub bytes: u64,
 }
 
+/// `r`, the record `name`, can be read: it is not damaged, unless something it needs is.
+pub(super) fn whole_again(c: &Connection, name: &str, r: &super::Record) -> Result<()> {
+    let mut bad = c.prepare("SELECT 1 FROM bad_objects WHERE name = ?1")?;
+    for (n, _) in r.objects() {
+        if bad.exists([n])? {
+            return Ok(());
+        }
+    }
+    let sql = "UPDATE backups SET damaged_ms = NULL WHERE name = ?1 AND damaged_ms IS NOT NULL";
+    if c.execute(sql, [name])? > 0 {
+        tracing::info!(orb = %r.orb.id, record = name, "what was damaged in the store is whole");
+    }
+    Ok(())
+}
+
 /// Ends a check when nobody waits for it any more.
 struct Under<'a>(&'a Backups, String);
 impl Drop for Under<'_> {
@@ -73,7 +88,9 @@ impl Backups {
         let names: HashSet<String> = names.into_iter().collect();
         let (mut bad, mut hit) = (HashSet::new(), Vec::new());
         for (record, sealed) in records {
-            let r = self.open_record(&record, &sealed)?;
+            let Some(r) = self.read_record(db, &record, &sealed).await? else {
+                continue;
+            };
             let needs: Vec<String> = r
                 .objects()
                 .map(|(n, _)| n)
@@ -133,24 +150,10 @@ impl Backups {
             })
             .await?;
         for (record, sealed) in marked {
-            let needs: Vec<String> = self
-                .open_record(&record, &sealed)?
-                .objects()
-                .map(|(n, _)| n)
-                .collect();
-            db.call(move |c| {
-                let mut bad = c.prepare("SELECT 1 FROM bad_objects WHERE name = ?1")?;
-                for n in needs {
-                    if bad.exists([n])? {
-                        return Ok(());
-                    }
-                }
-                let sql = "UPDATE backups SET damaged_ms = NULL WHERE name = ?1";
-                c.execute(sql, [&record])?;
-                tracing::info!(%orb, record, "what was damaged in the store is whole");
-                Ok(())
-            })
-            .await?;
+            let Some(r) = self.read_record(db, &record, &sealed).await? else {
+                continue;
+            };
+            db.call(move |c| whole_again(c, &record, &r)).await?;
         }
         Ok(())
     }
@@ -163,8 +166,9 @@ impl Backups {
                 continue;
             }
             let last = super::last_record(orb, true, None);
-            if let Some((row, sealed)) = db.call(last).await? {
-                let r = self.open_record(&row.name, &sealed)?;
+            if let Some((row, sealed)) = db.call(last).await?
+                && let Some(r) = self.read_record(db, &row.name, &sealed).await?
+            {
                 let missing = self.lacks(db, &row.name, &r).await?;
                 self.mark_bad(db, orb, missing).await?;
             }
@@ -239,7 +243,16 @@ impl Inner {
         let Some((row, sealed)) = self.db.call(last).await.map_err(failed)? else {
             return Err(Status::not_found("the orb has no backup"));
         };
-        let r = b.open_record(&row.name, &sealed).map_err(failed)?;
+        let r = b.read_record(&self.db, &row.name, &sealed).await;
+        let Some(r) = r.map_err(failed)? else {
+            return Ok(Checked {
+                amp_orb_id: row.amp_orb_id,
+                agent: own,
+                damaged: vec![row.name],
+                damaged_memory: Vec::new(),
+                bytes: 0,
+            });
+        };
         let marks = self.db.call(|c| {
             let mut st = c.prepare("SELECT name, found_ms FROM bad_objects")?;
             let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;

@@ -903,7 +903,7 @@ impl Inner {
                         .iter()
                         .map(copy)
                         .collect::<Result<_, wire::WireError>>()?,
-                    failure: failure.map(|f| (fetch, f)),
+                    failure: fetch.zip(failure),
                 });
             }
             // Unsolicited: an orb the agent saw stop outside any command.

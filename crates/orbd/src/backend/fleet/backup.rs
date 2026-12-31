@@ -97,6 +97,8 @@ const AT_ONCE: usize = 4;
 const SILENT: Duration = Duration::from_secs(20 * 60);
 /// How long the coordinator's own requests are tried.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// And at most for a record that is needed to start an orb, and cannot be read here.
+const RECORD_WAIT: Duration = Duration::from_secs(5);
 /// The next try for an orb whose backup failed, doubling up to a limit. One that was only
 /// used meanwhile, or whose agent restarted, waits as after any use.
 const RETRY: Duration = Duration::from_secs(300);
@@ -238,7 +240,7 @@ pub enum At {
 }
 
 impl At {
-    fn of(orb: &OrbRecord) -> Self {
+    pub(crate) fn of(orb: &OrbRecord) -> Self {
         if matches!(orb.observation.state.last_known(), StableOrbState::Deleted) {
             return Self::Deleted;
         }
@@ -462,7 +464,7 @@ pub struct Row {
     /// An operator had it restored: the number of the statement that says so, and the orb's last
     /// command by then. What was before that does not count.
     again: Option<(u64, u64)>,
-    /// When something of it was found missing or damaged.
+    /// When it, or something it needs, was found missing or damaged.
     pub damaged_ms: Option<u64>,
     /// When all of it was last read and found right.
     pub checked_ms: Option<u64>,
@@ -654,6 +656,8 @@ fn has_copy(c: &Connection, orb: OrbId, v: &OrbVersion) -> Result<bool> {
 }
 
 /// Why it is not certain what of an orb is needed.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
 pub(crate) struct Doubt {
     pub why: &'static str,
     /// It is to be expected, and over soon.
@@ -669,10 +673,16 @@ pub(crate) fn doubt(c: &Connection, id: OrbId) -> Result<Option<Doubt>> {
     }
     let orb = id.to_string();
     let has = |sql: &str| -> Result<bool> { Ok(c.prepare_cached(sql)?.exists([&orb])?) };
-    if has("SELECT 1 FROM backups WHERE orb_id = ?1 AND damaged_ms IS NOT NULL")? {
+    let (word, here) = (words(c, Some(id))?.remove(&id), store::get_orb(c, id)?);
+    // Of a deleted orb nothing is needed, whole or not. That the store says so too is seen below.
+    let deleted = match &here {
+        Some(o) => At::of(o) == At::Deleted,
+        None => word.as_ref().is_some_and(|w| w.at == At::Deleted),
+    };
+    if !deleted && has("SELECT 1 FROM backups WHERE orb_id = ?1 AND damaged_ms IS NOT NULL")? {
         return doubt("something of it is damaged in the store", false);
     }
-    let Some(word) = words(c, Some(id))?.remove(&id) else {
+    let Some(word) = word else {
         return doubt("the store has no record of it", false);
     };
     if word.at == At::Agent(String::new()) {
@@ -682,7 +692,7 @@ pub(crate) fn doubt(c: &Connection, id: OrbId) -> Result<Option<Doubt>> {
         }
         return doubt("what the store says of where it is cannot be read", false);
     }
-    let Some(o) = store::get_orb(c, id)? else {
+    let Some(o) = here else {
         return match word.at {
             At::Deleted => Ok(None),
             _ => doubt("this coordinator does not know it", false),
@@ -1175,6 +1185,45 @@ impl Backups {
         Record::parse(&plain).with_context(|| format!("record {name}"))
     }
 
+    /// The record `name`, `sealed` as this database has it. If that cannot be read, the store's
+    /// counts, and is kept here instead. None: that cannot be read either. Only its own orb has to
+    /// do with that: the record counts as damaged, so nothing of the orb is deleted before the orb
+    /// itself is, and a host that has the orb stores it anew.
+    async fn read_record(&self, db: &Db, name: &str, sealed: &[u8]) -> Result<Option<Record>> {
+        if let Ok(r) = self.open_record(name, sealed) {
+            return Ok(Some(r));
+        }
+        let read = match self.remote.read(name, MAX_RECORD).await {
+            Err(e) if !e.is::<Damage>() => return Err(e),
+            read => read.and_then(|sealed| Ok((self.open_record(name, &sealed)?, sealed))),
+        };
+        let name = name.to_owned();
+        let why = match read {
+            Ok((r, sealed)) => {
+                tracing::warn!(orb = %r.orb.id, record = %name, "this database has a record that cannot be read: it is as the store has it again");
+                let keep = move |c: &mut Connection| {
+                    let sql = "UPDATE backups SET sealed = ?2 WHERE name = ?1";
+                    c.execute(sql, params![name, &sealed[..]])?;
+                    check::whole_again(c, &name, &r)?;
+                    Ok(r)
+                };
+                return Ok(Some(db.call(keep).await?));
+            }
+            Err(e) => format!("{e:#}"),
+        };
+        let new = db.call(move |c| {
+            let sql = "UPDATE backups SET damaged_ms = ?2 WHERE name = ?1 AND damaged_ms IS NULL
+                       RETURNING orb_id";
+            let orb = c.query_row(sql, params![name, unix_ms_now() as i64], |r| r.get(0));
+            Ok(orb.optional()?)
+        });
+        if let Some(orb) = new.await? {
+            let orb: String = orb;
+            tracing::error!(%orb, error = %why, "the record of a backup cannot be read, here or in the store: nothing of the orb is deleted, and a host stores it again if one has it");
+        }
+        Ok(None)
+    }
+
     /// Tries the store out, finds the master key it needs, makes this coordinator the one that
     /// writes to it and reads its records.
     async fn open(&self, db: &Db, use_bucket: bool) -> Result<()> {
@@ -1352,8 +1401,9 @@ impl Backups {
 
     /// Has the store have the record `name` as it was written, which this database knows: if it
     /// got lost there, or cannot be read, it is written again. It may be all that there is to
-    /// know of an orb.
-    async fn keep_record(&self, db: &Db, name: &str) -> Result<()> {
+    /// know of an orb. False: nobody can read what this database has, which never goes to the store,
+    /// nor what the store has.
+    async fn keep_record(&self, db: &Db, name: &str) -> Result<bool> {
         let n = name.to_owned();
         let sealed = db.call(move |c| {
             let sql = "SELECT sealed FROM backups WHERE name = ?1
@@ -1362,11 +1412,19 @@ impl Backups {
             Ok(sealed.optional()?.flatten())
         });
         let Some(sealed) = sealed.await? else {
-            return Ok(()); // replaced, or whether it got there is not known
+            return Ok(true); // replaced, or whether it got there is not known
         };
+        if parse_name(name).is_none_or(|p| p.2 != Kind::Place) {
+            if self.open_record(name, &sealed).is_err() {
+                return Ok(self.read_record(db, name, &sealed).await?.is_some());
+            }
+        } else if let Err(e) = self.open_place(name, &sealed) {
+            tracing::error!(record = %name, error = %format!("{e:#}"), "this database has a record that cannot be read: the store's stays as it is");
+            return Ok(false);
+        }
         for again in [false, true] {
             match self.remote.read(name, MAX_RECORD).await {
-                Ok(b) if b == sealed => return Ok(()),
+                Ok(b) if b == sealed => return Ok(true),
                 Err(e) if !e.is::<Damage>() => return Err(e),
                 _ if again => break,
                 _ => {}
@@ -1567,7 +1625,10 @@ impl Backups {
             Ok(known.max(said))
         });
         let generation = last.await?.unwrap_or_default().max(generation);
-        self.say_place(db, orb, at, generation, unix_ms_now()).await
+        self.say_place(db, orb, at, generation, unix_ms_now())
+            .await?;
+        crate::crash_point!("coordinator::backup::said");
+        Ok(())
     }
 
     fn seal_memory(&self, m: &Memory) -> Result<Vec<u8>> {
@@ -1632,15 +1693,22 @@ impl Backups {
                 Ok((last_backups(c)?.remove(&id), place.optional()?))
             })
             .await?;
+        crate::crash_point!("coordinator::backup::prove");
         self.sure(db, id).await?;
         let row = row.context("the store has no record of it")?;
+        let deleted = At::of(orb) == At::Deleted;
         {
             let _one = self.saving.lock().await;
             for name in std::iter::once(row.name.clone()).chain::<Option<String>>(place) {
-                self.keep_record(db, &name).await?;
+                // Of a deleted one, what says so is enough.
+                let enough = deleted && name == row.name;
+                ensure!(
+                    self.keep_record(db, &name).await? || enough,
+                    "a record of it cannot be read"
+                );
             }
         }
-        if At::of(orb) == At::Deleted {
+        if deleted {
             return Ok(());
         }
         let stored = orb.location.stored();
@@ -1672,7 +1740,7 @@ impl Backups {
     /// Fails if there is any [`doubt`] about `orb`.
     async fn sure(&self, db: &Db, orb: OrbId) -> Result<()> {
         if let Some(d) = db.call(move |c| doubt(c, orb)).await? {
-            bail!("{}", d.why);
+            return Err(d.into());
         }
         ensure!(
             !self.unreadable(orb),
@@ -1771,7 +1839,8 @@ impl Backups {
             At::Agent(a) if !w.known => Some(a),
             _ => None,
         });
-        let r = self.open_record(&row.name, &sealed)?;
+        let r = self.read_record(db, &row.name, &sealed).await?;
+        let r = r.with_context(|| format!("record {} cannot be read", row.name))?;
         ensure!(r.complete, "an incomplete backup is not restored");
         let missing = self.missing(&r.scope, r.disk()).await?;
         let version = r.orb_version();
@@ -1829,7 +1898,12 @@ impl Backups {
             })
             .await?;
         let (name, sealed, memory) = found.context("the store's record of it is not known here")?;
-        let record = self.open_record(&name, &sealed)?;
+        // The coordinator waits for this: no orb may wait for long for the record of another.
+        let read = self.read_record(db, &name, &sealed);
+        let read = tokio::time::timeout(crate::wait(RECORD_WAIT), read).await;
+        let read =
+            read.context("its record is to be read from the store, which does not answer")?;
+        let record = read?.with_context(|| format!("record {name} cannot be read"))?;
         let of_memory: Vec<String> = match &record.memory {
             Some(m) => objects(&record.scope, &m.manifest, &m.packs)
                 .map(|(n, _)| n)
@@ -2314,8 +2388,11 @@ impl Inner {
         let by = Some(agent_id.clone());
         let last = self.db.call(last_record(id, false, by)).await?;
         let (mut key, mut base, mut bad) = (crypto::Key::from(crypto::random()?), None, vec![]);
-        if let Some((row, sealed)) = last {
-            let r = b.open_record(&row.name, &sealed)?;
+        let last = match last {
+            Some((row, sealed)) => b.read_record(&self.db, &row.name, &sealed).await?,
+            None => None,
+        };
+        if let Some(r) = last {
             let missing = b.missing(&r.scope, r.disk()).await?;
             b.mark_bad(&self.db, id, missing).await?;
             let known: HashSet<String> = self
@@ -2972,7 +3049,7 @@ impl Handle {
             return Default::default();
         };
         let (why, mut n) = self.0.backups_of(b, orbs, rows);
-        let bad = rows.values().filter(|r| r.damaged_ms.is_some());
+        let bad = (rows.values()).filter(|r| r.damaged_ms.is_some() && r.deleted_ms.is_none());
         n.damaged = bad.map(|r| r.amp_orb_id.clone()).collect();
         n.damaged.sort();
         (why, Some(n))

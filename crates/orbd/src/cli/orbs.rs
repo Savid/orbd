@@ -1299,6 +1299,11 @@ pub async fn check_backups(
                          it starts from its disk, without its programs",
                         r.amp_orb_id
                     ),
+                    (1, 0) if disk[0].starts_with("records/") => format!(
+                        "{}  damaged: its record {} cannot be read. If an agent has the orb, or a \
+                         copy, the next backup replaces it",
+                        r.amp_orb_id, disk[0]
+                    ),
                     (n, m) => format!(
                         "{}  damaged: {n} objects are missing or not as they were stored{}. The \
                          next backup stores them again, once the orb is at rest on its agent",

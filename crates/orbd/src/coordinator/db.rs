@@ -168,8 +168,8 @@ CREATE TABLE backups (
     version TEXT,
     -- Of a whole one: since when the orb was used after it, by the store or an agent.
     used_ms INTEGER,
-    -- When one of its objects was found missing or damaged, and when all of it was last read
-    -- and found right.
+    -- When it, or one of its objects, was found missing or damaged, and when all of it was last
+    -- read and found right.
     damaged_ms INTEGER,
     checked_ms INTEGER,
     -- The agent that restored the orb from it, and so has seen all of it.

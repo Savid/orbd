@@ -135,7 +135,13 @@ fn needs(c: &Connection, orb: OrbId) -> Result<Option<Needs>> {
 
 impl Backups {
     /// Which of the objects `listed` of `orb` nothing needs, records first.
-    fn unneeded(&self, orb: OrbId, listed: &[String], n: &Needs) -> Result<Vec<String>> {
+    async fn unneeded(
+        &self,
+        db: &Db,
+        orb: OrbId,
+        listed: &[String],
+        n: &Needs,
+    ) -> Result<Vec<String>> {
         let scope = format!("orb-{orb}");
         let since = n.deleted_ms.map(|t| unix_ms_now().saturating_sub(t));
         let word_is_old = since.is_some_and(|s| s > KEEP_WORD.as_millis() as u64);
@@ -148,7 +154,9 @@ impl Backups {
             if since.is_some() {
                 continue;
             }
-            let r = self.open_record(name, sealed)?;
+            let Some(r) = self.read_record(db, name, sealed).await? else {
+                return Ok(Vec::new()); // it may need anything
+            };
             keep.extend(r.disk().objects(&r.scope).map(|(n, _)| n));
             if let Some(m) = r
                 .memory
@@ -217,10 +225,14 @@ impl Backups {
         }
         let mut lacks = here;
         lacks.retain(|n| !listed.contains(n));
-        if !lacks.is_empty() {
-            for n in lacks {
-                self.keep_record(db, &n).await?;
-            }
+        let mut wait = false;
+        for n in lacks {
+            // One that nobody can read any more is no reason to wait: its orb is damaged by now, or
+            // deleted. But what says where an orb is may be all that says that it was deleted.
+            let place = parse_name(&n).is_some_and(|p| p.2 == Kind::Place);
+            wait |= self.keep_record(db, &n).await? || place;
+        }
+        if wait {
             return Ok(Vec::new());
         }
         let needs = db.call(move |c| {
@@ -228,7 +240,7 @@ impl Backups {
             Ok(if ready { needs(c, orb)? } else { None })
         });
         match needs.await? {
-            Some(needs) => self.unneeded(orb, listed, &needs),
+            Some(needs) => self.unneeded(db, orb, listed, &needs).await,
             None => Ok(Vec::new()),
         }
     }
@@ -313,9 +325,15 @@ impl Inner {
                         for sql in [
                             "DELETE FROM bad_objects WHERE name = ?1",
                             "DELETE FROM backups WHERE name = ?1",
-                            "DELETE FROM places WHERE name = ?1",
                         ] {
                             tx.prepare_cached(sql)?.execute([&n])?;
+                        }
+                        let sql = "DELETE FROM places WHERE name = ?1";
+                        if tx.prepare_cached(sql)?.execute([&n])? > 0 && all {
+                            // That it was deleted was the last to go: nor is there a record that
+                            // the store has lost.
+                            let sql = "DELETE FROM backups WHERE orb_id = ?1";
+                            tx.execute(sql, [orb.to_string()])?;
                         }
                     }
                     Ok(tx.commit()?)

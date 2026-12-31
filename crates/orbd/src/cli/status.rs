@@ -1639,12 +1639,16 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                 format!(
                     "the last backup of {} is missing something in the store, or damaged there",
                     match damaged.len() {
-                        1 => "1 orb".into(),
-                        n => format!("{n} orbs"),
+                        n @ 5.. => format!("{} and {} more orbs", damaged[..3].join(", "), n - 3),
+                        _ => damaged.join(", "),
                     }
                 ),
             )
-            .hint("the next one replaces it, once the orb is at rest on its agent".into())
+            .hint(
+                "the next one replaces it, once the orb is at rest on its agent. One that is in \
+                 the store already is stored again only if a host has a copy"
+                    .into(),
+            )
             .orbs(damaged),
         );
     }

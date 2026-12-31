@@ -4,6 +4,7 @@
 //! are additionally enforced by SQLite constraints.
 
 use super::db::Db;
+use super::freeing::Unshown;
 use super::logs::{self, LogStore};
 use super::pull::{Latest, Pulled};
 use super::store::{self, Applied, CreatePlan, DeleteLeft, End};
@@ -117,7 +118,7 @@ pub enum Msg {
     Proven {
         orb: Box<OrbRecord>,
         agent: String,
-        shown: std::result::Result<(), String>,
+        shown: std::result::Result<(), Unshown>,
     },
     /// Whether the store can bring back `orb`, which an operator gives up.
     Restorable {

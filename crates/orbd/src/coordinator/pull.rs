@@ -14,6 +14,7 @@
 use super::core::{
     Core, Only, PlacementReport, Refusal, Seen, Step, demand, overflows, plus, refuse,
 };
+use super::freeing::Unshown;
 use super::hosts::{RESEND, name};
 use super::store;
 use super::turns::{Host, Is, Needs, Turn, turns};
@@ -642,7 +643,7 @@ impl Core {
     }
 
     /// Whether there are hosts that have not been heard of since this process started.
-    pub(super) fn may_come(&self, backend: &BackendId, target: &ExecutionTarget) -> bool {
+    fn may_come(&self, backend: &BackendId, target: &ExecutionTarget) -> bool {
         let hosts = self.backends.get(backend).map(|b| b.orb_hosts(target));
         let mut hosts = hosts.unwrap_or_default().into_iter();
         hosts.any(|(_, h)| !h.removed && !h.connected && h.runs.is_none())
@@ -864,7 +865,7 @@ impl Core {
         &mut self,
         orb: &OrbRecord,
         at: &Location,
-        shown: &std::result::Result<(), String>,
+        shown: &std::result::Result<(), Unshown>,
     ) -> Result<()> {
         let Some(t) = self.pulls.trips.get_mut(&orb.id) else {
             return Ok(());
@@ -887,7 +888,7 @@ impl Core {
                 t.shown = Some(true);
                 self.order_trip(orb).await
             }
-            Err(why) => self.end_trip(orb.id, Some(why.clone())).await,
+            Err(no) => self.end_trip(orb.id, Some(no.why.clone())).await,
         }
     }
 
@@ -934,7 +935,7 @@ impl Core {
         at: &Location,
         only: Option<OrbId>,
         copies: &[(OrbId, OrbVersion)],
-        failure: Option<(Option<FetchId>, CommandFailure)>,
+        failure: Option<(FetchId, CommandFailure)>,
     ) -> Result<()> {
         let there = |(orb, t): (&OrbId, &Trip)| {
             let has = copies.iter().any(|(o, v)| o == orb && *v == t.version);
@@ -957,7 +958,7 @@ impl Core {
         if let (Some(orb), Some((id, f))) = (only, failure)
             && let Some(t) = self.pulls.trips.get(&orb)
             && t.at == *at
-            && id.is_none_or(|id| id == t.id)
+            && id == t.id
         {
             self.end_trip(orb, Some(f.message)).await?;
         }
@@ -1000,19 +1001,22 @@ impl Core {
         Ok(())
     }
 
-    /// Whether another host would fetch `orb` now, without the programs that the one that is on
-    /// it would keep only if that one is `long` away.
+    /// Whether another host than the one that is on it would fetch `orb` now, without the programs
+    /// that that one would keep only if it is `long` away. It may be back by now.
     async fn another_would(&mut self, orb: &OrbRecord, long: bool) -> Result<bool> {
         let (Some(v), Some(store)) = (orb.location.stored(), self.backups.clone()) else {
             return Ok(false);
         };
-        let keeps = self.pulls.trips.get(&orb.id).is_some_and(|t| t.memory);
+        let Some(t) = self.pulls.trips.get(&orb.id) else {
+            return Ok(false);
+        };
+        let (its, keeps) = (t.at.clone(), t.memory);
         let Ok(s) = store.stored(orb.id, v).await else {
             return Ok(false);
         };
         let placed = self.place_stored(orb, Some(&s), false).await?;
         Ok(match placed {
-            Ok(To::Fetch(p)) => p.memory || !keeps || long,
+            Ok(To::Fetch(p)) => p.at != its && (p.memory || !keeps || long),
             Ok(To::Copy(_, loses)) => loses.is_none() || !keeps || long,
             Ok(To::Wait(_)) | Err(_) => false,
         })
@@ -1093,6 +1097,9 @@ impl Core {
                 (t.ordered, t.shown) = (None, None);
                 let since = t.away.get_or_insert_with(Instant::now).elapsed();
                 let long = since > crate::wait(RESTART);
+                if since > crate::wait(GONE) && !settling {
+                    crate::crash_point!("coordinator::pull::gone");
+                }
                 if since > crate::wait(GONE)
                     && !settling
                     && (sent || since > crate::wait(LOST) || self.another_would(&orb, long).await?)

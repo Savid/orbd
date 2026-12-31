@@ -752,7 +752,7 @@ message Copies {
   repeated Copy copies = 2;
   // Of one orb: why it could not be fetched (CopyOrder.fetch).
   optional CommandFailure failure = 3;
-  // Which fetch that was (Fetch.id). Empty: the agent is older, and does not say.
+  // Which fetch that was (Fetch.id).
   string failed_fetch_id = 4;
 }
 
@@ -1176,7 +1176,7 @@ message StoredOrb {
   // recorded; 0 if not.
   uint64 used_since_unix_ms = 7;
   uint64 deleted_unix_ms = 8;
-  // When something of it was found missing or damaged, and when all of it was last read and
+  // When it, or something it needs, was found missing or damaged, and when all of it was last read and
   // found right; 0 if never.
   uint64 damaged_unix_ms = 9;
   uint64 checked_unix_ms = 10;

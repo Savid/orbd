@@ -1229,19 +1229,18 @@ pub fn count_where(c: &Connection, sql: &str) -> Result<u64> {
 /// What the reservations of one pool hold.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PoolUse {
-    /// Summed over running orbs only: sleeping orbs hold no vCPUs or memory, and their
-    /// disk is already allocated (it is in the agent's free space).
+    /// Of running orbs: those at rest hold no vCPUs or memory, and their disk is already
+    /// allocated (it is in the agent's free space).
     pub held: Resources,
     pub running: u32,
     pub orbs: u32,
 }
 
-/// Rows from before disk headroom: a stopped row may still carry its orb's nominal disk
-/// size, so only running rows count.
+/// The rows of orbs at rest have zeros ([`reserve_stopped`]).
 const POOL_USE_SQL: &str = "SELECT
-        COALESCE(SUM(CASE WHEN kind = 'running' THEN vcpus ELSE 0 END), 0),
-        COALESCE(SUM(CASE WHEN kind = 'running' THEN memory_bytes ELSE 0 END), 0),
-        COALESCE(SUM(CASE WHEN kind = 'running' THEN disk_bytes ELSE 0 END), 0),
+        COALESCE(SUM(vcpus), 0),
+        COALESCE(SUM(memory_bytes), 0),
+        COALESCE(SUM(disk_bytes), 0),
         COALESCE(SUM(kind = 'running'), 0),
         COUNT(*)
      FROM reservations";
