@@ -76,6 +76,18 @@ impl Cancel {
             false => Ok(()),
         }
     }
+    pub async fn cancelled(&self) {
+        while !self.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    /// `f`, which is dropped once this is cancelled: a request may be tried again for long.
+    pub(crate) async fn or<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            r = f => r,
+            () = self.cancelled() => Err(Cancelled.into()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]

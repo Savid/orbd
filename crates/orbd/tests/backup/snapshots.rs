@@ -162,6 +162,102 @@ fn a_snapshot_starts_orbs_on_another_host() {
     }
 }
 
+/// What the agent has yet to say or ask about snapshots keeps no stop waiting.
+#[test]
+fn a_stop_waits_for_no_word_about_snapshots() {
+    use super::connections::{Door, Next::*};
+    let mut store = Store::new("");
+    let line = store.line();
+    let mut c = published_in(Cluster::new(&[A], 4), &store, &[A], 2);
+    let door = Door::new(&store, &c);
+    door.start(&mut c, B, "");
+    c.wait_connected(2);
+    only_b(&mut c);
+    door.then(&[Breaks; 99]);
+    // It asks however little time the orb has.
+    let job = c.dispatch_bg("spawn", "amp-2", &[SNAP[0], SOON[0]]);
+    wait_until(LONG, "it to ask", || door.left() < 99);
+    c.terminate_agent(B, LONG);
+    assert!(door.left() > 95, "it asked on: {}", door.left());
+    job.join().unwrap();
+
+    c.start_agent(A, "agent::upload::small=return");
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-3", &[]), "spawn");
+    make_disk(&payload(&c, A, "amp-3"), 20);
+    line.rate.store(2 << 20, SeqCst);
+    let before = families(&store).len();
+    assert_ok(&c.dispatch("pause", "amp-3", &SNAP2), "pause");
+    wait_until(LONG, "an upload", || families(&store).len() > before);
+    c.kill_coordinator();
+    let t = Instant::now();
+    c.terminate_agent(A, LONG);
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+}
+
+/// An orb is not to do without its snapshot because others waited for that in vain.
+#[test]
+fn an_orb_that_joins_a_fetch_waits_as_long_as_the_first() {
+    let store = Store::new("");
+    let mut c = published_in(Cluster::new(&[A, B], 4), &store, &[A], 2);
+    c.start_agent(B, "waits=return(2)"); // 7.5 s
+    c.wait_connected(2);
+    only_b(&mut c);
+    let s = store.fake.as_ref().unwrap();
+    let pack = largest(s);
+    s.with(|s| s.hold = Some(pack));
+    assert_ok(&c.dispatch("spawn", "amp-2", &[SNAP[0], TIME]), "spawn");
+    assert!(!payload(&c, B, "amp-2").exists());
+    let job = c.dispatch_bg("spawn", "amp-3", &[SNAP[0], TIME]);
+    std::thread::sleep(Duration::from_secs(3));
+    s.with(|s| s.hold = None);
+    assert_ok(&job.join().unwrap(), "spawn");
+    assert!(payload(&c, B, "amp-3").exists());
+    assert_eq!(fetched(&c, B), 1);
+}
+
+/// Nor because that fetch waits before it tries again, however long the way was broken.
+#[test]
+fn an_orb_joins_a_fetch_after_an_outage() {
+    use super::connections::{Door, Next::*};
+    let store = Store::new("");
+    let mut c = published_in(Cluster::new(&[A], 4), &store, &[A], 2);
+    let door = Door::new(&store, &c);
+    door.start(&mut c, B, "");
+    c.wait_connected(2);
+    only_b(&mut c);
+    // The question passes, what follows does not.
+    door.then(&[&[Passes][..], &[Breaks; 999]].concat());
+    assert_ok(&c.dispatch("spawn", "amp-2", &[SNAP[0], TIME]), "spawn");
+    assert!(!payload(&c, B, "amp-2").exists());
+    // Without a limit it would wait for 16 s by now.
+    std::thread::sleep(Duration::from_secs(18));
+    door.then(&[]);
+    assert_ok(&c.dispatch("spawn", "amp-3", &[SNAP[0], TIME]), "spawn");
+    assert!(payload(&c, B, "amp-3").exists());
+    assert_eq!(fetched(&c, B), 1);
+}
+
+/// A new orb gets its snapshot though each connection that takes breaks once.
+#[test]
+fn a_snapshot_arrives_over_connections_that_break() {
+    use super::connections::{Door, Next::*};
+    let store = Store::new("");
+    let mut c = published_in(Cluster::new(&[A], 4), &store, &[A], 2);
+    let door = Door::new(&store, &c);
+    door.start(&mut c, B, "");
+    c.wait_connected(2);
+    let first = snapshot_dir(&c, A, SNAP);
+    only_b(&mut c);
+    // To ask for it, and to fetch it.
+    door.then(&[Breaks, Passes, Breaks]);
+    assert_ok(&c.dispatch("spawn", "amp-2", &[SNAP[0], TIME]), "spawn");
+    door.all_came();
+    let its = payload(&c, B, "amp-2");
+    assert!(same(&its, &first.join("disk.raw")));
+    assert_eq!(fetched(&c, B), 1);
+}
+
 /// While the store is away orbs start from their image, at once. Later ones have the snapshot.
 #[test]
 fn without_the_store_orbs_start_from_their_image() {

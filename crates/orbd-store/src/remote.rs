@@ -161,6 +161,8 @@ pub struct Remote<S> {
     pace: Arc<Pace>,
     /// How long tries go on after the last success.
     pub patience: Duration,
+    /// The longest wait before one.
+    most_wait: Duration,
     stall: Duration,
     last_success: Mutex<Instant>,
     pub sent: Arc<AtomicU64>,
@@ -174,10 +176,15 @@ impl<S: Signer> Remote<S> {
             http: client(ca)?,
             pace,
             patience,
+            most_wait: Duration::from_secs(20),
             stall: STALL,
             last_success: Mutex::new(Instant::now()),
             sent: Arc::default(),
         })
+    }
+
+    pub fn waiting_at_most(self, most_wait: Duration) -> Self {
+        Self { most_wait, ..self }
     }
 
     /// Sends one request, once. Ok only if the store did it.
@@ -277,7 +284,7 @@ impl<S: Signer> Remote<S> {
             }
             tracing::debug!(error = %format!("{e:#}"), "a request to the store failed; trying again");
             tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(Duration::from_secs(20));
+            wait = (wait * 2).min(self.most_wait);
         }
     }
 

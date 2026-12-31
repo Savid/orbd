@@ -5,6 +5,8 @@
 #![cfg(feature = "failpoints")]
 
 mod common;
+#[path = "backup/connections.rs"]
+mod connections;
 #[path = "backup/deletions.rs"]
 mod deletions;
 #[path = "backup/model.rs"]
@@ -99,6 +101,30 @@ impl Line {
     }
 }
 
+/// What speaks TLS as `localhost`, by the word of an authority of its own, and that one's
+/// certificate.
+fn private_tls() -> (String, tokio_rustls::TlsAcceptor) {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    let (ca_key, key) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let pem = ca.self_signed(&ca_key).unwrap().pem();
+    let leaf = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    let leaf = leaf.signed_by(&key, &Issuer::new(ca, ca_key)).unwrap();
+    #[allow(deprecated)] // as `orbd::pki::crypto_provider`
+    let ring = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(ring)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+    (pem, tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+}
+
 impl Store {
     /// Puts a line between everyone and the store.
     fn line(&mut self) -> Arc<Line> {
@@ -107,25 +133,8 @@ impl Store {
 
     /// The same, which speaks TLS. Returns its authority's certificate.
     fn private_ca(&mut self) -> String {
-        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-        let (ca_key, key) = (KeyPair::generate().unwrap(), KeyPair::generate().unwrap());
-        let mut ca = CertificateParams::default();
-        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let pem = ca.self_signed(&ca_key).unwrap().pem();
-        let leaf = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-        let leaf = leaf.signed_by(&key, &Issuer::new(ca, ca_key)).unwrap();
-        #[allow(deprecated)] // as `orbd::pki::crypto_provider`
-        let ring = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = rustls::ServerConfig::builder_with_provider(ring)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![leaf.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-            )
-            .unwrap();
-        self.line_with(Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls))));
+        let (pem, tls) = private_tls();
+        self.line_with(Some(tls));
         self.settings[0] = self.settings[0].replace("http://127.0.0.1", "https://localhost");
         pem
     }

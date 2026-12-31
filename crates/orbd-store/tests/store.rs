@@ -191,6 +191,35 @@ async fn what_a_cancelled_put_sent_is_used_again() {
     e.comes_back(&r.last().manifest).await;
 }
 
+/// Also while it cannot read what to build on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_that_has_yet_to_begin_is_cancelled_at_once() {
+    let e = Env::new().await;
+    make_disk(&e);
+    let r = Records::default();
+    e.put(None, small(), &r).await.unwrap();
+    let base = r.last().manifest;
+    e.s3.with(|s| s.fail = Some(500));
+    let cancel = Cancel::default();
+    let o = PutOptions {
+        cancel: cancel.clone(),
+        ..small()
+    };
+    let r = Records::default();
+    let began = std::time::Instant::now();
+    let (x, ()) = tokio::join!(e.put(Some(base), o, &r), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.cancel();
+    });
+    assert!(x.unwrap_err().is::<Cancelled>());
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(r.count(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancelled_put_keeps_what_the_last_one_had() {
     let e = Env::new().await;

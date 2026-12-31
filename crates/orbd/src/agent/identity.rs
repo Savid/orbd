@@ -27,6 +27,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity as TlsIdentity};
 
+/// How long the coordinator may take for a TLS handshake: as long as it lets one take.
+const HANDSHAKE: Duration = Duration::from_secs(10);
 const RENEW_RETRY: Duration = Duration::from_secs(600);
 /// The same once the certificate has expired, so that no session can be had.
 const RENEW_SOON: Duration = Duration::from_secs(10);
@@ -253,13 +255,18 @@ impl Identity {
     /// A TLS channel to the coordinator, verifying it against our CA and the URL host;
     /// presenting `identity` (cert PEM, key PEM) when given.
     async fn channel(&self, identity: Option<(Vec<u8>, Vec<u8>)>) -> Result<Channel> {
+        Ok(self.endpoint(identity).await?.connect().await?)
+    }
+
+    async fn endpoint(&self, identity: Option<(Vec<u8>, Vec<u8>)>) -> Result<Endpoint> {
         let ca = tokio::fs::read(self.path("ca.pem"))
             .await
             .context("reading ca.pem")?;
         let host = pki::url_host(&self.coordinator_url).map_err(anyhow::Error::msg)?;
         let mut tls = ClientTlsConfig::new()
             .ca_certificate(Certificate::from_pem(ca))
-            .domain_name(host);
+            .domain_name(host)
+            .timeout(HANDSHAKE);
         if let Some((cert, key)) = identity {
             tls = tls.identity(TlsIdentity::from_pem(cert, key));
         }
@@ -269,20 +276,29 @@ impl Identity {
             .tcp_nodelay(true)
             .http2_keep_alive_interval(Duration::from_secs(10))
             .keep_alive_timeout(Duration::from_secs(10))
-            .keep_alive_while_idle(true)
-            .connect()
-            .await?)
+            .keep_alive_while_idle(true))
     }
 
     /// An mTLS channel with the current certificate.
     pub async fn mtls_channel(&self) -> Result<Channel> {
+        Ok(self.mtls_endpoint().await?.connect().await?)
+    }
+
+    /// The same, connecting at the first request, and again at any later one if need be. So a
+    /// connection that cannot be made fails a request, which can be tried again, and not all that
+    /// was to be done over it.
+    pub async fn lazy_mtls_channel(&self) -> Result<Channel> {
+        Ok(self.mtls_endpoint().await?.connect_lazy())
+    }
+
+    async fn mtls_endpoint(&self) -> Result<Endpoint> {
         let cert = tokio::fs::read(self.path("agent.pem"))
             .await
             .context("reading agent.pem")?;
         let key = tokio::fs::read(self.path("agent.key"))
             .await
             .context("reading agent.key")?;
-        self.channel(Some((cert, key))).await
+        self.endpoint(Some((cert, key))).await
     }
 
     /// When to renew: two thirds into the certificate's life, ± 1/18 of it (about day 60 ± 5 of

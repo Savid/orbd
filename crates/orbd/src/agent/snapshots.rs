@@ -7,7 +7,7 @@
 //! takes a snapshot only from that host.
 
 use super::arrivals::{make_dir, remove_dir, track};
-use super::objects::{self, within};
+use super::objects::{self, Unheard, within};
 use super::{Shared, backup::Whole, db, gc, session::shares_snapshots};
 use crate::model::{
     FetchId, InitialDiskSource, OrbDefinition, OrbId, ProjectSnapshotKey, unix_ms_now,
@@ -136,7 +136,6 @@ impl Snapshots {
 
 /// One that is being fetched, for all orbs that wait for it.
 struct Arrival {
-    began: Instant,
     /// All bytes, and those written, once that is known.
     bytes: OnceLock<(u64, Arc<AtomicU64>)>,
     over: CancellationToken,
@@ -146,18 +145,23 @@ fn dir(sh: &Shared, key: &str) -> PathBuf {
     sh.config.agent.state_dir.join("projects").join(key)
 }
 
-/// Whether the rest of `all` bytes arrives within `left`, at the speed of the first `elapsed`.
-fn in_time(all: u64, written: u64, elapsed: Duration, left: Duration) -> bool {
-    let rest = all.saturating_sub(written) as f64;
-    rest * elapsed.as_secs_f64() <= written as f64 * left.as_secs_f64()
+/// Whether the last `rest` bytes arrive within `left`, if `got` did in `elapsed`.
+fn in_time(rest: u64, got: u64, elapsed: Duration, left: Duration) -> bool {
+    rest as f64 * elapsed.as_secs_f64() <= got as f64 * left.as_secs_f64()
 }
 
-/// Whether one of `all` bytes is not worth waiting for any longer, `elapsed` after its fetch began
-/// and `quiet` after anything arrived.
-fn is_too_slow(all: u64, written: u64, elapsed: Duration, quiet: Duration, left: Duration) -> bool {
+/// Whether one of `all` bytes is not worth waiting for any longer, `elapsed` after the orb began
+/// to, when `before` had arrived, and `quiet` after anything did since.
+fn is_too_slow(
+    (all, written, before): (u64, u64, u64),
+    elapsed: Duration,
+    quiet: Duration,
+    left: Duration,
+) -> bool {
+    let (rest, got) = (all.saturating_sub(written), written.saturating_sub(before));
     left.is_zero()
         || (1..all).contains(&written) && quiet > crate::wait(STALLED)
-        || elapsed > crate::wait(JUDGE_AFTER) && !in_time(all, written, elapsed, left)
+        || elapsed > crate::wait(JUDGE_AFTER) && !in_time(rest, got, elapsed, left)
 }
 
 /// Sees to it that the project snapshot `orb` is to start from is here, if that can be in time.
@@ -197,7 +201,14 @@ pub(super) async fn have(
     };
     let until = ctx.work_deadline.checked_sub(SPARE);
     let mut said = false;
-    let mut last = (0, Instant::now());
+    // Others may have waited for it before this one, and in vain.
+    let joined = Instant::now();
+    let arrived = || {
+        let bytes = arrival.bytes.get();
+        bytes.map_or((1, 0), |(all, written)| (*all, written.load(Relaxed)))
+    };
+    let (_, before) = arrived();
+    let mut last = (before, joined);
     loop {
         tokio::select! {
             () = arrival.over.cancelled() => return None,
@@ -208,11 +219,8 @@ pub(super) async fn have(
         let left = until.map_or(Duration::ZERO, |u| {
             u.saturating_duration_since(Instant::now())
         });
-        let elapsed = arrival.began.elapsed();
-        let (all, written) = match arrival.bytes.get() {
-            Some((all, written)) => (*all, written.load(Relaxed)),
-            None => (1, 0),
-        };
+        let elapsed = joined.elapsed();
+        let (all, written) = arrived();
         if written > last.0 {
             last = (written, Instant::now());
         }
@@ -223,7 +231,7 @@ pub(super) async fn have(
                 &format!("fetching the project's snapshot, {} MiB", all >> 20),
             );
         }
-        if is_too_slow(all, written, elapsed, last.1.elapsed(), left) {
+        if is_too_slow((all, written, before), elapsed, last.1.elapsed(), left) {
             vm::log(ctx, "the project's snapshot does not arrive in time");
             tracing::warn!(orb = %orb.id, %key, mib = written >> 20, of_mib = all >> 20,
                 "a new orb does not wait for its project snapshot any longer");
@@ -239,7 +247,6 @@ fn start_fetch(
     image_ref: &str,
 ) -> Arc<Arrival> {
     let arrival = Arc::new(Arrival {
-        began: Instant::now(),
         bytes: OnceLock::new(),
         over: CancellationToken::new(),
     });
@@ -279,7 +286,20 @@ async fn fetch(
         orb_id,
         ..Default::default()
     };
-    let leave = within(objects::client(sh).await?.begin_snapshot(ask)).await?;
+    // A new orb waits for this, or else runs the project's setup.
+    let mut tries = 5;
+    let leave = loop {
+        tries -= 1;
+        match within(objects::client(sh).await?.begin_snapshot(ask.clone())).await {
+            Err(e) if tries > 0 && e.downcast_ref() == Some(&Unheard::Silent) => {
+                tracing::debug!(%key, error = %format!("{e:#}"), "asking for a project snapshot again");
+                if !objects::again(sh, Duration::from_secs(1)).await {
+                    return Err(e);
+                }
+            }
+            said => break said?,
+        }
+    };
     if leave.id.is_empty() {
         return Ok(false);
     }
@@ -323,7 +343,8 @@ async fn bring(
     );
     let (written, _end) = track(sh, id, leave.bytes).context("it is being fetched")?;
     let token = sh.draining.child_token();
-    let v = objects::Version::open(sh, &leave.id, &store, &manifest, &token).await?;
+    let contact = objects::Contact::new(sh).await?;
+    let v = objects::Version::open(sh, &contact, &leave.id, &store, &manifest, &token).await?;
     let raw = &v.manifest.meta;
     let meta: serde_json::Value = serde_json::from_slice(raw)?;
     ensure!(meta["key"] == key.as_str(), "it is another snapshot");
@@ -461,7 +482,9 @@ async fn put(sh: &Arc<Shared>, key: &str, leave: pb::BeginSnapshotResponse) -> R
         tries -= 1;
         match within(objects::client(sh).await?.end_snapshot(end.clone())).await {
             Err(e) if tries > 0 && !e.is::<orbd_store::remote::Final>() => {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                if !objects::again(sh, Duration::from_secs(5)).await {
+                    break Err(e);
+                }
             }
             said => break said,
         }
@@ -498,8 +521,9 @@ async fn store(
         meta: tokio::fs::read(dir.join("meta.json")).await?,
     };
     let (cancel, whole) = (Cancel::default(), Whole::default());
+    let contact = objects::Contact::new(sh).await?;
     let report = tokio::select! {
-        r = objects::upload(sh, &leave.id, &job, &access, &cancel, &whole) => r,
+        r = objects::upload(sh, &contact, &leave.id, &job, &access, &cancel, &whole) => r,
         () = sh.draining.cancelled() => {
             cancel.cancel();
             Err(Cancelled.into())
@@ -517,17 +541,23 @@ mod tests {
     fn a_fetch_is_judged_by_its_speed() {
         let s = Duration::from_secs;
         // A quarter in 20 s: the rest takes 60.
-        assert!(in_time(1000, 250, s(20), s(60)));
-        assert!(!in_time(1000, 250, s(20), s(59)));
+        assert!(in_time(750, 250, s(20), s(60)));
+        assert!(!in_time(750, 250, s(20), s(59)));
         // Nothing came: it never ends. All came: it is as good as there.
         assert!(!in_time(1000, 0, s(20), s(180)));
-        assert!(in_time(1000, 1000, s(20), s(1)));
+        assert!(in_time(0, 1000, s(20), s(1)));
 
         // Silence counts only in the middle.
-        let slow = |all, written, elapsed| is_too_slow(all, written, s(elapsed), s(11), s(60));
+        let slow = |all, written, elapsed| is_too_slow((all, written, 0), s(elapsed), s(11), s(60));
         assert!(slow(1000, 999, 14));
         assert!(!slow(1000, 0, 14) && slow(1000, 0, 16));
         assert!(!slow(1000, 1000, 100));
-        assert!(is_too_slow(1000, 1000, s(1), s(0), s(0)), "no time is left");
+        assert!(
+            is_too_slow((1000, 1000, 0), s(1), s(0), s(0)),
+            "no time is left"
+        );
+        // What came before the orb waited says nothing of the speed now.
+        assert!(is_too_slow((1000, 900, 900), s(16), s(1), s(60)));
+        assert!(!is_too_slow((1000, 950, 900), s(16), s(1), s(60)));
     }
 }

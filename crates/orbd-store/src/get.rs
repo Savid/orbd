@@ -158,7 +158,7 @@ pub async fn check(
                     return Ok(());
                 }
                 let r = async {
-                    let b = store.get_range(&name, s.range.clone()).await?;
+                    let b = cancel.or(store.get_range(&name, s.range.clone())).await?;
                     total.fetch_add(b.len() as u64, Ordering::Relaxed);
                     done.fetch_add(b.len() as u64, Ordering::Relaxed);
                     blocking(move || open_span(&keys, &s, &name, size, b, |_, _| cancel.check()))
@@ -227,7 +227,7 @@ async fn fill(
             let (total, name) = (&total, s.pack.name(scope));
             async move {
                 cancel.check()?;
-                let b = store.get_range(&name, s.range.clone()).await;
+                let b = cancel.or(store.get_range(&name, s.range.clone())).await;
                 let b = b.map_err(|e| crate::bad(e, &name))?;
                 total.fetch_add(b.len() as u64, Ordering::Relaxed);
                 blocking(move || {
