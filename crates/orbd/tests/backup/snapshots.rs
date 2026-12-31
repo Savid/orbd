@@ -59,11 +59,11 @@ fn publish(c: &Cluster, orb: &str, snap: &[(&str, &str)]) {
 /// The snapshot `SNAP` of `mib` MiB, published on agent-a from `amp-1` and stored. Agent-b is
 /// there too.
 fn published(store: &Store, mib: u64) -> Cluster {
-    published_in(Cluster::new(&[A, B], 4), store, mib)
+    published_in(Cluster::new(&[A, B], 4), store, &[A, B], mib)
 }
-fn published_in(c: Cluster, store: &Store, mib: u64) -> Cluster {
-    let c = asleep_in(c, store, &[A, B], mib, "");
-    for a in [A, B] {
+fn published_in(c: Cluster, store: &Store, agents: &[&str], mib: u64) -> Cluster {
+    let c = asleep_in(c, store, agents, mib, "");
+    for a in agents {
         // Where VMs have theirs: without it nothing is known to be unused.
         std::fs::create_dir_all(state_dir(&c, a).join("orbs")).unwrap();
     }
@@ -259,67 +259,116 @@ fn snapshots_make_room() {
     assert_eq!(fetched(&c, A), 1);
 }
 
-/// Agent-a alone, on a disk of which so many MiB are free beside the snapshot, which takes 100
-/// or more. Its orbs have 64 MiB of memory. `first` runs while there is room.
+/// The memory of an orb on a host that [`full_of_cache`] made, and what is free there beside the
+/// snapshot, in MiB: too little to save the orb. The snapshot has room for two.
+const MEMORY: u64 = 12;
+const FREE: u64 = 8;
+
+/// Agent-a alone, on a disk with so many MiB free beside the snapshot, which takes 20 or a little
+/// more. `first` runs while there is room, and before agent-a has `failpoints`.
 fn full_of_cache(
     store: &Store,
     free: u64,
     reserve_gib: &str,
+    failpoints: &str,
     first: impl FnOnce(&Cluster),
 ) -> Cluster {
-    let c = Cluster::new(&[A, B], 4);
-    c.patient();
+    let c = Cluster::new(&[A], 4);
     let path = c.root().join("coordinator.yaml");
     let mut yaml = std::fs::read_to_string(&path).unwrap();
     for (from, to) in [
-        ("memory_mib: 2048", "memory_mib: 64"),
+        ("memory_mib: 2048", &*format!("memory_mib: {MEMORY}")),
         ("headroom_gib: 1", "headroom_gib: 0"),
     ] {
         assert!(yaml.contains(from));
         yaml = yaml.replace(from, to);
     }
     std::fs::write(&path, yaml).unwrap();
-    let mut c = published_in(c, store, 100);
-    c.kill_agent(B);
+    let mut c = published_in(c, store, &[A], 20);
     first(&c);
     c.kill_agent(A);
-    let free = free + takes(&snapshot_dir(&c, A, SNAP));
-    let free = format!("agent::disk_free=return({free})");
-    c.start_agent_with(A, &free, &[("ORBD_DISK_RESERVE_GIB", reserve_gib)]);
+    let all = free + takes(&snapshot_dir(&c, A, SNAP));
+    let failpoints = format!("agent::disk_free=return({all});{failpoints}");
+    c.start_agent_with(A, &failpoints, &[("ORBD_DISK_RESERVE_GIB", reserve_gib)]);
     c.wait_connected(1);
-    // It has asked what the store has, and said how much is free, which it does every 5 s.
-    std::thread::sleep(Duration::from_secs(5) + A_WHILE);
+    wait_until(LONG, "the snapshot to count as free", || {
+        reported_free(&c) >= all - 1
+    });
     c
 }
 
-/// Where cache fills the disk, orbs keep their memory as they go to sleep: both need more than is
-/// free.
-#[test]
-fn cache_yields_to_a_sleep() {
-    let store = Store::new("");
-    let c = full_of_cache(&store, 50, "0", |c| {
-        assert_ok(&c.dispatch("spawn", "amp-2", &[]), "spawn");
-    });
-    let here = snapshot_dir(&c, A, SNAP);
+/// The MiB that agent-a last said are free; 0 if it did not yet.
+fn reported_free(c: &Cluster) -> u64 {
+    let metrics = c.metrics().unwrap_or_default();
+    let name = "orbd_agent_disk_free_bytes{agent=\"agent-a\"} ";
+    let bytes = metrics.lines().find_map(|l| l.strip_prefix(name));
+    bytes.map_or(0, |b| b.parse::<f64>().unwrap() as u64 / MIB)
+}
+
+/// `amp-2` on agent-a keeps its memory, for which the snapshot goes.
+fn sleeps_and_wakes(c: &Cluster) {
+    let here = snapshot_dir(c, A, SNAP);
     assert!(here.exists());
     assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
     assert!(!here.exists());
     let orb = || {
-        load_orb_state(&state_dir(&c, A), c.orb_id("amp-2"))
+        load_orb_state(&state_dir(c, A), c.orb_id("amp-2"))
             .unwrap()
             .unwrap()
     };
     let was = orb().counters;
     assert_eq!((was.checkpoints, was.cold_stops), (1, 0));
-    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "wake");
+    // The coordinator hears of the room within a second.
+    let wake = || c.dispatch("spawn", "amp-2", &[]).code == 0;
+    wait_until(LONG, "the wake", wake);
     assert_eq!(orb().counters.boots, was.boots, "its programs go on");
 }
 
-/// Nor is a wake refused there, 10 MiB below the reserve.
+/// Where cache fills the disk, orbs keep their memory as they go to sleep, also while nobody says
+/// what the store has. Only for that does the copy go then, and no new orb is placed on its room.
+#[test]
+fn cache_yields_to_a_sleep() {
+    let store = Store::new("");
+    // Asks every second.
+    let mut c = full_of_cache(&store, FREE, "0", "waits=return(300)", |c| {
+        assert_ok(&c.dispatch("spawn", "amp-2", &[]), "spawn");
+    });
+    store.fake.as_ref().unwrap().with(|s| s.fail = Some(503));
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    unused_for(&snapshot_dir(&c, A, SNAP), 300);
+    wait_until(LONG, "the snapshot to count no more", || {
+        (1..=FREE).contains(&reported_free(&c))
+    });
+    std::thread::sleep(A_WHILE); // it is looked for what is due
+    let job = c.dispatch("spawn", "amp-3", &[]);
+    assert!(job.stderr.contains("disk: needs"), "{}", job.stderr);
+    sleeps_and_wakes(&c);
+}
+
+/// An orb that would need its snapshot for as long as it lives (QEMU) starts from its image if
+/// running orbs can only be saved in the snapshot's room.
+#[test]
+fn no_orb_is_built_on_what_sleeps_need() {
+    let store = Store::new("");
+    let c = full_of_cache(
+        &store,
+        FREE,
+        "0",
+        "fake::builds_on_snapshots=return",
+        |_| {},
+    );
+    assert_ok(&c.dispatch("spawn", "amp-2", &[SNAP[0], TIME]), "spawn");
+    assert!(!payload(&c, A, "amp-2").exists());
+    sleeps_and_wakes(&c);
+}
+
+/// Nor is a wake refused there, just below the reserve.
 #[test]
 fn cache_yields_to_a_wake() {
     let store = Store::new("");
-    let c = full_of_cache(&store, 1024 - 10, "1", |_| {});
+    let c = full_of_cache(&store, 1024 - 2, "1", "", |_| {});
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
     assert!(!snapshot_dir(&c, A, SNAP).exists());
 }
@@ -328,7 +377,7 @@ fn cache_yields_to_a_wake() {
 #[test]
 fn cache_yields_to_a_new_orb() {
     let store = Store::new("");
-    let c = full_of_cache(&store, 1024 - 10, "1", |_| {});
+    let c = full_of_cache(&store, 1024 - 2, "1", "", |_| {});
     // Not to be fetched again, should it have gone before.
     store.fake.as_ref().unwrap().with(|s| s.fail = Some(503));
     assert_ok(&c.dispatch("spawn", "amp-2", &[SNAP[0], TIME]), "spawn");

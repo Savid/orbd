@@ -326,9 +326,9 @@ fn enough(mut all: Vec<Cached>, short: u64) -> Vec<Cached> {
     all
 }
 
-async fn cached_here(sh: &Shared) -> Vec<Cached> {
+async fn cached_here(sh: &Shared, stored: HashMap<String, bool>) -> Vec<Cached> {
     let state = sh.config.agent.state_dir.clone();
-    let (stored, wanted) = (sh.snapshots.stored(), sh.snapshots.wanted());
+    let wanted = sh.snapshots.wanted();
     if stored.is_empty() {
         return Vec::new();
     }
@@ -343,11 +343,14 @@ async fn cached_here(sh: &Shared) -> Vec<Cached> {
 }
 
 /// Counts what [`need`] could free now, which the coordinator is told is free. That is nothing
-/// where disks share blocks (reflinks).
+/// where disks share blocks (reflinks), or while nobody says what the store has.
 pub(super) async fn count_cache(sh: &Shared) {
     let bytes = match reflink::expected() {
         true => 0,
-        false => cached_here(sh).await.iter().map(|c| c.bytes).sum(),
+        false => {
+            let all = cached_here(sh, sh.snapshots.stored()).await;
+            all.iter().map(|c| c.bytes).sum()
+        }
     };
     sh.disk_cached.store(bytes, Relaxed);
 }
@@ -355,31 +358,45 @@ pub(super) async fn count_cache(sh: &Shared) {
 /// Deletes project snapshots that the store has too, so that `want` bytes are free above the
 /// agent's reserve. None that was used lately.
 pub(super) async fn make_room(sh: &Arc<Shared>, want: u64) {
-    give_way(sh, REPLACED_IDLE, move |sh| sh.room_short(want)).await;
+    give_way(sh, false, move |sh| sh.room_short(want)).await;
 }
 
-/// The same so that `bytes` are free in all, for what cannot do without: any goes for that.
+/// The same so that `bytes` are free in all, for what cannot do without: any goes for that, also
+/// while nobody says whether the store still has it. At worst an orb starts from its image then.
 pub(super) async fn need(sh: &Arc<Shared>, bytes: u64) {
     let short = move |sh: &Shared| bytes.saturating_sub(sh.disk_stats().0);
-    give_way(sh, Duration::ZERO, short).await;
+    give_way(sh, true, short).await;
 }
 
 /// Frees `bytes` in all for one who writes them now, or better what all running orbs need to be
 /// saved, as they may be at once. Returns what is free then.
 pub(super) async fn room_to_write(sh: &Arc<Shared>, bytes: u64) -> u64 {
-    let running = sh.reserved_total().memory_bytes;
-    need(sh, bytes.max(running.saturating_add(sh.disk_committed()))).await;
+    need(sh, bytes.max(to_save(sh))).await;
     need(sh, bytes).await;
     sh.disk_stats().0
 }
 
-/// Deletes those unused for `idle`, the least recently used first, until nothing is `short`. None
-/// if that is not enough, or frees nothing.
-async fn give_way(
-    sh: &Arc<Shared>,
-    idle: Duration,
-    short: impl Fn(&Shared) -> u64 + Send + 'static,
-) {
+/// What saving all running orbs, and what is committed, takes.
+fn to_save(sh: &Shared) -> u64 {
+    let running = sh.reserved_total().memory_bytes;
+    running.saturating_add(sh.disk_committed())
+}
+
+/// Whether one more orb may be built on the snapshot `key`, which then stays as long as the orb.
+/// Not if its room was counted as free, and all running orbs could not be saved without that.
+pub(super) async fn may_stay(sh: &Arc<Shared>, key: &str) -> bool {
+    let all = to_save(sh).saturating_add(crate::runtime::qemu::CHECKPOINT_MARGIN);
+    need(sh, all).await;
+    sh.disk_stats().0 >= all
+        || reflink::expected()
+        || !sh.snapshots.last_stored().contains_key(key)
+        || orb_bases(&sh.config.agent.state_dir)
+            .is_ok_and(|b| b.contains(&format!("projects/{key}")))
+}
+
+/// Deletes the least recently used first until nothing is `short`; none if that is not enough, or
+/// frees nothing. Those used lately, or stored for all that is known, only if it is a `must`.
+async fn give_way(sh: &Arc<Shared>, must: bool, short: impl Fn(&Shared) -> u64 + Send + 'static) {
     if short(sh) == 0 || reflink::expected() {
         return;
     }
@@ -387,8 +404,12 @@ async fn give_way(
     // Goes on if nobody waits for it any more: what is in the trash must go.
     let made = sh.tasks.clone().spawn(async move {
         let _one = sh.snapshots.making_room.lock().await;
-        let mut all = cached_here(&sh).await;
-        all.retain(|c| c.unused >= idle);
+        let stored = match must {
+            true => sh.snapshots.last_stored(),
+            false => sh.snapshots.stored(),
+        };
+        let mut all = cached_here(&sh, stored).await;
+        all.retain(|c| must || c.unused >= REPLACED_IDLE);
         let doomed = enough(all, short(&sh));
         if doomed.is_empty() {
             return;

@@ -109,7 +109,7 @@ const SUN_PATH_MAX: usize = if cfg!(target_os = "linux") { 108 } else { 104 };
 /// How long a cold stop waits for a clean guest shutdown before quitting QEMU.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// Checkpoint headroom beyond guest RAM (device state, ROMs, stream framing).
-const CHECKPOINT_MARGIN: u64 = 256 * MIB;
+pub(crate) const CHECKPOINT_MARGIN: u64 = 256 * MIB;
 const POLL: Duration = Duration::from_millis(100);
 
 /// The `-name` value carrying the launch nonce; matched in `/proc/<pid>/cmdline` and QMP.
@@ -1423,6 +1423,10 @@ impl Runtime for QemuRuntime {
             // user network.
             egress_policy: cfg!(target_os = "linux") && super::vm::egress::enforced(),
         }
+    }
+
+    fn builds_on_snapshots(&self) -> bool {
+        true
     }
 
     /// Macs stay off the store.

@@ -1197,6 +1197,15 @@ impl Run {
                     }
                 };
                 let mut missing = gave_up.unwrap_or("missing");
+                let may_start = match &self.orb().spec.initial_disk {
+                    InitialDiskSource::ProjectSnapshot { snapshot, .. }
+                        if self.rt.builds_on_snapshots() =>
+                    {
+                        let may = super::gc::may_stay(&self.sh, snapshot.key.as_str());
+                        crate::runtime::vm::bounded(&self.ctx, may).await?
+                    }
+                    _ => true,
+                };
                 self.check()?;
                 if !planned_new {
                     self.progress.start = Some(StartPlan {
@@ -1210,14 +1219,14 @@ impl Run {
                         .await?;
                 }
                 self.log("creating disk and booting");
-                let mut result = self
-                    .rt
-                    .start(
-                        self.orb(),
-                        StartSource::NewDisk(self.orb().spec.initial_disk.clone()),
-                        &self.ctx,
-                    )
-                    .await;
+                let src = StartSource::NewDisk(self.orb().spec.initial_disk.clone());
+                let mut result = match may_start {
+                    true => self.rt.start(self.orb(), src, &self.ctx).await,
+                    false => Err(RuntimeError::InsufficientDisk(
+                        "running orbs could not be saved if the project snapshot had to stay"
+                            .into(),
+                    )),
+                };
                 // The coordinator placed this orb here for a project snapshot the host
                 // no longer has: start from the spawn's image instead of failing forever.
                 let mut fell_back = false;
