@@ -35,6 +35,8 @@
 //!   database that has the memory's keys may be lost only for now.
 //! * Records go before what they name, and memory's key before the memory. What is left of memory
 //!   without a key is of no use to anybody: it has no other day to wait for ([`GOING`]).
+//! * All that is stored under the task of memory that is needed stays with it, and its day begins
+//!   for all of it at once.
 //! * It never holds up a sleep or a wake: a failure is told and tried again an hour later.
 
 use super::super::Inner;
@@ -114,6 +116,8 @@ pub(super) struct Clearing {
     before: HashMap<String, Duration>,
     /// All was compared, and that is still to be written down.
     unsaved: bool,
+    /// What was written down is from before the last listing, and could not be deleted yet.
+    outdated: bool,
     /// What was listed of project snapshots from when on, still to be looked at.
     snapshots: Option<(Vec<String>, u64)>,
 }
@@ -293,6 +297,11 @@ impl Backups {
                 .filter(|_| n.memory.as_ref() == Some(name))
             {
                 keep.extend(objects(&r.scope, &m.manifest, &m.packs).map(|(n, _)| n));
+                // What its upload left beside it, as the manifests it wrote on the way, goes with
+                // it: the key goes with the first object of a task.
+                let task = hex::encode(m.manifest.task);
+                let beside = |n: &&String| object(n, &scope).is_some_and(|(t, _)| t == task);
+                keep.extend(listed.iter().filter(beside).cloned());
             }
         }
         keep.extend(n.place.clone().filter(|_| !word_is_old));
@@ -384,9 +393,8 @@ impl Inner {
         if state.left.is_empty() && state.listed.is_none_or(|t| t.elapsed() >= every) {
             // If this ends before all is compared, nobody knows whether something was needed.
             state.unsaved = false;
-            self.db
-                .call(|c| Ok(c.execute("DELETE FROM unneeded", [])?))
-                .await?;
+            state.outdated = true;
+            self.drop_outdated(state, true).await;
             state.listed = Some(Instant::now());
             let mut sizes: HashMap<String, u64> = HashMap::new();
             let (mut snapshots, began) = (Vec::new(), unix_ms_now());
@@ -420,6 +428,9 @@ impl Inner {
             self.db.call(move |c| gone(c, &tasks)).await?;
             state.unsaved = true;
             crate::crash_point!("coordinator::clear::listed");
+        }
+        if state.outdated {
+            self.drop_outdated(state, false).await;
         }
         let at = state.listed.unwrap_or_else(Instant::now);
         let started = Instant::now();
@@ -504,7 +515,9 @@ impl Inner {
         if state.left.is_empty() && state.unsaved {
             state.unsaved = false;
             state.before.clear();
-            if let Err(e) = self.save_unneeded(b, state, at).await {
+            let saved = self.save_unneeded(b, state, at).await;
+            state.outdated &= saved.is_err();
+            if let Err(e) = saved {
                 // Then the day begins anew after a restart: no reason to clear nothing at all.
                 tracing::warn!(error = %format!("{e:#}"), "what nothing in the store needs cannot be written down");
             }
@@ -518,11 +531,25 @@ impl Inner {
         Ok(())
     }
 
+    /// Deletes what was written down before the last listing. If that fails, clearing goes on, as
+    /// this process does not count it, and it is tried again at each step. The next process does not
+    /// count what it cannot delete either ([`Clearing::begin`]).
+    async fn drop_outdated(&self, state: &mut Clearing, tell: bool) {
+        let gone = self
+            .db
+            .call(|c| Ok(c.execute("DELETE FROM unneeded", [])?))
+            .await;
+        state.outdated = gone.is_err();
+        if let Err(e) = gone
+            && tell
+        {
+            tracing::warn!(error = %format!("{e:#}"), "what nothing in the store needed before cannot be deleted here");
+        }
+    }
+
     /// Writes down what nothing needs, all of the listing from `at` being compared.
     async fn save_unneeded(&self, b: &Backups, state: &Clearing, at: Instant) -> Result<()> {
-        let Some(claim) = b.claimed() else {
-            return Ok(());
-        };
+        let claim = b.claimed().context("the store is another coordinator's")?;
         let ms = |s: &Since| s.long(at).as_millis().min(i64::MAX as u128) as i64;
         let all: Vec<(String, i64)> = state
             .since
@@ -547,16 +574,26 @@ impl Inner {
 }
 
 /// The keys of the memory of `orb` that is among `names`, and of what never was all there: no
-/// backup of it is under way. False if there is a doubt about it by now. More of that memory may be
-/// left in the store than `names`, also if this fails or ends: what it is stays known.
+/// backup of it is under way. False if there is a doubt about it by now, or if the orb sleeps with
+/// that memory. More of it may be left in the store than `names`, also if this fails or ends: what
+/// it is stays known.
 fn forget(c: &mut Connection, orb: OrbId, names: &[String]) -> Result<bool> {
     let (id, scope) = (orb.to_string(), format!("orb-{orb}"));
     let tx = c.transaction()?;
     if super::doubt(&tx, orb)?.is_some() {
         return Ok(false);
     }
+    let at = store::get_orb(&tx, orb)?.map(|o| At::of(&o));
     let tasks = names.iter().filter_map(|n| object(n, &scope));
     for task in tasks.map(|(t, _)| t).collect::<HashSet<_>>() {
+        if let Some(At::Store(v)) = &at {
+            let sql = "SELECT 1 FROM memories m JOIN backups b ON b.name = m.backup
+                       WHERE m.task = ?1 AND b.orb_id = ?2 AND b.version = ?3";
+            if tx.prepare_cached(sql)?.exists([task, &id, &v.0])? {
+                tracing::error!(%orb, task, "the memory that it sleeps with was to be deleted: nothing of it is");
+                return Ok(false);
+            }
+        }
         let sql = "UPDATE memories SET backup = ?2, sealed = x'' WHERE task = ?1";
         tx.execute(sql, [task, GOING])?;
     }

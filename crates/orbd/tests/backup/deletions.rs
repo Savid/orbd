@@ -208,10 +208,10 @@ fn a_whole_record_that_a_listing_lacked() {
     });
     let whole = last_full(&store);
     c.kill_agent(A);
-    s.with(|s| s.hide = Some(whole.clone()));
+    s.with(|s| s.hide = vec![whole.clone()]);
     wipe(&mut c, TIMES);
     store_open(&c);
-    s.with(|s| s.hide = None);
+    s.with(|s| s.hide.clear());
     assert_ok(&c.admin(&["agent", "confirm-hosts"]), "confirm-hosts");
     std::thread::sleep(CLEARED);
     assert!(store.names("records/").contains(&whole));
@@ -400,8 +400,8 @@ fn unneeded(c: &Cluster) -> Vec<String> {
 
 /// The coordinator runs until it has written down that nothing needs `stray`, and ends. Then it had
 /// seen that for a day.
-fn a_day_passes(c: &mut Cluster, stray: &String) {
-    restart(c, SOON, 1);
+fn a_day_passes(c: &mut Cluster, stray: &String, agents: usize) {
+    restart(c, SOON, agents);
     wait_until(LONG, "what nothing needs, written down", || {
         unneeded(c).contains(stray)
     });
@@ -471,7 +471,7 @@ fn the_day_goes_on_after_a_restart() {
     let (mut c, stray) = with_stray(&store);
     let needed = store.names("data/");
     let needed: Vec<_> = needed.into_iter().filter(|n| *n != stray).collect();
-    a_day_passes(&mut c, &stray);
+    a_day_passes(&mut c, &stray, 1);
     // Whatever the database says of what is needed.
     let (now, claim) = (db(&c), "SELECT DISTINCT claim FROM unneeded");
     let claim: String = now.query_row(claim, [], |r| r.get(0)).unwrap();
@@ -496,7 +496,7 @@ fn the_day_goes_on_after_a_restart() {
 fn the_day_begins_anew_after_another_owner() {
     let store = Store::new("");
     let (mut c, stray) = with_stray(&store);
-    a_day_passes(&mut c, &stray);
+    a_day_passes(&mut c, &stray, 1);
     let last = store.names("owners/").pop().unwrap();
     let mut p: Vec<&str> = last["owners/".len()..].split('-').collect();
     let number = format!("{:06}", p[0].parse::<u64>().unwrap() + 1);
@@ -510,7 +510,7 @@ fn the_day_begins_anew_after_another_owner() {
 fn the_day_begins_anew_after_a_listing_cut_short() {
     let store = Store::new("");
     let (mut c, stray) = with_stray(&store);
-    a_day_passes(&mut c, &stray);
+    a_day_passes(&mut c, &stray, 1);
     // At the first listing, and at one after what the first showed was written down.
     for nth in ["1*return", "1*off->1*return"] {
         let dies = format!("{SOON};coordinator::clear::listed={nth}");
@@ -526,7 +526,7 @@ fn the_day_begins_anew_after_a_listing_cut_short() {
 fn the_day_begins_anew_with_an_old_database() {
     let store = Store::new("");
     let (mut c, stray) = with_stray(&store);
-    a_day_passes(&mut c, &stray);
+    a_day_passes(&mut c, &stray, 1);
     let sql = "DELETE FROM places";
     db(&c).execute(sql, []).unwrap();
     let sql = "DELETE FROM backups";
@@ -682,7 +682,8 @@ fn large_memory_goes_soon() {
     assert!(said(&j).contains("the orb woke from memory, with its programs"));
 }
 
-/// What nothing needs cannot be written down: the rest is cleared all the same, snapshots too.
+/// What nothing needs cannot be written down, nor what was be deleted: the store is cleared all the
+/// same, of snapshots too.
 #[test]
 fn it_clears_what_it_cannot_write_down() {
     let store = Store::new("");
@@ -690,7 +691,10 @@ fn it_clears_what_it_cannot_write_down() {
     c.kill_coordinator();
     let sql = "CREATE TABLE IF NOT EXISTS unneeded (
                    name TEXT PRIMARY KEY, claim TEXT NOT NULL, for_ms INTEGER NOT NULL);
+               INSERT INTO unneeded VALUES ('before', 'a claim', 1);
                CREATE TRIGGER no BEFORE INSERT ON unneeded
+               BEGIN SELECT RAISE(ABORT, 'no room'); END;
+               CREATE TRIGGER nor BEFORE DELETE ON unneeded
                BEGIN SELECT RAISE(ABORT, 'no room'); END;";
     db(&c).execute_batch(sql).unwrap();
     let snapshot = format!("data/snap-{0}/{0}/{0}", "ab".repeat(16));
@@ -703,7 +707,19 @@ fn it_clears_what_it_cannot_write_down() {
         !names.contains(&stray) && !names.contains(&snapshot)
     });
     assert!(c_log(&c).contains("cannot be written down"));
+    assert!(!c_log(&c).contains("the store is not cleared"));
     store.check(&c);
+
+    // What is from before goes as soon as it can, long before the next listing.
+    c.kill_coordinator();
+    assert!(unneeded(&c).contains(&"before".to_owned()));
+    let failed = |c: &Cluster| c_log(c).matches("needed before cannot be deleted").count();
+    let before = failed(&c);
+    c.start_coordinator("coordinator::clear::times=return(1000/1000)");
+    wait_until(LONG, "a listing", || failed(&c) > before);
+    std::thread::sleep(CLEARED);
+    db(&c).execute_batch("DROP TRIGGER nor;").unwrap();
+    wait_until(LONG, "that to go", || unneeded(&c).is_empty());
 }
 
 /// The store lacks a record that this database has. A try to open it sees that, writes the record
@@ -715,7 +731,7 @@ fn the_day_begins_anew_though_the_next_try_finds_nothing() {
     use_it(&c, 1);
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     wait_backup(&c);
-    a_day_passes(&mut c, &stray);
+    a_day_passes(&mut c, &stray, 1);
     let mut full = store.names("records/");
     full.retain(|n| n.ends_with("-full"));
     let lost = full.pop().unwrap();
@@ -792,7 +808,7 @@ fn an_old_database_and_a_listing_that_lacks_a_statement() {
     c.kill_agent(B);
     put_db_back(&c, &[Some(std::fs::read(&copy).unwrap()), None, None]);
     let s = store.fake.as_ref().unwrap();
-    s.with(|s| s.hide = places.into_iter().max());
+    s.with(|s| s.hide = places.into_iter().max().into_iter().collect());
     c.start_coordinator(LOOKS);
     store_open(&c);
     wait_until(LONG, "what the old database says, to count", || {
@@ -801,7 +817,7 @@ fn an_old_database_and_a_listing_that_lacks_a_statement() {
     std::thread::sleep(2 * CLEARED);
     assert_eq!(store.names("data/"), data);
     // Another listing has it.
-    s.with(|s| s.hide = None);
+    s.with(|s| s.hide.clear());
     wait_until(LONG, "its data to be needed again", || {
         !unneeded(&c).contains(&data[0])
     });
@@ -811,4 +827,126 @@ fn an_old_database_and_a_listing_that_lacks_a_statement() {
         "not only while it compares"
     );
     assert_eq!(store.names("data/"), data);
+}
+
+/// All that is stored under the task of the memory that the orb sleeps with, or did last.
+fn of_memory(store: &Store, c: &Cluster) -> (String, Vec<String>) {
+    let memory = &record(store, c)["memory"]["manifest"];
+    let memory: Ref = serde_json::from_value(memory.clone()).unwrap();
+    let task = hex::encode(memory.task);
+    let of_it = format!("data/orb-{}/{task}/", c.orb_id("amp-1"));
+    let names = store.fake.as_ref().unwrap().names(&of_it);
+    (of_it, names)
+}
+
+fn with_its_programs(c: &Cluster) {
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "spawn");
+    let says = "the orb woke from memory, with its programs";
+    assert!(said(&j).contains(says), "{}", said(&j));
+}
+
+/// The upload of large memory writes manifests on the way, which no record names. After a day the
+/// orb still wakes with its programs on another host.
+#[test]
+fn memory_stays_with_what_its_upload_left() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    stored_on(&c, A);
+    for a in [A, B] {
+        c.kill_agent(a);
+        c.start_agent(a, "agent::upload::small=return");
+    }
+    c.wait_connected(2);
+    use_it(&c, 1);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    wait_backup(&c);
+    let (_, names) = of_memory(&store, &c);
+    let packs = record(&store, &c)["memory"]["packs"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!(names.len() > packs + 1, "manifests between: {names:?}");
+    restart(&mut c, TIMES, 2);
+    std::thread::sleep(2 * CLEARED);
+    store.check(&c);
+    let on = info(&c)["copies_on"][0].as_str().unwrap().to_owned();
+    c.kill_agent(if on == A { A } else { B });
+    c.wait_connected(1);
+    with_its_programs(&c);
+}
+
+/// An orb asleep for a day with one more object beside its memory, as an earlier try leaves it, and
+/// a restart late in that day. `lacks`: listings leave out the memory itself.
+fn a_day_beside_memory(store: &Store, lacks: bool) -> Cluster {
+    let mut c = asleep(store, &[A, B], 3);
+    stored_on(&c, A);
+    let s = store.fake.as_ref().unwrap();
+    let (of_it, named) = of_memory(store, &c);
+    if lacks {
+        s.with(|s| s.hide = named);
+    }
+    let left = format!("{of_it}{}", "ab".repeat(16));
+    // That a day passes is seen by this one.
+    let stray = format!("data/orb-{}/{1}/{1}", c.orb_id("amp-1"), "cd".repeat(16));
+    store.put(&left);
+    store.put(&stray);
+    a_day_passes(&mut c, &stray, 2);
+    restart(&mut c, SOON, 2);
+    wait_until(LONG, "the stray object to go", || {
+        !store.names("data/").contains(&stray)
+    });
+    std::thread::sleep(CLEARED);
+    s.with(|s| s.hide.clear());
+    c
+}
+
+#[test]
+fn memory_stays_with_what_was_left_beside_it() {
+    std::thread::scope(|s| {
+        for lacks in [false, true] {
+            s.spawn(move || {
+                let store = Store::new("");
+                let mut c = a_day_beside_memory(&store, lacks);
+                store.check(&c);
+                c.kill_agent(A);
+                c.wait_connected(1);
+                with_its_programs(&c);
+            });
+        }
+    });
+}
+
+/// After that day the orb wakes and its host is lost, or it is deleted: it can still be restored with
+/// its memory. A day begins then for all of that.
+#[test]
+fn memory_has_a_day_of_its_own() {
+    std::thread::scope(|s| {
+        for deleted in [false, true] {
+            s.spawn(move || {
+                let store = Store::new("");
+                let mut c = a_day_beside_memory(&store, false);
+                let (of_it, names) = of_memory(&store, &c);
+                let what = if deleted { "delete" } else { "spawn" };
+                assert_ok(&c.dispatch(what, "amp-1", &[]), what);
+                wait_until(LONG, "its memory not to be needed", || {
+                    let now = unneeded(&c);
+                    names.iter().all(|n| now.contains(n))
+                });
+                std::thread::sleep(CLEARED);
+                assert_eq!(store.fake.as_ref().unwrap().names(&of_it), names);
+                let how = if deleted {
+                    "--deleted"
+                } else {
+                    "--lose-changes"
+                };
+                if !deleted {
+                    let on = info(&c)["agent_id"].as_str().unwrap().to_owned();
+                    lose(&mut c, if on == A { A } else { B });
+                }
+                assert_ok(&c.admin(&["orb", "restore", "amp-1", how]), "restore");
+                with_its_programs(&c);
+            });
+        }
+    });
 }
