@@ -97,12 +97,15 @@ Orbs on a host go on, sleep and wake there. Those that only the store has wait u
 
 ## Watch the size
 
-orbd deletes what no orb needs any more, about a day later. The memory of an earlier sleep goes sooner:
-within about two hours after the orb is stored again. The day goes on after a restart of the coordinator.
-It begins anew after another coordinator, or an older orbd, used the store, and if the coordinator's
-database and the store do not fit together, as after an old copy of only one of them is put back.
-While anything about an orb is in doubt, all of it stays. For a warning at a size, set
-`warn_gib`.
+orbd deletes what no orb needs any more, about a day later. The memory of an earlier sleep goes sooner,
+usually within two hours after the orb is stored again.
+
+The day goes on after a restart of the coordinator, but its last three hours have to pass without one: a
+coordinator that restarts more often clears only the memory of earlier sleeps. The day begins anew after
+another coordinator, or an older orbd, used the store, and if the coordinator's database and the store do
+not fit together, as after an old copy of only one of them is put back.
+
+While anything about an orb is in doubt, all of it stays. For a warning at a size, set `warn_gib`.
 
 **Never delete anything there by hand.**
 

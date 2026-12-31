@@ -22,6 +22,11 @@
 //!   the last process ended before it had compared all of its last listing, or failed to; and if
 //!   the store was closed here and is opened again. Copies of both from one moment are what they
 //!   were then, and so is the time that had passed.
+//! * An old copy of the database can look right all the same: a listing may leave out the one
+//!   statement that an orb was restored. So the last hours of the day ([`ITSELF`]) are always this
+//!   process's own, in several listings. Not for memory that was replaced: it is so for good. The
+//!   newer whole backup is known here, records only get higher numbers, and none is ever restored
+//!   but the last whole one.
 //! * With any doubt about an orb ([`super::doubt`]) nothing of it is touched, and its day begins
 //!   anew. Nor is anything of one that a host is just storing, fetching or checking.
 //! * A record that a listing lacks is read, and written again if it is lost. One that is not known
@@ -45,6 +50,8 @@ use std::time::{Duration, Instant};
 
 /// How long nothing may have needed what is deleted.
 const KEEP: Duration = Duration::from_secs(24 * 3600);
+/// How much of that a process has to see itself, whatever the last one saw.
+const ITSELF: Duration = Duration::from_secs(3 * 3600);
 /// And memory that a later backup replaced.
 const SOON: Duration = Duration::from_secs(3600);
 /// How long the store keeps what says that an orb was deleted, before it is not needed.
@@ -63,17 +70,19 @@ pub(crate) const TABLE: &str = "CREATE TABLE IF NOT EXISTS unneeded (
 /// The `backup` of memory whose key is gone, until all of it is: no record has this name.
 const GOING: &str = "";
 
-/// How often, [`KEEP`] and [`SOON`].
-fn times() -> (Duration, Duration, Duration) {
-    // Seconds, `every/keep/soon`; without the last, that is as `keep`.
+/// How often, [`KEEP`], [`SOON`] and [`ITSELF`].
+fn times() -> (Duration, Duration, Duration, Duration) {
+    // Seconds, `every/keep/soon/itself`. Without `soon`, that is as `keep`; without `itself`, three
+    // times `every`, as it is here.
     fail::fail_point!("coordinator::clear::times", |v| {
         let v = v.unwrap_or_default();
         let mut v = v.split('/').map(|n| n.parse().expect("seconds"));
         let mut next = || v.next().map(Duration::from_secs);
         let (every, keep) = (next().expect("two numbers"), next().expect("two numbers"));
-        (every, keep, next().unwrap_or(keep))
+        let soon = next().unwrap_or(keep);
+        (every, keep, soon, next().unwrap_or(3 * every))
     });
-    (Duration::from_secs(3600), KEEP, SOON)
+    (Duration::from_secs(3600), KEEP, SOON, ITSELF)
 }
 
 /// Since when a listing showed something not to be needed, and for how long an earlier process
@@ -113,6 +122,8 @@ impl Clearing {
     /// Goes on where the last process ended, if nothing happened to the store or this database in
     /// between.
     pub(super) async fn begin(b: &Backups, db: &Db) -> Result<Self> {
+        let (_, keep, _, itself) = times();
+        let most = keep.saturating_sub(itself);
         let follows = b.now().follows.take();
         let read = db.call(move |c| {
             let tx = c.transaction()?;
@@ -121,7 +132,7 @@ impl Clearing {
                 let mut st = tx.prepare(sql)?;
                 let get = |r: &rusqlite::Row| {
                     let ms = u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
-                    Ok((r.get(0)?, Duration::from_millis(ms)))
+                    Ok((r.get(0)?, Duration::from_millis(ms).min(most)))
                 };
                 match &follows {
                     Some(claim) => st
@@ -369,7 +380,7 @@ impl Backups {
 impl Inner {
     /// Goes on with clearing the store, for about a second.
     pub(super) async fn clear(&self, b: &Backups, state: &mut Clearing) -> Result<()> {
-        let (every, keep, soon) = times();
+        let (every, keep, soon, _) = times();
         if state.left.is_empty() && state.listed.is_none_or(|t| t.elapsed() >= every) {
             // If this ends before all is compared, nobody knows whether something was needed.
             state.unsaved = false;
