@@ -35,6 +35,9 @@ pub(super) struct Claim {
     number: u64,
     name: String,
     seen: Instant,
+    /// The name of the claim before this one, whoever's; its own if the same process opened the
+    /// store again.
+    pub(super) after: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -100,8 +103,9 @@ impl Backups {
         let others = all.iter().any(|o| o.who != me);
         let mine = self.now().claimed.clone();
         if let Some(last) = all.last() {
-            if mine.as_ref().is_some_and(|m| m.name == last.name) {
-                self.now().claim = mine;
+            if let Some(mut mine) = mine.clone().filter(|m| m.name == last.name) {
+                mine.after.clone_from(&mine.name);
+                self.now().claim = Some(mine);
                 return Ok(others);
             }
             let was = mine.is_some() || (last.who != me && all.iter().any(|o| o.who == me));
@@ -120,8 +124,13 @@ impl Backups {
         // Another may have done the same.
         let all = self.owners().await?;
         let last = all.last().context("the store does not list what it has")?;
-        let seen = Instant::now();
-        let claim = Claim { number, name, seen };
+        let before = all.iter().rev().find(|o| o.name != name);
+        let claim = Claim {
+            number,
+            seen: Instant::now(),
+            after: before.map(|o| o.name.clone()).unwrap_or_default(),
+            name,
+        };
         self.now().claimed = Some(claim.clone());
         if last.name != claim.name {
             return Err(displaced(last));
@@ -129,6 +138,11 @@ impl Backups {
         self.now().claim = Some(claim);
         tracing::info!(number, "this coordinator writes to the backup store");
         Ok(others)
+    }
+
+    /// The name of the claim that this coordinator has, as far as it knows.
+    pub(super) fn claimed(&self) -> Option<String> {
+        self.now().claim.as_ref().map(|c| c.name.clone())
     }
 
     /// Whether the store is open, and this coordinator the one that writes to it as far as it

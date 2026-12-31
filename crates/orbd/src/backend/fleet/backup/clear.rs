@@ -9,8 +9,16 @@
 //! Space is cheap here, and orbs are not:
 //!
 //! * Once an hour the store is listed and compared with the rows here, orb by orb. Only what no
-//!   listing of a whole day ([`KEEP`]) showed to be needed is deleted, by the clock of this
-//!   process alone: after a restart the day begins anew, whatever a database or a record says.
+//!   listing of a whole day ([`KEEP`]) showed to be needed is deleted.
+//! * Memory that a later whole backup replaced goes after an hour ([`SOON`]): nothing here names it
+//!   any more, and it is most of what piles up. Not the memory of the last one, though the orb woke
+//!   since: if its host is lost, the orb goes on from there.
+//! * Only time between listings counts, by the clock of the process that made them: never the time
+//!   of day, nor what passed while no coordinator ran. The next process goes on from what the last
+//!   one had ([`TABLE`]), if this database and the store are as that left them. The day begins anew
+//!   if another coordinator, or an orbd that knows nothing of this, had the store in between; if
+//!   either has a record that the other lacks, as when an old copy of one is back; and if the last
+//!   process ended while it was comparing.
 //! * With any doubt about an orb ([`super::doubt`]) nothing of it is touched, and its day begins
 //!   anew. Nor is anything of one that a host is just storing, fetching or checking.
 //! * A record that a listing lacks is read, and written again if it is lost. One that is not known
@@ -33,6 +41,8 @@ use std::time::{Duration, Instant};
 
 /// How long nothing may have needed what is deleted.
 const KEEP: Duration = Duration::from_secs(24 * 3600);
+/// And memory that a later backup replaced.
+const SOON: Duration = Duration::from_secs(3600);
 /// How long the store keeps what says that an orb was deleted, before it is not needed.
 const KEEP_WORD: Duration = Duration::from_secs(30 * 24 * 3600);
 /// Requests at a time.
@@ -40,16 +50,38 @@ const AT_ONCE: usize = 16;
 /// How many objects go before the coordinator looks after the backups again.
 pub(super) const IN_A_ROW: usize = 200;
 
-/// How often, and [`KEEP`].
-fn times() -> (Duration, Duration) {
-    // Seconds, `every,keep`.
+/// What nothing needed when the store was last compared, for how long by then, and which claim
+/// ([`super::owner`]) this coordinator had. Empty while it compares. No part of the schema: a
+/// database without it only begins the day anew.
+pub(crate) const TABLE: &str = "CREATE TABLE IF NOT EXISTS unneeded (
+    name TEXT PRIMARY KEY, claim TEXT NOT NULL, for_ms INTEGER NOT NULL);";
+
+/// How often, [`KEEP`] and [`SOON`].
+fn times() -> (Duration, Duration, Duration) {
+    // Seconds, `every/keep/soon`; without the last, that is as `keep`.
     fail::fail_point!("coordinator::clear::times", |v| {
         let v = v.unwrap_or_default();
         let mut v = v.split('/').map(|n| n.parse().expect("seconds"));
-        let mut next = || Duration::from_secs(v.next().expect("two numbers"));
-        (next(), next())
+        let mut next = || v.next().map(Duration::from_secs);
+        let (every, keep) = (next().expect("two numbers"), next().expect("two numbers"));
+        (every, keep, next().unwrap_or(keep))
     });
-    (Duration::from_secs(3600), KEEP)
+    (Duration::from_secs(3600), KEEP, SOON)
+}
+
+/// Since when a listing showed something not to be needed, and for how long an earlier process
+/// had seen that.
+#[derive(Clone, Copy)]
+struct Since {
+    at: Instant,
+    before: Duration,
+}
+
+impl Since {
+    fn long(&self, now: Instant) -> Duration {
+        self.before
+            .saturating_add(now.saturating_duration_since(self.at))
+    }
 }
 
 /// How far it is.
@@ -60,12 +92,47 @@ pub(super) struct Clearing {
     /// What was listed of each orb and is still to be looked at.
     left: BTreeMap<OrbId, Vec<String>>,
     /// What no listing showed to be needed, since the one from then.
-    since: HashMap<String, Instant>,
+    since: HashMap<String, Since>,
+    /// As it was when the last process, or this one before the store was away, last had compared
+    /// all: for what the first listing here shows not to be needed either.
+    before: HashMap<String, Duration>,
+    /// All was compared, and that is still to be written down.
+    unsaved: bool,
     /// What was listed of project snapshots from when on, still to be looked at.
     snapshots: Option<(Vec<String>, u64)>,
 }
 
 impl Clearing {
+    /// Goes on where the last process ended, if nothing happened to the store or this database in
+    /// between.
+    pub(super) async fn begin(b: &Backups, db: &Db) -> Result<Self> {
+        let follows = b.now().follows.take();
+        let read = db.call(move |c| {
+            let tx = c.transaction()?;
+            let before = {
+                let sql = "SELECT name, for_ms FROM unneeded WHERE claim = ?1";
+                let mut st = tx.prepare(sql)?;
+                let get = |r: &rusqlite::Row| {
+                    let ms = u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
+                    Ok((r.get(0)?, Duration::from_millis(ms)))
+                };
+                match &follows {
+                    Some(claim) => st
+                        .query_map([claim], get)?
+                        .collect::<rusqlite::Result<HashMap<String, _>>>()?,
+                    None => HashMap::new(),
+                }
+            };
+            tx.execute("DELETE FROM unneeded", [])?;
+            tx.commit()?;
+            Ok(before)
+        });
+        Ok(Self {
+            before: read.await?,
+            ..Self::default()
+        })
+    }
+
     /// Until the next listing.
     pub(super) fn give_up(&mut self) {
         self.left.clear();
@@ -84,8 +151,17 @@ struct Needs {
     place: Option<String>,
     /// The orb sleeps with the memory of this record.
     memory: Option<String>,
+    /// The tasks that stored memory for whole backups before the last one.
+    replaced: HashSet<String>,
     /// When it was deleted, by the store.
     deleted_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct Unneeded {
+    all: Vec<String>,
+    /// Of these, what goes after [`SOON`].
+    soon: HashSet<String>,
 }
 
 /// None: nothing of the orb may be touched now.
@@ -128,8 +204,26 @@ fn needs(c: &Connection, orb: OrbId) -> Result<Option<Needs>> {
         .iter()
         .find(|r| at.is_some_and(|v| r.version.as_ref() == Some(&v.0)))
         .map(|r| r.name.clone());
+    // Of a deleted orb all goes together: it can be brought back until then.
+    let last = rows.iter().filter(|r| r.version.is_some());
+    let last = last.filter_map(|r| super::seq_of(&r.name)).max();
+    let mut st = c.prepare_cached(
+        "SELECT task, backup FROM memories WHERE orb_id = ?1 AND backup IS NOT NULL",
+    )?;
+    let of = st.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut replaced = HashSet::new();
+    for of in of {
+        let (task, backup): (String, String) = of?;
+        if deleted_ms.is_none()
+            && !rows.iter().any(|r| r.name == backup)
+            && super::seq_of(&backup).is_some_and(|s| last.is_some_and(|last| s < last))
+        {
+            replaced.insert(task);
+        }
+    }
     Ok(Some(Needs {
         memory,
+        replaced,
         records: rows.into_iter().map(|r| (r.name, r.sealed)).collect(),
         place,
         deleted_ms,
@@ -146,14 +240,15 @@ impl Backups {
         all.map(drop).context("clearing the store")
     }
 
-    /// Which of the objects `listed` of `orb` nothing needs, records first.
+    /// Which of the objects `listed` of `orb` nothing needs, records first, and which of these are
+    /// memory that was replaced.
     async fn unneeded(
         &self,
         db: &Db,
         orb: OrbId,
         listed: &[String],
         n: &Needs,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Unneeded> {
         let scope = format!("orb-{orb}");
         let since = n.deleted_ms.map(|t| unix_ms_now().saturating_sub(t));
         let word_is_old = since.is_some_and(|s| s > KEEP_WORD.as_millis() as u64);
@@ -167,7 +262,7 @@ impl Backups {
                 continue;
             }
             let Some(r) = self.read_record(db, name, sealed).await? else {
-                return Ok(Vec::new()); // it may need anything
+                return Ok(Unneeded::default()); // it may need anything
             };
             keep.extend(r.disk().objects(&r.scope).map(|(n, _)| n));
             if let Some(m) = r
@@ -182,17 +277,19 @@ impl Backups {
         let strange =
             |n: &String| parse_name(n).is_none_or(|p| p.0 != scope) && object(n, &scope).is_none();
         if listed.iter().any(strange) {
-            return Ok(Vec::new()); // it may need anything
+            return Ok(Unneeded::default()); // it may need anything
         }
         let mut out: Vec<String> = listed.to_vec();
         out.retain(|n| !keep.contains(n));
         out.sort_by_key(|n| !n.starts_with("records/"));
-        Ok(out)
+        let replaced = |o: &&String| object(o, &scope).is_some_and(|(t, _)| n.replaced.contains(t));
+        let soon = out.iter().filter(replaced).cloned().collect();
+        Ok(Unneeded { all: out, soon })
     }
 
     /// Which of `listed`, all that the store has of `orb`, nothing needs. With any doubt, none.
     /// The caller holds `saving`.
-    async fn of_no_use(&self, db: &Db, orb: OrbId, listed: &[String]) -> Result<Vec<String>> {
+    async fn of_no_use(&self, db: &Db, orb: OrbId, listed: &[String]) -> Result<Unneeded> {
         let scope = format!("orb-{orb}");
         {
             let mut now = self.now();
@@ -204,7 +301,7 @@ impl Backups {
                 || now.checks.values().any(|c| c.of(&scope))
                 || now.unreadable.iter().any(of_it)
             {
-                return Ok(Vec::new());
+                return Ok(Unneeded::default());
             }
         }
         let names = db.call(move |c| {
@@ -233,7 +330,7 @@ impl Backups {
         if new {
             let unreadable = self.read_in(db, listed).await?;
             self.now().unreadable.extend(unreadable);
-            return Ok(Vec::new());
+            return Ok(Unneeded::default());
         }
         let mut lacks = here;
         lacks.retain(|n| !listed.contains(n));
@@ -245,7 +342,7 @@ impl Backups {
             wait |= self.keep_record(db, &n).await? || place;
         }
         if wait {
-            return Ok(Vec::new());
+            return Ok(Unneeded::default());
         }
         let needs = db.call(move |c| {
             let ready = store::hosts_unconfirmed(c)?.is_none();
@@ -253,7 +350,7 @@ impl Backups {
         });
         match needs.await? {
             Some(needs) => self.unneeded(db, orb, listed, &needs).await,
-            None => Ok(Vec::new()),
+            None => Ok(Unneeded::default()),
         }
     }
 }
@@ -261,8 +358,13 @@ impl Backups {
 impl Inner {
     /// Goes on with clearing the store, for about a second.
     pub(super) async fn clear(&self, b: &Backups, state: &mut Clearing) -> Result<()> {
-        let (every, keep) = times();
+        let (every, keep, soon) = times();
         if state.left.is_empty() && state.listed.is_none_or(|t| t.elapsed() >= every) {
+            // If this ends before all is compared, nobody knows whether something was needed.
+            state.unsaved = false;
+            self.db
+                .call(|c| Ok(c.execute("DELETE FROM unneeded", [])?))
+                .await?;
             state.listed = Some(Instant::now());
             let mut sizes: HashMap<String, u64> = HashMap::new();
             let (mut snapshots, began) = (Vec::new(), unix_ms_now());
@@ -285,6 +387,8 @@ impl Inner {
             state.snapshots = Some((snapshots, began));
             let there: HashSet<&String> = state.left.values().flatten().collect();
             state.since.retain(|n, _| there.contains(n));
+            state.unsaved = true;
+            crate::crash_point!("coordinator::clear::listed");
         }
         let at = state.listed.unwrap_or_else(Instant::now);
         let started = Instant::now();
@@ -298,15 +402,20 @@ impl Inner {
             };
             // Nobody writes a record or a statement, or has an orb restored, meanwhile.
             let _one = b.saving.lock().await;
-            let mut due = b.of_no_use(&self.db, orb, &listed).await?;
-            for n in &listed {
-                if !due.contains(n) {
-                    state.since.remove(n);
-                }
+            let Unneeded {
+                all: mut due,
+                soon: replaced,
+            } = b.of_no_use(&self.db, orb, &listed).await?;
+            let no_use: HashSet<&String> = due.iter().collect();
+            for n in listed.iter().filter(|n| !no_use.contains(n)) {
+                state.since.remove(n);
+                state.before.remove(n);
             }
             due.retain(|n| {
-                let since = state.since.entry(n.clone()).or_insert(at);
-                at.duration_since(*since) >= keep
+                let before = state.before.remove(n).unwrap_or_default();
+                let since = Since { at, before };
+                let since = state.since.entry(n.clone()).or_insert(since);
+                since.long(at) >= if replaced.contains(n) { soon } else { keep }
             });
             if due.is_empty() {
                 continue;
@@ -361,6 +470,11 @@ impl Inner {
                 false => drop(state.left.insert(orb, left)),
             }
         }
+        if state.left.is_empty() && state.unsaved {
+            state.unsaved = false;
+            state.before.clear();
+            self.save_unneeded(b, state, at).await?;
+        }
         if state.left.is_empty()
             && let Some((listed, at)) = state.snapshots.take()
         {
@@ -368,6 +482,33 @@ impl Inner {
             state.snapshots = (!left.is_empty()).then_some((left, at));
         }
         Ok(())
+    }
+
+    /// Writes down what nothing needs, all of the listing from `at` being compared.
+    async fn save_unneeded(&self, b: &Backups, state: &Clearing, at: Instant) -> Result<()> {
+        let Some(claim) = b.claimed() else {
+            return Ok(());
+        };
+        let ms = |s: &Since| s.long(at).as_millis().min(i64::MAX as u128) as i64;
+        let all: Vec<(String, i64)> = state
+            .since
+            .iter()
+            .map(|(n, s)| (n.clone(), ms(s)))
+            .collect();
+        self.db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                tx.execute("DELETE FROM unneeded", [])?;
+                {
+                    let sql = "INSERT INTO unneeded(name, claim, for_ms) VALUES (?1, ?2, ?3)";
+                    let mut st = tx.prepare(sql)?;
+                    for (name, ms) in all {
+                        st.execute(rusqlite::params![name, claim, ms])?;
+                    }
+                }
+                Ok(tx.commit()?)
+            })
+            .await
     }
 }
 

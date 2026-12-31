@@ -372,3 +372,171 @@ fn a_use_that_the_store_hears_of_during_the_delete() {
     c.start_coordinator("");
     deleted(&c);
 }
+
+/// Compares every second. Of what nothing needs, only memory that was replaced goes meanwhile.
+const SOON: &str = "coordinator::clear::times=return(1/1000/2)";
+
+/// An orb asleep, and an object of it that nothing needs.
+fn with_stray(store: &Store) -> (Cluster, String) {
+    let c = asleep(store, &[A], 3);
+    stored_on(&c, A);
+    let stray = format!("data/orb-{}/{1}/{1}", c.orb_id("amp-1"), "ab".repeat(16));
+    store.put(&stray);
+    (c, stray)
+}
+
+fn db(c: &Cluster) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    db.busy_timeout(LONG).unwrap();
+    db
+}
+
+fn unneeded(c: &Cluster) -> Vec<String> {
+    let db = db(c);
+    let mut st = db.prepare("SELECT name FROM unneeded").unwrap();
+    let names = st.query_map([], |r| r.get(0)).unwrap();
+    names.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+/// The coordinator runs until it has written down that nothing needs `stray`, and ends. Then it had
+/// seen that for a day.
+fn a_day_passes(c: &mut Cluster, stray: &String) {
+    restart(c, SOON, 1);
+    wait_until(LONG, "what nothing needs, written down", || {
+        unneeded(c).contains(stray)
+    });
+    end_between_listings(c, stray);
+    let sql = "UPDATE unneeded SET for_ms = 1000000";
+    assert!(db(c).execute(sql, []).unwrap() > 0);
+}
+
+/// Kills the coordinator while it does not compare.
+fn end_between_listings(c: &mut Cluster, stray: &String) {
+    for _ in 0..20 {
+        c.kill_coordinator();
+        if unneeded(c).contains(stray) {
+            return;
+        }
+        restart(c, SOON, 1);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    panic!("it always compares");
+}
+
+/// Memory that a later sleep replaced goes soon. That of the last sleep does not, though the orb
+/// woke: its host may be lost. Nor does anything else.
+#[test]
+fn replaced_memory_goes_soon() {
+    let store = Store::new("");
+    let mut c = asleep(&store, &[A, B], 3);
+    stored_on(&c, A);
+    restart(&mut c, SOON, 2);
+    let first = store.names("data/");
+    let stray = format!("data/orb-{}/{1}/{1}", c.orb_id("amp-1"), "ab".repeat(16));
+    store.put(&stray);
+    assert_eq!(tasks(&store).len(), 3, "disk, memory and the stray object");
+    use_it(&c, 1);
+    std::thread::sleep(CLEARED);
+    let there = |names: &[String]| {
+        let now = store.names("data/");
+        names.iter().filter(|n| now.contains(n)).count()
+    };
+    assert_eq!(there(&first), first.len(), "it was only used");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    wait_backup(&c);
+    wait_until(LONG, "the replaced memory to go", || {
+        there(&first) < first.len()
+    });
+    std::thread::sleep(CLEARED);
+    // The first disk, the stray object, what is new of the disk, and the last memory.
+    let left = tasks(&store);
+    assert_eq!(left.len(), 4, "{left:?}");
+    assert!(left.contains(&"ab".repeat(16)));
+    assert!(there(&first) > 0);
+    let full = |n: &&String| n.ends_with("-full");
+    assert_eq!(store.names("records/").iter().filter(full).count(), 2);
+    store.check(&c);
+    let on = info(&c)["copies_on"][0].as_str().unwrap().to_owned();
+    c.kill_agent(if on == A { A } else { B });
+    c.wait_connected(1);
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "spawn elsewhere");
+    assert!(said(&j).contains("the orb woke from memory, with its programs"));
+}
+
+/// The day goes on after a restart, but only for what is still not needed.
+#[test]
+fn the_day_goes_on_after_a_restart() {
+    let store = Store::new("");
+    let (mut c, stray) = with_stray(&store);
+    let needed = store.names("data/");
+    let needed: Vec<_> = needed.into_iter().filter(|n| *n != stray).collect();
+    a_day_passes(&mut c, &stray);
+    // Whatever the database says of what is needed.
+    let (now, claim) = (db(&c), "SELECT DISTINCT claim FROM unneeded");
+    let claim: String = now.query_row(claim, [], |r| r.get(0)).unwrap();
+    for n in &needed {
+        let sql = "INSERT INTO unneeded(name, claim, for_ms) VALUES (?1, ?2, 9000000000000000000)";
+        now.execute(sql, [n, &claim]).unwrap();
+    }
+    drop(now);
+    restart(&mut c, SOON, 1);
+    wait_until(LONG, "the stray object to go", || {
+        !store.names("data/").contains(&stray)
+    });
+    std::thread::sleep(CLEARED);
+    assert_eq!(store.names("data/"), needed);
+    assert!(!unneeded(&c).iter().any(|n| needed.contains(n)));
+    store.check(&c);
+}
+
+/// Somebody else had the store in between: an orbd that knows nothing of this leaves nothing but
+/// its claim.
+#[test]
+fn the_day_begins_anew_after_another_owner() {
+    let store = Store::new("");
+    let (mut c, stray) = with_stray(&store);
+    a_day_passes(&mut c, &stray);
+    let last = store.names("owners/").pop().unwrap();
+    let mut p: Vec<&str> = last["owners/".len()..].split('-').collect();
+    let number = format!("{:06}", p[0].parse::<u64>().unwrap() + 1);
+    p[0] = &number;
+    store.put(&format!("owners/{}", p.join("-")));
+    stays(&mut c, &store, &stray);
+}
+
+/// The coordinator ended while it compared: it may just have seen that something was needed.
+#[test]
+fn the_day_begins_anew_after_a_listing_cut_short() {
+    let store = Store::new("");
+    let (mut c, stray) = with_stray(&store);
+    a_day_passes(&mut c, &stray);
+    restart(&mut c, "coordinator::clear::listed=1*return", 0);
+    c.wait_coordinator_crash(LONG);
+    assert!(unneeded(&c).is_empty());
+    stays(&mut c, &store, &stray);
+}
+
+/// The database lacks what the store has, as an old copy of it does.
+#[test]
+fn the_day_begins_anew_with_an_old_database() {
+    let store = Store::new("");
+    let (mut c, stray) = with_stray(&store);
+    a_day_passes(&mut c, &stray);
+    let sql = "DELETE FROM places";
+    db(&c).execute(sql, []).unwrap();
+    let sql = "DELETE FROM backups";
+    assert!(db(&c).execute(sql, []).unwrap() > 0);
+    stays(&mut c, &store, &stray);
+}
+
+/// Nothing goes that was to go at once if the day went on.
+fn stays(c: &mut Cluster, store: &Store, stray: &String) {
+    restart(c, SOON, 1);
+    wait_until(LONG, "what nothing needs, written down", || {
+        unneeded(c).contains(stray)
+    });
+    std::thread::sleep(CLEARED);
+    assert!(store.names("data/").contains(stray));
+    store.check(c);
+}
