@@ -390,7 +390,8 @@ impl Core {
             ));
         }
         let bytes = s.bytes(memory);
-        let room = self.room_to_fetch(orb, vec![to.clone()], bytes, host.pool, false);
+        // It was not short when the move began.
+        let room = self.room_to_fetch(orb, vec![to.clone()], bytes, host.pool, false, true);
         if let Err(r) = room.await? {
             return Ok(Err(r));
         }
@@ -441,7 +442,7 @@ impl Core {
     }
 
     /// The one of `hosts` with the most room for `orb`, of which it has to write `bytes`. `guest`:
-    /// `pool` is not its own, but overflowed into.
+    /// `pool` is not its own, but overflowed into. `short_too`: [`Only::short_too`].
     pub(super) async fn room_to_fetch(
         &self,
         orb: &OrbRecord,
@@ -449,11 +450,13 @@ impl Core {
         disk_bytes: u64,
         pool: Option<PoolId>,
         guest: bool,
+        short_too: bool,
     ) -> Result<std::result::Result<Location, Refusal>> {
         let only = Only {
             orb: orb.id,
             hosts,
             disk_bytes,
+            short_too,
         };
         let offering = Offering {
             id: orb.offering_id.clone(),
@@ -746,7 +749,7 @@ impl Core {
                 if room.is_err() && !ask.is_empty() {
                     let bytes = s.bytes(memory);
                     room = self
-                        .room_to_fetch(orb, ask, bytes, pool.clone(), guest)
+                        .room_to_fetch(orb, ask, bytes, pool.clone(), guest, true)
                         .await?;
                 }
             }
@@ -924,7 +927,7 @@ impl Core {
             .filter(|h| h.at != at && h.guest == its.guest && h.fetches && (h.keeps || !memory));
         let others = others.map(|h| h.at.clone()).collect();
         let pool = self.orb_host(&at, orb).pool;
-        let room = self.room_to_fetch(orb, others, s.bytes(memory), pool, its.guest);
+        let room = self.room_to_fetch(orb, others, s.bytes(memory), pool, its.guest, true);
         if room.await?.is_ok() {
             let why = format!(
                 "it got nothing from the store for {} s",

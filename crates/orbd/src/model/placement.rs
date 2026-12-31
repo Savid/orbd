@@ -86,8 +86,6 @@ pub struct MemoryReport {
     pub available_bytes: u64,
     /// Available memory admission never hands out.
     pub reserve_bytes: u64,
-    /// It is short of memory, and gets no orbs.
-    pub short: bool,
 }
 
 /// Over how long hosts average their load.

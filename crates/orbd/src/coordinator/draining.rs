@@ -274,7 +274,7 @@ impl Core {
                     break;
                 }
                 let bytes = self.bytes_to_move(orb, keeps);
-                let room = self.room_to_fetch(orb, these, bytes, pool.clone(), guest);
+                let room = self.room_to_fetch(orb, these, bytes, pool.clone(), guest, false);
                 match room.await? {
                     Ok(at) => return Ok(Ok((AgentId::new(name(&at)), guest))),
                     Err(r) => why = r.message,

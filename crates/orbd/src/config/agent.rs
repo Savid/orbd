@@ -896,7 +896,7 @@ pub struct FakeRuntimeConfig {
     pub disk: Option<FakeDisk>,
     /// Report this load, to test placement by it; by default none is reported.
     pub load: Option<crate::model::LoadReport>,
-    /// Read this instead of `/proc/pressure/memory`, and heed this machine's available memory.
+    /// Read this instead of `/proc/pressure/memory`.
     pub pressure: Option<PathBuf>,
     /// The architecture it reports (default amd64, whatever the host's), to test
     /// placement by architecture.

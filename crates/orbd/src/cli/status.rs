@@ -65,7 +65,6 @@ pub struct AgentJson {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ShortageJson {
-    pub available_bytes: u64,
     pub pressure_percent: u32,
     pub swap_used_bytes: u64,
 }
@@ -110,7 +109,6 @@ impl AgentJson {
             host_memory_available_bytes: mem(a.memory_available_bytes),
             host_memory_reserve_bytes: mem(a.memory_reserve_bytes),
             host_memory_shortage: a.memory_shortage.map(|s| ShortageJson {
-                available_bytes: s.available_bytes,
                 pressure_percent: s.pressure_percent,
                 swap_used_bytes: s.swap_used_bytes,
             }),
@@ -937,8 +935,10 @@ pub fn problems(agents: &[AgentJson], orbs: &[OrbJson], t: Thresholds, now: u64)
         }
         if let Some(s) = &a.host_memory_shortage {
             let what = format!(
-                "{id} is short of memory and gets no orbs: {} available, pressure {}%, {} of swap used",
-                gib(s.available_bytes),
+                "{id} is short of memory and gets no orbs: {} available, {} kept, pressure {}%, {} of swap \
+                 used",
+                gib(a.host_memory_available_bytes.unwrap_or(0)),
+                gib(a.host_memory_reserve_bytes.unwrap_or(0)),
                 s.pressure_percent,
                 gib(s.swap_used_bytes)
             );

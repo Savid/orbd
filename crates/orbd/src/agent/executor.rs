@@ -891,13 +891,10 @@ impl Run {
     /// (guests rarely touch all of theirs, and free-page reporting hands freed pages
     /// back), so an orb starts only if the host's available memory, less the reserve and
     /// less what orbs admitted in the last [`RECENT_ADMIT`] may still take, holds it.
-    fn admit(&self) -> Result<(), Flow> {
-        self.admit_as(false)
-    }
-
-    /// [`admit`](Self::admit) for an orb whose memory is in RAM already (a sleep held
+    ///
+    /// `new`: the orb does not sleep here. `resident`: its memory is in RAM already (a sleep held
     /// in RAM): the host's available memory does not need to hold it again.
-    fn admit_as(&self, resident: bool) -> Result<(), Flow> {
+    fn admit(&self, new: bool, resident: bool) -> Result<(), Flow> {
         // Feature `failpoints`: `agent::admit=return` refuses for want of memory, as a
         // host short of it right now would.
         fail::fail_point!("agent::admit", |_| Err(Flow::Failed(CommandFailure {
@@ -922,7 +919,7 @@ impl Run {
         let reserve = self.sh.disk_reserve;
         let mem_short = match resident {
             true => None,
-            false => self.memory_short(need.memory_bytes),
+            false => self.lacks_memory(new, need.memory_bytes, 0),
         };
         // Sleeps held in RAM (other than this orb's) count against capacity; not for a
         // wake from RAM, which takes no memory the host does not already show as used
@@ -970,14 +967,14 @@ impl Run {
         }))
     }
 
-    /// Why the host cannot hold `need` bytes more right now, or None if it can.
-    fn memory_short(&self, need: u64) -> Option<String> {
-        self.memory_short_freed(need, 0)
-    }
-
-    /// [`memory_short`](Self::memory_short) were `freed` bytes more available.
-    fn memory_short_freed(&self, need: u64, freed: u64) -> Option<String> {
-        let available = self.sh.memory_available()?.saturating_add(freed);
+    /// Why the host could not hold `need` bytes more right now, were `freed` more available, or
+    /// None if it could. `new`: as [`admit`](Self::admit).
+    fn lacks_memory(&self, new: bool, need: u64, freed: u64) -> Option<String> {
+        let available = match new {
+            true => self.sh.memory_available(),
+            false => self.sh.memory_for_wakes(),
+        };
+        let available = available?.saturating_add(freed);
         let recent: u64 = {
             let mut r = self
                 .sh
@@ -1027,10 +1024,11 @@ impl Run {
     /// host; see `hold::make_room`).
     async fn make_room(&self, busy_wait: Option<Duration>) -> Result<(), Flow> {
         // A wake does not wait for more than it must have.
-        self.make_disk_room(busy_wait.is_some()).await?;
+        let new = busy_wait.is_some();
+        self.make_disk_room(new).await?;
         let need = self.orb().spec.template.resources;
         let short = |freed: u64| {
-            self.memory_short_freed(need.memory_bytes, freed).is_some()
+            self.lacks_memory(new, need.memory_bytes, freed).is_some()
                 || self.capacity_short(need, freed)
         };
         if !short(0) {
@@ -1189,7 +1187,7 @@ impl Run {
                     self.make_disk_room(false).await?;
                     wanted = super::snapshots::want(&self.sh, self.orb()).await;
                 }
-                self.admit()?;
+                self.admit(true, false)?;
                 let gave_up = match in_the_way {
                     true => Some("no_room"),
                     false => {
@@ -1284,7 +1282,7 @@ impl Run {
             }
             RuntimeObservation::Stopped { checkpoint: None } => {
                 self.make_room(None).await?;
-                self.admit()?;
+                self.admit(false, false)?;
                 self.progress.start = Some(StartPlan {
                     kind: StartKind::ExistingDiskColdBoot,
                     checkpoint: None,
@@ -1368,7 +1366,7 @@ impl Run {
             true => self.make_disk_room(false).await?,
             false => self.make_room(None).await?,
         }
-        self.admit_as(held)?;
+        self.admit(false, held)?;
         self.progress.start = Some(StartPlan {
             kind: StartKind::MemoryRestore,
             checkpoint: Some(cp.clone()),

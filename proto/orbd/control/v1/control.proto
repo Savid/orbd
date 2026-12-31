@@ -640,11 +640,9 @@ message Hello {
 }
 
 message MemoryShortage {
-  // Without the files that VMs have mapped, which Linux counts as available.
-  uint64 available_bytes = 1;
-  // Of the last 10 seconds, how long something waited for memory.
-  uint32 pressure_percent = 2;
-  uint64 swap_used_bytes = 3;
+  // Of about the last minute, how long something waited for memory.
+  uint32 pressure_percent = 1;
+  uint64 swap_used_bytes = 2;
 }
 
 message Heartbeat {
@@ -689,6 +687,9 @@ message Heartbeat {
   uint32 cpu_busy_percent = 15;
   // Set while the host is short of memory: it is to get no orbs.
   MemoryShortage memory_shortage = 16;
+  // Like memory_available_bytes, for orbs that sleep there: with the files that VMs have mapped,
+  // which the other leaves out where memory is overbooked.
+  uint64 memory_for_wakes_bytes = 17;
 }
 
 message WakeRelease {

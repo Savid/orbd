@@ -199,11 +199,20 @@ impl Shared {
     }
 
     /// The host's available memory; None where it does not bound orbs (the fake
-    /// runtime, whose orbs use none).
+    /// runtime, whose orbs use none). Where memory is overbooked, without the checkpoints that
+    /// Firecracker has mapped, which Linux counts as available: running VMs use them.
     pub(crate) fn memory_available(&self) -> Option<u64> {
-        // A fake host has no memory, unless a test is about that.
-        let fake = self.config.runtime.fake.as_ref();
-        if fake.is_some_and(|f| f.pressure.is_none()) {
+        let all = self.memory_for_wakes()?;
+        Some(match self.config.agent.capacity.overbooks() {
+            true => all.saturating_sub(detect::mapped_files("firecracker")),
+            false => all,
+        })
+    }
+
+    /// The same for an orb that sleeps here, which may have nowhere else to wake: all that Linux
+    /// counts as available.
+    pub(crate) fn memory_for_wakes(&self) -> Option<u64> {
+        if self.config.runtime.fake.is_some() {
             return None;
         }
         detect::mem_available()
