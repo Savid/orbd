@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The image's unit: runs `amp orb bootstrap` for the life of the orb; its ExecStartPre
 /// updates the orb's amp CLI on every start.
@@ -23,13 +23,21 @@ const ENV_FILE: &str = "/home/user/.config/amp/headless-bootstrap.env";
 /// they stay down until fresh credentials arrive. /run is tmpfs: a cold boot clears it, a
 /// memory restore keeps it.
 pub const CREDENTIALS_READY: &str = "/run/orbd-guest/credentials-ready";
-/// `amp orb bootstrap` writes its pid here once Amp has accepted the orb's token, and
-/// removes it when it ends. A token that Amp refuses, or an Amp that cannot be reached,
-/// ends it before that.
+/// `amp orb bootstrap` writes its pid here once Amp has accepted the orb's token, with the
+/// time at which that runs out (`credentialExpiresAt`), and removes it when it ends. A token
+/// that Amp refuses, or an Amp that cannot be reached, ends it before that.
+///
+/// The file is internal to Amp's CLI, its lock against a second one, so it may change with
+/// any version. Only the time in it comes from Amp's answer: a file without one says nothing,
+/// and then [`BOOTSTRAP_SETTLE`] decides. If the time is past already, the CLI writes the file
+/// all the same, removes it within some 40 ms and exits with 0, which systemd takes for a good
+/// end: it would not start it again. Hence [`ACCEPTED_FOR`].
 const ACCEPTED_FILE: &str = "/home/user/.cache/amp/pids/headless-bootstrap.pid";
 /// How long the bootstrap unit must stay up (same process, no restarts) to count as
 /// started without [`ACCEPTED_FILE`]. `amp orb bootstrap` never exits on success.
 const BOOTSTRAP_SETTLE: Duration = Duration::from_secs(5);
+/// How long [`ACCEPTED_FILE`] and the unit must be there to count.
+const ACCEPTED_FOR: Duration = Duration::from_millis(300);
 /// How often [`ACCEPTED_FILE`] is looked at, and the unit, while it starts.
 const LOOK: Duration = Duration::from_millis(50);
 const LOOK_AT_UNIT: Duration = Duration::from_millis(500);
@@ -137,25 +145,33 @@ pub fn wake(w: &Wake) -> Result<(), String> {
     let until = Instant::now() + BOOTSTRAP_SETTLE;
     let accepted = || {
         AcceptedFile::read(Path::new(ACCEPTED_FILE))
-            .is_some_and(|f| Some(&f) != stale.as_ref() && f.pid == first.main_pid)
+            .is_some_and(|f| f.accepts(&first.main_pid, stale.as_ref(), unix_ms()))
     };
     match started(&first, until, accepted, || UnitState::get(unit))? {
         Started::Accepted => {
             log!("{unit} is running, and Amp accepted its token");
-            // Nobody waits for the rest: systemd starts the unit again if it fails now.
-            let generation = w.generation;
-            std::thread::spawn(move || {
+            // Nobody waits for the rest of the time, but the log tells if it ends in that.
+            let (generation, env) = (w.generation, Secrets(w.permitted_env.clone()));
+            let watch = move || {
                 if let Ok(Started::Ended(s)) =
                     started(&first, until, || false, || UnitState::get(unit))
                     && LATEST.load(Ordering::SeqCst) == generation
                 {
-                    log!("{}", s.did_not_stay(unit));
+                    log!(
+                        "{}",
+                        self::redact(&failed(unit, &s.ended_later(unit)), &env.0)
+                    );
                 }
-            });
+            };
+            // Without a thread for it nothing is lost but that line.
+            let _ = std::thread::Builder::new().spawn(watch);
             Ok(())
         }
         Started::StayedUp => {
-            log!("{unit} is running");
+            log!(
+                "{unit} stayed up for {} s, without a confirmation by Amp",
+                BOOTSTRAP_SETTLE.as_secs()
+            );
             Ok(())
         }
         Started::Ended(s) => Err(redact(&failed(unit, &s.did_not_stay(unit)))),
@@ -173,7 +189,8 @@ enum Started {
     Ended(UnitState),
 }
 
-/// Watches what was started as `first` until it is `accepted`, ends, or `until` is over.
+/// Watches what was started as `first` until it was `accepted` for [`ACCEPTED_FOR`], ends, or
+/// `until` is over.
 fn started(
     first: &UnitState,
     until: Instant,
@@ -186,9 +203,12 @@ fn started(
         return Ok(Started::Ended(first.clone()));
     }
     let mut looked = Instant::now();
+    let mut since = None;
     loop {
         std::thread::sleep(LOOK);
-        let (accepted, over) = (accepted(), Instant::now() >= until);
+        since = accepted().then(|| since.unwrap_or_else(Instant::now));
+        let accepted = since.is_some_and(|s| s.elapsed() >= ACCEPTED_FOR);
+        let over = Instant::now() >= until;
         if accepted || over || looked.elapsed() >= LOOK_AT_UNIT {
             let now = unit()?;
             if !same(&now) {
@@ -205,15 +225,24 @@ fn started(
     }
 }
 
-/// [`ACCEPTED_FILE`] as it was read: which file, and whose pid is in it.
+/// [`ACCEPTED_FILE`] as it was read: which file, whose pid is in it, and when the token that
+/// Amp accepted runs out.
 #[derive(Debug, PartialEq)]
 struct AcceptedFile {
     inode: u64,
     modified: (i64, i64),
     pid: String,
+    expires_ms: Option<i64>,
 }
 
 impl AcceptedFile {
+    /// Whether this says that Amp accepted the token of the bootstrap with `main_pid`.
+    /// `stale` is the file from before its start, e.g. of a VM that was killed: the same pid
+    /// can come again after a boot.
+    fn accepts(&self, main_pid: &str, stale: Option<&Self>, now_ms: i64) -> bool {
+        self.pid == main_pid && Some(self) != stale && self.expires_ms.is_some_and(|at| now_ms < at)
+    }
+
     /// None if there is none, or it is not as Amp writes it: `{"pid":<pid>,...}`. The orb's
     /// user can put anything in its place, so nothing here waits for it.
     fn read(path: &Path) -> Option<Self> {
@@ -225,12 +254,16 @@ impl AcceptedFile {
         let meta = file.metadata().ok().filter(|m| m.is_file())?;
         let mut text = String::new();
         file.take(4096).read_to_string(&mut text).ok()?;
-        let (_, rest) = text.split_once("\"pid\":")?;
-        let (pid, _) = rest.trim_start().split_once([',', '}'])?;
+        let value = |key: &str| {
+            let (_, rest) = text.split_once(key)?;
+            Some(rest.split_once([',', '}'])?.0.trim())
+        };
+        let pid = value("\"pid\":")?;
         Some(Self {
             inode: meta.ino(),
             modified: (meta.mtime(), meta.mtime_nsec()),
-            pid: pid.trim().to_owned(),
+            pid: pid.to_owned(),
+            expires_ms: value("\"credentialExpiresAt\":").and_then(|v| v.parse().ok()),
         })
     }
 }
@@ -245,6 +278,12 @@ pub fn resync(r: &Resync) -> Result<(), String> {
         crate::net::apply(net)?;
     }
     Ok(())
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 fn step_clock(unix_ns: i64) -> Result<(), String> {
@@ -349,6 +388,14 @@ impl UnitState {
             self.active, self.sub, self.restarts
         )
     }
+
+    /// The same once Amp had accepted it. A unit that is `inactive` did not fail.
+    fn ended_later(&self, unit: &str) -> String {
+        if self.active != "inactive" {
+            return format!("{}, though Amp had confirmed it", self.did_not_stay(unit));
+        }
+        format!("{unit} was stopped, as before a snapshot, or ended by itself without an error")
+    }
 }
 
 /// Failure message with the unit's journal tail (caller redacts).
@@ -404,6 +451,15 @@ fn env_file(env: &[EnvVar]) -> Result<Zeroizing<Vec<u8>>, String> {
     Ok(out)
 }
 
+/// Env values that are kept after the Wake they came with, and wiped when they are dropped.
+struct Secrets(Vec<EnvVar>);
+
+impl Drop for Secrets {
+    fn drop(&mut self) {
+        self.0.iter_mut().for_each(|v| v.value.zeroize());
+    }
+}
+
 /// Replaces env values in text sent back to the host (journal, stderr).
 fn redact(text: &str, env: &[EnvVar]) -> String {
     let mut text = text.to_owned();
@@ -443,7 +499,55 @@ mod tests {
         let accepted = || began.elapsed() >= Duration::from_millis(200);
         let end = started(&first, until, accepted, || Ok(first.clone()));
         assert_eq!(end, Ok(Started::Accepted));
+        assert!(began.elapsed() >= Duration::from_millis(200) + ACCEPTED_FOR);
         assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    /// An expired token: Amp's CLI writes its file, removes it at once and exits with 0.
+    #[test]
+    fn a_word_that_is_taken_back_is_none() {
+        let first = unit("active", "7", "0");
+        let began = Instant::now();
+        let until = began + BOOTSTRAP_SETTLE;
+        let accepted = || began.elapsed() < ACCEPTED_FOR / 2;
+        // For systemd it runs a little longer than its file is there.
+        let now = || {
+            Ok(if began.elapsed() < ACCEPTED_FOR * 2 {
+                first.clone()
+            } else {
+                unit("inactive", "0", "0")
+            })
+        };
+        let end = started(&first, until, accepted, now);
+        assert_eq!(end, Ok(Started::Ended(unit("inactive", "0", "0"))));
+        assert!(began.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn only_a_new_file_of_its_own_with_time_left_accepts_a_bootstrap() {
+        let file = |modified, expires_ms| AcceptedFile {
+            inode: 5,
+            modified: (modified, 0),
+            pid: "7".into(),
+            expires_ms,
+        };
+        let new = file(20, Some(1000));
+        assert!(new.accepts("7", None, 999));
+        assert!(!new.accepts("8", None, 999), "another's pid");
+        assert!(!new.accepts("7", None, 1000), "expired");
+        assert!(!file(20, None).accepts("7", None, 999), "no time in it");
+        // The same pid as before the start, as after another boot.
+        assert!(!new.accepts("7", Some(&new), 999), "left behind");
+        let before = file(10, Some(1000));
+        assert!(new.accepts("7", Some(&before), 999), "written again");
+    }
+
+    #[test]
+    fn a_later_end_tells_a_stop_from_a_failure() {
+        let said = |active| unit(active, "0", "0").ended_later("u.service");
+        assert!(said("failed").contains("did not stay running (failed"));
+        assert!(said("inactive").contains("was stopped"));
+        assert!(!said("inactive").contains("did not stay running"));
     }
 
     /// Without a word of Amp's it has to stay up all the time; any end before is one.
@@ -494,12 +598,22 @@ mod tests {
         let amps = r#"{"pid":932,"processIdentity":"linux:b:51","credentialExpiresAt":17}"#;
         std::fs::write(&path, amps).unwrap();
         let left = AcceptedFile::read(&path).unwrap();
-        assert_eq!(left.pid, "932");
+        assert_eq!((left.pid.as_str(), left.expires_ms), ("932", Some(17)));
         // The same pid written again, as after another boot, is not the same file.
         assert_eq!(AcceptedFile::read(&path).as_ref(), Some(&left));
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&path, amps).unwrap();
         assert_ne!(AcceptedFile::read(&path).unwrap(), left);
+
+        // An Amp that says no time, or something else there.
+        for other in [
+            r#"{"pid":932}"#,
+            r#"{"pid":932,"credentialExpiresAt":null}"#,
+        ] {
+            std::fs::write(&path, other).unwrap();
+            let file = AcceptedFile::read(&path).unwrap();
+            assert_eq!((file.pid.as_str(), file.expires_ms), ("932", None));
+        }
 
         // Half of it, something else, a link, and a pipe that nobody writes to.
         for other in [r#"{"pid":93"#, "932", ""] {

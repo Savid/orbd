@@ -1609,8 +1609,9 @@ fn disk_limits_apply_to_boots_and_wakes() {
 }
 
 /// A spawn ends as soon as Amp accepted the orb's token, after a boot and after a sleep. If
-/// nothing says so, the bootstrap has to stay up for 5 s; if Amp refuses the token, the spawn
-/// fails and says why. What an earlier boot left behind counts for nothing.
+/// nothing says so, the bootstrap has to stay up for 5 s; the file that the one before it left
+/// behind is another's. If Amp refuses the token, or it has expired, the spawn fails and says
+/// why, also if the bootstrap wrote its file before that.
 #[test]
 #[ignore = "needs KVM; see the module docs"]
 fn a_spawn_ends_once_amp_accepts_the_orb() {
@@ -1664,14 +1665,14 @@ fn a_spawn_ends_once_amp_accepts_the_orb() {
     assert!(took >= 5000, "{took} ms:\n{}", output(&job));
     accepted(2);
 
-    pause();
-    let (job, _) = spawn("refused");
-    assert_ne!(job.code, 0, "{}", output(&job));
-    assert!(
-        output(&job).contains("did not stay running"),
-        "{}",
-        output(&job)
-    );
+    for token in ["refused", "expired", "brief", "early"] {
+        pause();
+        let (job, _) = spawn(token);
+        let said = output(&job);
+        assert_ne!(job.code, 0, "{token}:\n{said}");
+        assert!(said.contains("did not stay running"), "{token}:\n{said}");
+    }
+    accepted(2);
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }
 
