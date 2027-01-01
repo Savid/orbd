@@ -72,8 +72,8 @@ about a day at most, for an orb that is used all day, but it can be more:
 
 - An orb that runs on, or never sleeps for two minutes, is not stored. Nor is one that always wakes before
   its backup is done.
-- An agent may hold a sleep in RAM first (`ORBD_SLEEP_HOLD_MINUTES`). It is stored once that is over, and
-  after two days (twice `at_least_every_secs`) without waiting for it.
+- The daily backup waits while an orb [still sleeps in memory](#what-stays-on-its-host). After two days (twice
+  `at_least_every_secs`) it no longer does.
 
 While a host is away, orbs that are not stored yet cannot start elsewhere. A message waits up to two and a
 half minutes for the host, and is then refused: send it again once the host is back.
@@ -83,8 +83,8 @@ Some orbs do not wait for the hour. At once, and before all others, an orb is st
 - is moved, or whose agent is drained
 - is to start, but its host has no room for it and another one does. It then wakes there. If the backup takes
   longer than Amp waits, it goes on, and a message a few minutes later finds the orb stored. If the store
-  takes nothing, the message is refused, and says why. The same goes for an orb that still sleeps in RAM, if
-  its host's disk has no room for its memory. It stays there, with its programs.
+  takes nothing, the message is refused, and says why. The same goes for an orb that still sleeps in
+  memory, if its host's disk has no room for that. It stays there, with its programs.
 
 Orbs at rest on a host that had to refuse an orb for want of disk are stored at once too, so that they can go.
 Two minutes are enough on a host whose disk has no room for two more orbs, for an orb that stopped instead of
@@ -103,6 +103,9 @@ Until an orb is stored, `orbd status` counts it as not stored yet, which is no p
 These are lost with their host, and wake only there. But if the host is full, an orb that is only not stored
 yet [is stored for another one](#when-an-orb-is-stored). An orb that is stored and runs again loses what it did
 since.
+
+A sleeping orb stays in memory for up to 15 minutes (Firecracker only). If the host crashes in that time, its
+programs are lost, but not its files. `ORBD_SLEEP_HOLD_MINUTES` changes it.
 
 ## Project snapshots on every host
 
