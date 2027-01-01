@@ -1694,47 +1694,133 @@ fn as_root(script: &str) -> String {
     )
 }
 
+/// A spawn whose bootstrap runs `script` and then does as `kind` says (`E2E_TOKEN`). Every
+/// value of its environment is redacted from the journal's tail, so `secret` is, in all of it.
+fn spawn_script(c: &Cluster, kind: &str, secret: &str, script: &str) -> Job {
+    let env = [
+        ("E2E_TOKEN", kind),
+        (
+            "ORB_ENVS",
+            "AMP_URL ORB_TOKEN AMP_THREAD_ID AMP_SANDBOX_ID E2E_TOKEN E2E_EVAL",
+        ),
+        ("E2E_EVAL", script),
+        ("ORB_TOKEN", secret),
+    ];
+    c.dispatch("spawn", "amp-1", &env)
+}
+
+/// Writes the token to the journal, also when it is stopped.
+const TELLS: &str = r#"echo "start one has $ORB_TOKEN" >&2; (trap 'echo "start one had $ORB_TOKEN" >&2; sleep 0.2; exit' TERM; while :; do sleep 0.05; done) &"#;
+
 /// What the unit wrote to the journal comes with a failure, during the spawn and after it, but
-/// without secrets: this start's are redacted, and nothing of an earlier start is in it.
+/// without secrets: this start's are redacted, and nothing of an earlier start is in it. Also
+/// the last line of a program that ends right after it is there.
 #[test]
 #[ignore = "needs KVM; see the module docs"]
 fn a_failure_tells_what_this_start_wrote_to_the_journal() {
     let mut c = cluster(1);
     let _vms = Vms(c.root().to_owned());
     c.start_all();
-    // Every value of its environment is redacted, so what it says has none but the token.
-    let spawn = |kind: &str, which: &str, secret: &str| {
-        let names = "AMP_URL ORB_TOKEN AMP_THREAD_ID AMP_SANDBOX_ID E2E_TOKEN E2E_EVAL";
-        // journald looks up whose line it is only once it has it: that one has to live still.
-        let says = format!("systemd-cat bash -c 'echo \"start {which} has $ORB_TOKEN\"; sleep 1';");
-        let env = [
-            ("E2E_TOKEN", kind),
-            ("ORB_ENVS", names),
-            ("E2E_EVAL", says.as_str()),
-            ("ORB_TOKEN", secret),
-        ];
-        c.dispatch("spawn", "amp-1", &env)
-    };
-    assert_ok(&spawn("late", "one", "first-secret"), "a spawn");
+    assert_ok(&spawn_script(&c, "late", "first-secret", TELLS), "a spawn");
     let orb = orb_dir(&c);
     let told = || line_count(&orb, "start one has [ORB_TOKEN redacted]");
     let until = Instant::now() + Duration::from_secs(20);
     while told() == 0 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(200));
     }
-    assert_eq!(told(), 1, "{}", tail(&console(&orb)));
-    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
-    let job = spawn("refused", "two", "second-secret");
-    let said = output(&job);
-    assert_ne!(job.code, 0, "{said}");
-    assert!(
-        said.contains("start two has [ORB_TOKEN redacted]"),
-        "{said}"
+    // systemd starts it again after 100 ms, and it says the same.
+    assert!(told() >= 1, "{}", tail(&console(&orb)));
+    // One that runs, and is stopped by the next spawn. In that, journald is held up, and gets
+    // to the program's line only when that is gone, which it is by chance otherwise.
+    let hold = as_root(
+        "j=$(systemctl show -p MainPID --value systemd-journald); \
+         echo \"[ -e /run/held ] && exit; touch /run/held; \
+         systemd-run --quiet sh -c \\\"sleep 0.3; kill -CONT $j\\\"; kill -STOP $j\" >/run/hold; \
+         d=/run/systemd/system/amp-headless-bootstrap.service.d; mkdir -p $d; \
+         printf \"[Service]\\nExecStartPre=+/bin/sh /run/hold\\n\" >$d/hold.conf; \
+         systemctl daemon-reload",
     );
-    assert!(said.contains("Main process exited"), "{said}");
-    assert!(!said.contains("start one"), "{said}");
-    for text in [said, console(&orb), agent_log(&c)] {
+    let script = format!("{hold} {TELLS}");
+    assert_ok(&spawn_script(&c, "", "first-secret", &script), "a spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    for round in 1..=4 {
+        let mut script = format!(r#"echo "round {round} has $ORB_TOKEN" >&2; exit 1"#);
+        if round == 1 {
+            // Only the first start says it: those after it would hide that it is missing.
+            script = format!(
+                "[ -e ~/.said ] && exit 1; touch ~/.said; {}",
+                script.replace("exit", "sleep 0.1; exit")
+            );
+        }
+        let job = spawn_script(&c, "", "second-secret", &script);
+        let said = output(&job);
+        assert_ne!(job.code, 0, "{said}");
+        let line = format!("round {round} has [ORB_TOKEN redacted]");
+        assert!(said.contains(&line), "{said}");
+        assert!(said.contains("Main process exited"), "{said}");
+        assert!(!said.contains("start one"), "{said}");
+        let before = format!("round {} ", round - 1);
+        assert!(!said.contains(&before), "{said}");
+        assert!(!said.contains("-secret"), "{said}");
+    }
+    for text in [console(&orb), agent_log(&c)] {
         assert!(!text.contains("-secret"), "{text}");
+    }
+}
+
+/// A start that never begins has written nothing. What an earlier one wrote is not its own,
+/// though systemd names that one's invocation still, and also if the wake set the clock back,
+/// so that it seems to be from later.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn a_start_that_never_begins_tells_nothing_of_the_one_before() {
+    for (why, prepare) in [
+        ("[Unit]\\nConditionPathExists=/nowhere", ""),
+        (
+            "[Unit]\\nRequires=never.service\\nAfter=never.service",
+            "date -s \"1 hour\"; ",
+        ),
+    ] {
+        let mut c = cluster(1);
+        let _vms = Vms(c.root().to_owned());
+        c.start_all();
+        let d = "/run/systemd/system";
+        let root = as_root(&format!(
+            "{prepare}mkdir -p {d}/amp-headless-bootstrap.service.d; \
+             printf \"[Service]\\nType=oneshot\\nExecStart=false\\n\" >{d}/never.service; \
+             printf \"{why}\\n\" >{d}/amp-headless-bootstrap.service.d/never.conf; \
+             systemctl daemon-reload"
+        ));
+        // The secret is in the journal, or the rest would show nothing.
+        let kept = as_root(
+            "sleep 1; echo \"kept $(journalctl -b -u amp-headless-bootstrap | grep -c first-secret)\"",
+        );
+        let script = format!("{root} {TELLS} {kept}");
+        assert_ok(&spawn_script(&c, "", "first-secret", &script), "a spawn");
+        let orb = orb_dir(&c);
+        wait_until(Duration::from_secs(20), "the secret in the journal", || {
+            line_count(&orb, "kept 1") == 1
+        });
+        if !prepare.is_empty() {
+            assert!(clock_ahead(&orb) > 3000, "the clock is not ahead");
+        }
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        let job = spawn_script(&c, "", "second-secret", "");
+        let said = output(&job);
+        assert_ne!(job.code, 0, "{said}");
+        println!("{said}");
+        assert!(said.contains("journal tail:"), "{said}");
+        // systemd's reason is there.
+        let reason = if prepare.is_empty() {
+            "condition"
+        } else {
+            "ependency failed"
+        };
+        assert!(said.contains(reason), "{said}");
+        for text in [said, console(&orb), agent_log(&c)] {
+            assert!(!text.contains("-secret"), "{text}");
+            assert!(!text.contains("start one"), "{text}");
+        }
     }
 }
 

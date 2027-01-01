@@ -17,8 +17,9 @@ use zeroize::Zeroize;
 
 pub const MAX_FRAME: usize = 64 * 1024;
 const GENERATION_FILE: &str = "/run/orbd-guest/generation";
-/// The most that a message is taken to have waited for the one before it. Longer than any
-/// does, and a bound on what a clock that jumps after a memory restore can add.
+/// The most that a message is taken to have waited for the one before it: a bound on what a
+/// clock that jumps after a memory restore can add. Hardly any waits for longer. One that does,
+/// behind a slow boot and a systemd that does not answer, leaves the clock behind by the rest.
 const MAX_WAITED: Duration = Duration::from_secs(120);
 
 struct Shared {

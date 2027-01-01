@@ -114,23 +114,28 @@ pub fn wake(w: &Wake) -> Result<(), String> {
     // One that was left behind, e.g. by a VM that was killed, says nothing. Nor does any, if
     // it is not known what was there.
     let stale = accepted_file();
-    let amps = has_unit(BOOTSTRAP_UNIT)?;
-    let ended_early = ended_early(std::fs::read_to_string(ON_TRIAL).ok(), || {
-        UnitState::get(if amps { BOOTSTRAP_UNIT } else { FALLBACK_UNIT })
-    });
-    let unit = if amps {
+    let amps = UnitState::get(BOOTSTRAP_UNIT)?;
+    let (unit, before) = match amps.load.as_str() {
+        "loaded" => (BOOTSTRAP_UNIT, amps),
+        "not-found" => (FALLBACK_UNIT, UnitState::get(FALLBACK_UNIT)?),
+        // A masked or broken unit is a failure, not a reason to fall back.
+        other => return Err(format!("{BOOTSTRAP_UNIT} is {other}")),
+    };
+    let ended_early = ended_early(std::fs::read_to_string(ON_TRIAL).ok(), &before);
+    let restart;
+    if unit == BOOTSTRAP_UNIT {
         log!("restarting {BOOTSTRAP_UNIT}");
         // Wakes in quick succession are no crash loop: none counts towards its start limit.
         let _ = run(&["systemctl", "reset-failed", BOOTSTRAP_UNIT], SYSTEMCTL);
+        restart = Restart::now(unit, before);
         let out = run(&["systemctl", "restart", BOOTSTRAP_UNIT], SYSTEMCTL)?;
         if !out.ok {
             let what = format!(
                 "systemctl restart {BOOTSTRAP_UNIT} failed: {}",
                 out.stderr.trim()
             );
-            return Err(redact(&failed(&UnitState::get(BOOTSTRAP_UNIT)?, &what)));
+            return Err(redact(&restart.failed(&UnitState::get(unit)?, &what)));
         }
-        BOOTSTRAP_UNIT
     } else {
         log!(
             "image has no {BOOTSTRAP_UNIT}; falling back to `amp orb bootstrap` ({FALLBACK_UNIT})"
@@ -138,6 +143,7 @@ pub fn wake(w: &Wake) -> Result<(), String> {
         let _ = run(&["systemctl", "stop", FALLBACK_UNIT], SYSTEMCTL);
         let _ = run(&["systemctl", "reset-failed", FALLBACK_UNIT], SYSTEMCTL);
         let env_file = format!("--property=EnvironmentFile={ENV_FILE}");
+        restart = Restart::now(unit, before);
         let out = run(
             &[
                 "systemd-run",
@@ -158,10 +164,9 @@ pub fn wake(w: &Wake) -> Result<(), String> {
         )?;
         if !out.ok {
             let what = format!("systemd-run {FALLBACK_UNIT} failed: {}", out.stderr.trim());
-            return Err(redact(&failed(&UnitState::get(FALLBACK_UNIT)?, &what)));
+            return Err(redact(&restart.failed(&UnitState::get(unit)?, &what)));
         }
-        FALLBACK_UNIT
-    };
+    }
 
     let first = UnitState::get(unit)?;
     let until = Instant::now() + BOOTSTRAP_SETTLE;
@@ -181,16 +186,20 @@ pub fn wake(w: &Wake) -> Result<(), String> {
             let (generation, env) = (w.generation, Secrets(w.permitted_env.clone()));
             let watch = move || {
                 let end = started(&first, until, || false, || UnitState::get(unit));
+                let word = match end {
+                    Ok(Started::Ended(s)) => restart.failed(&first, &s.ended_later(unit)),
+                    Ok(_) => String::new(),
+                    Err(e) => format!("{unit}: {e}"),
+                };
+                // Only now: a later Wake's start has secrets that are not known here, and the
+                // journal may have had some of it already.
                 if LATEST.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                match end {
-                    Ok(Started::Ended(s)) => {
-                        let what = failed(&first, &s.ended_later(unit));
-                        log!("{}", self::redact(&what, &env.0));
-                    }
-                    Ok(_) => _ = std::fs::remove_file(ON_TRIAL),
-                    Err(e) => log!("{unit}: {e}"),
+                if word.is_empty() {
+                    let _ = std::fs::remove_file(ON_TRIAL);
+                } else {
+                    log!("{}", self::redact(&word, &env.0));
                 }
             };
             // Without a thread for it only that is lost.
@@ -205,14 +214,14 @@ pub fn wake(w: &Wake) -> Result<(), String> {
             );
             Ok(())
         }
-        Started::Ended(s) => Err(redact(&failed(&first, &s.did_not_stay(unit)))),
+        Started::Ended(s) => Err(redact(&restart.failed(&first, &s.did_not_stay(unit)))),
     }
 }
 
 /// Whether the start that Amp accepted last (`on_trial`, if it is noted still) is not what
 /// runs `now`.
-fn ended_early(on_trial: Option<String>, now: impl Fn() -> Result<UnitState, String>) -> bool {
-    on_trial.is_some_and(|start| !now().is_ok_and(|now| now.running() && now.start() == start))
+fn ended_early(on_trial: Option<String>, now: &UnitState) -> bool {
+    on_trial.is_some_and(|start| !now.running() || now.start() != start)
 }
 
 /// How a start of the bootstrap unit went.
@@ -434,27 +443,15 @@ fn wait_for_systemd() {
     }
 }
 
-/// False only when systemd reports the unit `not-found`. A masked or broken unit is a
-/// bootstrap failure, not a reason to fall back.
-fn has_unit(unit: &str) -> Result<bool, String> {
-    let out = check(
-        &["systemctl", "show", "--property=LoadState", "--value", unit],
-        SYSTEMCTL,
-    )?;
-    match out.stdout.trim() {
-        "not-found" => Ok(false),
-        "loaded" => Ok(true),
-        other => Err(format!("{unit} is {other}")),
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct UnitState {
+    load: String,
     active: String,
     sub: String,
     main_pid: String,
     restarts: String,
-    /// systemd's id of this start, by which the journal has what belongs to it.
+    /// systemd's id of this start. It stays that of the last one if a start never began, as a
+    /// unit that it needs failed or a condition is not met.
     invocation: String,
 }
 
@@ -464,7 +461,7 @@ impl UnitState {
             &[
                 "systemctl",
                 "show",
-                "--property=ActiveState,SubState,MainPID,NRestarts,InvocationID",
+                "--property=LoadState,ActiveState,SubState,MainPID,NRestarts,InvocationID",
                 unit,
             ],
             SYSTEMCTL,
@@ -478,6 +475,7 @@ impl UnitState {
                 .to_owned()
         };
         Ok(Self {
+            load: get("LoadState"),
             active: get("ActiveState"),
             sub: get("SubState"),
             main_pid: get("MainPID"),
@@ -511,30 +509,90 @@ impl UnitState {
     }
 }
 
-/// Failure message with the tail of what the journal has of the start `of`, from the unit and
-/// from systemd (caller redacts). Not of starts before it: their secrets are not known here.
-fn failed(of: &UnitState, what: &str) -> String {
-    let (units, systemds) = (
-        format!("_SYSTEMD_INVOCATION_ID={}", of.invocation),
-        format!("INVOCATION_ID={}", of.invocation),
-    );
-    let journal = match cmd::run(
-        &[
-            "journalctl",
-            "--lines=40",
-            "--no-pager",
-            "--output=short-iso",
-            &units,
-            "+",
-            &systemds,
-            "_PID=1",
-        ],
-        SYSTEMCTL,
-    ) {
-        Ok(o) => o.stdout,
-        Err(e) => format!("(journal unavailable: {e})"),
-    };
-    format!("{what}; journal tail:\n{journal}")
+/// A restart of `unit`, which was as `before` until then.
+struct Restart {
+    unit: &'static str,
+    before: UnitState,
+    /// By the clock that only ever runs on: the other one is set at a wake, maybe back.
+    at: Duration,
+}
+
+impl Restart {
+    fn now(unit: &'static str, before: UnitState) -> Self {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: valid timespec to write to.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        let at = Duration::new(ts.tv_sec as _, ts.tv_nsec as _);
+        Self { unit, before, at }
+    }
+
+    /// Failure message with the tail of what the journal has of the unit since the restart
+    /// (caller redacts), which ended up as `now`.
+    fn failed(&self, now: &UnitState, what: &str) -> String {
+        let journal = match cmd::run(
+            &[
+                "journalctl",
+                "--boot",
+                "--unit",
+                self.unit,
+                "--lines=40",
+                // What is too long for `run` is cut at its end: that is the oldest then.
+                "--reverse",
+                "--no-pager",
+                "--output=json",
+                "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID,_SYSTEMD_INVOCATION_ID",
+            ],
+            SYSTEMCTL,
+        ) {
+            Ok(o) => self.tail(now, &o.stdout),
+            Err(e) => format!("(journal unavailable: {e})"),
+        };
+        format!("{what}; journal tail:\n{journal}")
+    }
+
+    /// The lines of `json` (newest first) that are from the restart or later, oldest first, and
+    /// not from the program that it stopped: the secrets of that are not known here.
+    ///
+    /// journald does not know the invocation of a process that is gone when it gets to its
+    /// line. So such a line counts, unless it is from the old main process. What could
+    /// still be taken for the new start's: the last few ms of another old process, and a start
+    /// that systemd made by itself just before the restart.
+    fn tail(&self, now: &UnitState, json: &str) -> String {
+        let began = !now.invocation.is_empty() && now.invocation != self.before.invocation;
+        let line = |line: &str| {
+            let line: serde_json::Value = serde_json::from_str(line).ok()?;
+            let get = |k: &str| line[k].as_str().unwrap_or_default();
+            let at = Duration::from_micros(get("__MONOTONIC_TIMESTAMP").parse().ok()?);
+            let since = at.checked_sub(self.at)?;
+            let (pid, invocation) = (get("_PID"), get("_SYSTEMD_INVOCATION_ID"));
+            let old = pid == self.before.main_pid
+                || !invocation.is_empty() && invocation == self.before.invocation;
+            if pid != "1" && (!began || old) {
+                return None;
+            }
+            let message = match &line["MESSAGE"] {
+                serde_json::Value::String(s) => s.clone(),
+                // Not only text, as with colours.
+                serde_json::Value::Array(bytes) => {
+                    let byte = |b: &serde_json::Value| b.as_u64().and_then(|b| b.try_into().ok());
+                    let bytes: Vec<u8> = bytes.iter().filter_map(byte).collect();
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    text.replace(|c: char| c.is_control() && c != '\n', "")
+                }
+                _ => "(over 4 KiB)".into(),
+            };
+            Some(format!(
+                "+{:.3}s {}[{pid}]: {message}\n",
+                since.as_secs_f64(),
+                get("SYSLOG_IDENTIFIER"),
+            ))
+        };
+        let lines: Vec<String> = json.lines().filter_map(line).collect();
+        lines.into_iter().rev().collect()
+    }
 }
 
 fn valid_name(name: &str) -> bool {
@@ -598,6 +656,7 @@ mod tests {
 
     fn unit(active: &str, main_pid: &str, restarts: &str) -> UnitState {
         UnitState {
+            load: "loaded".into(),
             active: active.into(),
             sub: if active == "active" {
                 "running"
@@ -667,16 +726,56 @@ mod tests {
     fn a_start_on_trial_has_to_run_still() {
         let good = unit("active", "7", "0");
         let noted = || Some(good.start());
-        assert!(!ended_early(None, || unreachable!()));
-        assert!(!ended_early(noted(), || Ok(good.clone())));
+        assert!(!ended_early(None, &unit("failed", "0", "0")));
+        assert!(!ended_early(noted(), &good));
         for now in [
             unit("active", "8", "0"),
             unit("active", "7", "1"),
             unit("inactive", "7", "0"),
         ] {
-            assert!(ended_early(noted(), || Ok(now.clone())), "{now:?}");
+            assert!(ended_early(noted(), &now), "{now:?}");
         }
-        assert!(ended_early(noted(), || Err("no answer".into())));
+    }
+
+    #[test]
+    fn a_journal_tail_has_nothing_of_the_start_before() {
+        let restart = Restart {
+            unit: BOOTSTRAP_UNIT,
+            before: unit("active", "7", "0"),
+            at: Duration::from_secs(100),
+        };
+        let line = |ms: u64, pid: &str, invocation: &str, message: &str| {
+            format!(
+                r#"{{"__MONOTONIC_TIMESTAMP":"{ms}000","_PID":"{pid}","SYSLOG_IDENTIFIER":"x",{invocation}"MESSAGE":{message}}}"#
+            )
+        };
+        let (old, new) = (
+            r#""_SYSTEMD_INVOCATION_ID":"1f","#,
+            r#""_SYSTEMD_INVOCATION_ID":"2f","#,
+        );
+        let json = [
+            line(100_500, "9", new, "null"),
+            line(100_400, "9", new, r#"[27,91,49,109,104,105,255]"#),
+            line(100_300, "9", "", r#""ended at once""#),
+            line(100_200, "1", "", r#""Stopped.""#),
+            line(100_100, "7", "", r#""its last word""#),
+            line(100_100, "8", old, r#""its child's""#),
+            line(99_900, "9", "", r#""long ago""#),
+            line(99_900, "1", "", r#""Started.""#),
+            r#"{"cut"#.into(),
+        ]
+        .join("\n");
+        let mut now = unit("failed", "0", "0");
+        let systemds = "+0.200s x[1]: Stopped.\n";
+        assert_eq!(restart.tail(&now, &json), systemds, "never began");
+        now.invocation.clear();
+        assert_eq!(restart.tail(&now, &json), systemds, "nor is it known");
+        now.invocation = "2f".into();
+        let all = format!(
+            "{systemds}+0.300s x[9]: ended at once\n+0.400s x[9]: [1mhi\u{fffd}\n\
+             +0.500s x[9]: (over 4 KiB)\n"
+        );
+        assert_eq!(restart.tail(&now, &json), all);
     }
 
     #[test]
