@@ -267,8 +267,8 @@ impl Core {
 
     /// The host `at` took a start of `orb`, which is at rest again, and had no room for it. If
     /// another could take it, it is stored for that now, and once it is, others are asked first for
-    /// a while. Until then its host is, if it seems to have room.
-    pub(super) async fn host_refused(&mut self, orb: &OrbRecord, at: &Location) -> Result<()> {
+    /// a while. Until then its host is, if it seems to have room. Whether it is to be stored.
+    pub(super) async fn host_refused(&mut self, orb: &OrbRecord, at: &Location) -> Result<bool> {
         let refused = &mut self.pulls.refused;
         refused.retain(|_, (.., when)| when.elapsed() < AVOID);
         let as_of = orb.last_issued_generation;
@@ -278,9 +278,9 @@ impl Core {
             && let Some(store) = &self.backups
         {
             // Why it cannot be, `orbd status` says.
-            let _ = store.hurry(orb);
+            return Ok(store.hurry(orb).is_none());
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Whether `at` did, lately and since the orb's last command.

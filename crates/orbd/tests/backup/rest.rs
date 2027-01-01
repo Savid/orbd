@@ -401,6 +401,8 @@ fn a_start_from_a_full_host_that_can_go_nowhere() {
     refuses();
 }
 
+const STORED_FOR_OTHERS: &str = "the orb will be stored, so that another host can wake it";
+
 /// Its agent would not start it although the coordinator thought so: it is stored, for others.
 #[test]
 fn an_orb_that_its_agent_refuses_does_not_wait() {
@@ -409,7 +411,9 @@ fn an_orb_that_its_agent_refuses_does_not_wait() {
     c.kill_agent(A);
     c.start_agent(A, "agent::admit=return");
     c.wait_connected(2);
-    refused(&c.dispatch("spawn", "amp-1", &[]), "capacity exceeded");
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    refused(&j, "capacity exceeded");
+    assert!(said(&j).contains(STORED_FOR_OTHERS), "{}", said(&j));
     wait_backup(&c);
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "the next message");
@@ -426,7 +430,9 @@ fn an_orb_that_its_agent_refuses_and_nobody_takes() {
     c.kill_agent(A);
     c.start_agent(A, "agent::admit=1*return");
     c.wait_connected(1);
-    refused(&c.dispatch("spawn", "amp-1", &[]), "capacity exceeded");
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    refused(&j, "capacity exceeded");
+    assert!(!said(&j).contains(STORED_FOR_OTHERS), "{}", said(&j));
     std::thread::sleep(A_WHILE);
     assert!(!c_log(&c).contains(BEGINS));
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "it has room again");

@@ -2772,8 +2772,25 @@ impl Core {
                     cmd,
                     orb,
                     finished,
-                    results,
+                    mut results,
                 } = *done;
+                // Nothing in that may keep the results from who waits for them.
+                let stored = match &outcome.result {
+                    Err(no)
+                        if matches!(cmd.action, Action::Spawn | Action::Resume)
+                            && super::errand::at_rest(&orb)
+                            && self.host_cannot_take(no, &cmd.location) =>
+                    {
+                        self.host_refused(&orb, &cmd.location).await
+                    }
+                    _ => Ok(false),
+                };
+                if matches!(stored, Ok(true)) {
+                    for r in &mut results {
+                        r.message += "; the orb will be stored, so that another host can wake it: send the \
+                                      message again in a few minutes";
+                    }
+                }
                 for (inv, res) in finished.into_iter().zip(results) {
                     self.notify_result(inv, cmd.action.name(), &res).await;
                 }
@@ -2787,13 +2804,7 @@ impl Core {
                 if ack {
                     self.ack(&cmd.location, key);
                 }
-                if let Err(no) = &outcome.result
-                    && matches!(cmd.action, Action::Spawn | Action::Resume)
-                    && super::errand::at_rest(&orb)
-                    && self.host_cannot_take(no, &cmd.location)
-                {
-                    self.host_refused(&orb, &cmd.location).await?;
-                }
+                stored?;
                 self.evaluate(&ep, &aid).await;
                 return Ok(());
             }

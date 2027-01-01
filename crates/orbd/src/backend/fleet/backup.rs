@@ -469,7 +469,8 @@ impl Early {
         let state = orb.observation.state.last_known();
         let stopped = matches!(state, StableOrbState::DiskOnlyStopped { .. });
         let reasons = [
-            urgent.map(|u| at.max(u.since_ms)),
+            // Not in the future, if the clock was set back since.
+            urgent.map(|u| at.max(u.since_ms.min(now_ms))),
             full(true).map(|since| at.max(since)),
             full(false).map(|since| soon.max(since)),
             self.idle.map(|since| soon.max(since)),
@@ -2434,8 +2435,8 @@ impl Inner {
             let why = "the agent was away for a long time";
             return self.end_task(b, t, Some(why)).await;
         }
-        if t.makes_way && session != t.session {
-            return self.end_task(b, t, Some("")).await; // it may not know of it any more
+        if t.makes_way && (session != t.session || silent) {
+            return self.end_task(b, t, Some("")).await; // it may not know of it, or have said so
         }
         // It may not have got the order, or be done and not have got to say so. One it is
         // at already it ignores.
@@ -3197,8 +3198,7 @@ impl Handle {
         self.get()?.now().unusable()
     }
     /// `orb`, at rest on its agent, is to be stored as it is now, or once the store is open. Why it
-    /// cannot be, if so: a failure of a moment ago counts for whoever asks. Over with its next
-    /// command.
+    /// cannot be, if so, also if that failed since it was first asked for. Over with its next command.
     pub fn hurry(&self, orb: &OrbRecord) -> Option<String> {
         let b = self.get()?;
         if let Some(why) = obstacle(&self.0.lock(), orb) {
@@ -3216,9 +3216,10 @@ impl Handle {
             };
             now.early.urgent.insert(orb.id, u);
             now.held.remove(&orb.id);
-            // Tried anew, but never at once after it failed: who asks again and again would have
-            // it fail again and again.
+            // Tried anew, and why it failed before says nothing of that. But never at once: who asks
+            // again and again would have it fail again and again.
             if let Some(f) = now.failed.get_mut(&orb.id) {
+                f.why.clear();
                 f.until = f.until.min(f.at + AWAITED);
                 if f.until <= Instant::now() {
                     now.failed.remove(&orb.id);
@@ -3681,6 +3682,10 @@ mod tests {
         urgent.starts = true;
         e.urgent.insert(orb.id, urgent);
         assert_eq!(e.rank(&orb), 2);
+        // The clock was set back by an hour since.
+        urgent.since_ms = now + 3_600_000;
+        e.urgent.insert(orb.id, urgent);
+        assert_eq!(due(&e, &orb, hour), 0);
         // Only as it was before its next command.
         let mut used = orb.clone();
         used.last_issued_generation += 1;

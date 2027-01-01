@@ -88,10 +88,10 @@ Some orbs do not wait for the hour. At once, and before all others, an orb is st
 - is moved, or whose agent is drained
 - is to start, but its host has no room for it and another one does. It then wakes there. It goes before
   orbs that are moved or drained. If the backup takes longer than Amp waits, it goes on, and a message a few
-  minutes later finds the orb stored. If the store fails or stops answering, the message is refused after
-  about half a minute, and says why. The same goes for an orb that still sleeps in memory, if its host's
-  disk has no room for that. It stays there, with its programs, for as long as
-  [it would anyway](#what-stays-on-its-host).
+  minutes later finds the orb stored. If the store fails or stops answering, the message is refused, and says
+  why: usually within half a minute, but it can take up to about two and a half minutes. The same goes for an
+  orb that still sleeps in memory, if its host's disk has no room for that. It stays there, with its programs,
+  for as long as [it would anyway](#what-stays-on-its-host).
 
 Orbs at rest on a host that had to refuse an orb for want of disk are stored at once too, so that they can go.
 Two minutes are enough on a host whose disk has no room for two more orbs, for an orb that stopped instead of

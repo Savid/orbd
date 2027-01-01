@@ -728,3 +728,26 @@ fn what_made_way_keeps_what_it_has_sent() {
         .filter(|l| l.contains(&format!("{BEGINS} orb={id}")));
     assert!(its.any(|l| l.contains("again=true")), "{log}");
 }
+
+/// The disk of its host had no room for an orb's memory for a moment. Who asks right after that is
+/// not told of the old failure: the orb is tried again, though not at once.
+#[test]
+fn a_move_or_drain_right_after_a_backup_that_failed() {
+    for drains in [false, true] {
+        let store = Store::new("");
+        let mut c = resting(&store, &[A, B]);
+        c.kill_agent(A);
+        c.start_agent(A, "agent::hold::left=2*return(600)");
+        c.wait_connected(2);
+        let moves = ["orb", "move", "amp-1", "--to", B];
+        let j = c.admin(&moves);
+        assert_ne!(j.code, 0, "{}", said(&j));
+        let j = match drains {
+            true => c.admin(&["agent", "drain", A]),
+            false => c.admin(&moves),
+        };
+        assert_ok(&j, "the next");
+        assert_ne!(info_of(&c, "amp-1")["agent_id"], A);
+        assert!(begun(&c) <= 3, "{} backups", begun(&c));
+    }
+}
