@@ -1134,14 +1134,6 @@ impl Core {
             offering = Some(o2);
             planned = Some(Ok(p));
         }
-        // Its host had no room for it a moment ago, whatever it says now.
-        if head.action.starts()
-            && let Some(o) = orb.as_ref().filter(|o| o.location.stored().is_none())
-            && let Some(no) = self.refused_by(o.id, &o.location)
-            && self.home_refuses(head, o, no).await?.is_none()
-        {
-            return Ok(Step::Waiting);
-        }
         // The copy that an orb of the store starts from.
         let mut copy = None;
         if head.action.starts()
@@ -2800,7 +2792,7 @@ impl Core {
                     && super::errand::at_rest(&orb)
                     && self.host_cannot_take(no, &cmd.location)
                 {
-                    self.host_refused(&orb, &cmd.location, no.clone()).await?;
+                    self.host_refused(&orb, &cmd.location).await?;
                 }
                 self.evaluate(&ep, &aid).await;
                 return Ok(());

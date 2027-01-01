@@ -5,7 +5,7 @@ use crate::model::*;
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 fn js<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("serializable")
@@ -1848,6 +1848,25 @@ pub fn live_orbs_created(c: &Connection) -> Result<Vec<(OrbRecord, u64, bool)>> 
             !*tomb || !matches!(o.observation.state.last_known(), StableOrbState::Deleted)
         })
         .collect())
+}
+
+/// The last command before `before_ms` that started each orb.
+pub fn last_starts(c: &Connection, before_ms: u64) -> Result<HashMap<OrbId, u64>> {
+    let mut st = c.prepare(
+        "SELECT orb_id, max(generation) FROM commands
+         WHERE status = 'terminal' AND terminal_ms <= ?1
+           AND json_extract(action_json, '$.kind') IN ('spawn', 'resume')
+           AND json_type(outcome_json, '$.result.Ok') IS NOT NULL
+         GROUP BY orb_id",
+    )?;
+    let rows = st.query_map([before_ms.min(i64::MAX as u64) as i64], |r| {
+        Ok((r.get::<_, String>(0)?, u(r, 1)?))
+    })?;
+    rows.map(|r| {
+        let (id, generation) = r?;
+        Ok((OrbId::parse(&id)?, generation))
+    })
+    .collect()
 }
 
 /// When the orb last spawned or paused successfully (indexed by orb). A pause that found that

@@ -100,8 +100,8 @@ This needs a [store](store.md). If its programs would be lost on the other host,
 
 Run `docker stop orbd-agent`, reboot, then `docker start orbd-agent`. Orbs and their programs
 are kept. Meanwhile orbs that are [not in the store yet](store.md#when-an-orb-is-stored) cannot start: a
-message waits up to two and a half minutes for the host, and is then refused. `orbd agent drain` before
-moves them all.
+message waits up to five minutes while the agent stops, then up to two and a half minutes until it is back,
+and is then refused. `orbd agent drain` before moves them all.
 
 ## Empty a host
 
@@ -118,7 +118,8 @@ docker exec -it orbd orbd agent drain host-1
 - Nothing is lost for it. An orb that cannot leave stays, and the output says why.
   `--lose-processes` also moves orbs whose programs cannot go on elsewhere.
 - Ctrl-C stops it after the present move. It needs the `-t` of `docker exec -it`. Run it again to go on.
-  `orbd agent open host-1` ends it.
+  `orbd agent open host-1` ends it. The sleeping orbs that were waiting for the store are still stored, one
+  after the other. A message for an orb of this host goes before them.
 - Without a store, and for orbs with `/dev/kvm`: push their work, then run
   `orbd orb delete --force <orb>`.
 
@@ -148,7 +149,7 @@ docker compose up -d agent          # then the next host, once `orbd status` sho
 ```
 
 - Orbs of a host that is down [and not in the store yet](store.md#when-an-orb-is-stored) start once it is back.
-  A message waits for that up to two and a half minutes.
+  A message waits for that up to five minutes while the agent stops, and then up to two and a half minutes.
 - **Never `docker rm -f`, `docker kill` or `docker compose kill` an agent.** Its running orbs lose their
   programs.
 - **Never delete the volumes,** e.g. with `docker compose down -v`.

@@ -3421,7 +3421,7 @@ fn a_moved_orb_keeps_its_restricted_egress() {
 
 /// An orb sleeps in RAM on a host whose disk has no room for its memory, and is wanted in the store: a
 /// start that its host refuses, a move and a drain all end with a refusal. It keeps its programs, and
-/// wakes from RAM once there is room.
+/// wakes from RAM once there is room. Its time in RAM ends all the same, however often it is wanted.
 #[test]
 #[ignore = "needs KVM; see the module docs"]
 #[cfg(target_os = "linux")]
@@ -3429,7 +3429,7 @@ fn held_sleeps_outlive_a_full_disk() {
     if runtime() != "firecracker" {
         return; // only it holds sleeps
     }
-    for how in ["start", "move", "drain"] {
+    for how in ["start", "move", "drain", "moves"] {
         held_on_a_full_disk(how);
     }
 }
@@ -3445,7 +3445,8 @@ fn held_on_a_full_disk(how: &str) {
         }
     }
     let mut c = cluster(4);
-    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "20");
+    let minutes = if how == "moves" { "2" } else { "20" };
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", minutes);
     let (_rt, store) = with_store(&c);
     let yaml = c.root().join("coordinator.yaml");
     let config = std::fs::read_to_string(&yaml).unwrap();
@@ -3478,8 +3479,8 @@ fn held_on_a_full_disk(how: &str) {
     std::thread::sleep(Duration::from_secs(5)); // until the coordinator knows
     let j = match how {
         "start" => c.dispatch("spawn", "amp-1", &[]),
-        "move" => c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]),
-        _ => c.admin(&["agent", "drain", "agent-a"]),
+        "drain" => c.admin(&["agent", "drain", "agent-a"]),
+        _ => c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]),
     };
     eprintln!("{how}: {} {}", j.code, output(&j));
     assert_ne!(j.code, 0, "{how}");
@@ -3488,6 +3489,15 @@ fn held_on_a_full_disk(how: &str) {
     let log = agent_log(&c);
     assert!(!log.contains("dropped a sleep held in RAM"), "{how}: {log}");
     assert!(on_a.join("held.json").exists(), "{how}: {log}");
+    if how == "moves" {
+        let began = Instant::now();
+        while on_a.join("held.json").exists() {
+            assert!(began.elapsed() < Duration::from_secs(240), "held for ever");
+            c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        return;
+    }
 
     std::fs::remove_file(st.join("other")).unwrap();
     std::thread::sleep(Duration::from_secs(5));

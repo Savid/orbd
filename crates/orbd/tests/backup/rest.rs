@@ -282,6 +282,9 @@ fn a_start_does_not_wait_for_the_backup_of_another_orb() {
     });
     let s = store.fake.as_ref().unwrap();
     s.with(|s| s.slow_put = Duration::ZERO);
+    wait_until(LONG, "its agent to stop it", || {
+        agent_log(&c, A).contains("backup stopped")
+    });
     let j = job.join().unwrap();
     assert_ok(&j, "spawn elsewhere");
     assert_eq!(info(&c)["agent_id"], B);
@@ -407,6 +410,7 @@ fn an_orb_that_its_agent_refuses_does_not_wait() {
     c.start_agent(A, "agent::admit=return");
     c.wait_connected(2);
     refused(&c.dispatch("spawn", "amp-1", &[]), "capacity exceeded");
+    wait_backup(&c);
     let j = c.dispatch("spawn", "amp-1", &[]);
     assert_ok(&j, "the next message");
     let woke = "the orb woke from memory, with its programs";
@@ -618,4 +622,87 @@ fn how_often_at_least_is_a_setting() {
             assert_eq!(status(&c)["backups"]["resting"], 1);
         });
     });
+}
+
+/// An orb that was used and not stored since for two days is warned of, also while it runs. One that
+/// was used again only now is not, however old its backup is, nor is any right after a start of the
+/// coordinator.
+#[test]
+fn a_backup_that_is_too_old_is_warned_of() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A]);
+    let warns = |c: &Cluster| {
+        let s = status(c);
+        let problems = s["problems"].as_array().unwrap().iter();
+        let mut old = problems.filter(|p| p["kind"] == "backups_old");
+        old.any(|p| p["amp_orb_ids"][0] == "amp-1")
+    };
+    // `sql` in the database; `soon`: the hour after a start is over.
+    let restart = |c: &mut Cluster, sql: &str, soon: bool| {
+        c.kill_coordinator();
+        let path = c.root().join("coordinator/coordinator.sqlite");
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(sql).unwrap();
+        drop(db);
+        let opened = |c: &Cluster| c_log(c).matches("backup store open").count();
+        let before = opened(c);
+        let over = "coordinator::backup::caught_up=return";
+        c.start_coordinator(if soon { over } else { "" });
+        c.wait_connected(1);
+        wait_until(LONG, "the store open", || opened(c) > before);
+    };
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    restart(&mut c, "", true);
+    assert!(!warns(&c), "a new orb");
+    let created = "UPDATE orbs SET created_ms = created_ms - 49 * 3600000";
+    restart(&mut c, created, false);
+    assert!(!warns(&c), "right after the start");
+    restart(&mut c, "", true);
+    assert!(warns(&c), "{}", status(&c));
+    let s = c.admin(&["status"]);
+    assert!(
+        s.stdout.contains("amp-1 was not stored since 2"),
+        "{}",
+        s.stdout
+    );
+
+    // Stored, and days later used again.
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    longer(&mut c, 180, 1);
+    wait_backup(&c);
+    let past = "UPDATE backups SET rest_ms = rest_ms - 49 * 3600000;
+                UPDATE commands SET terminal_ms = terminal_ms - 49 * 3600000";
+    restart(&mut c, past, true);
+    assert!(!warns(&c), "not used since");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    restart(&mut c, "", true);
+    assert!(!warns(&c), "used only now");
+    restart(&mut c, past, true);
+    assert!(warns(&c), "{}", status(&c));
+}
+
+/// The clock was a month ahead as the orb was created, or as it was last stored: it is stored once it
+/// has been at rest for two minutes, and not in a month.
+#[test]
+fn a_backup_from_the_future() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A]);
+    let ahead = |c: &mut Cluster, sql: &str| {
+        c.kill_coordinator();
+        let path = c.root().join("coordinator/coordinator.sqlite");
+        let db = rusqlite::Connection::open(path).unwrap();
+        assert!(db.execute(sql, []).unwrap() > 0);
+        drop(db);
+        c.start_coordinator("");
+        c.wait_connected(1);
+        longer(c, 180, 1);
+    };
+    let created = "UPDATE orbs SET created_ms = created_ms + 2592000000";
+    ahead(&mut c, created);
+    wait_backup(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let stored = "UPDATE backups SET rest_ms = rest_ms + 2592000000";
+    ahead(&mut c, stored);
+    wait_backup(&c);
 }

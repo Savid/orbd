@@ -323,6 +323,10 @@ fn c_log(c: &Cluster) -> String {
     std::fs::read_to_string(c.root().join("coordinator.log")).unwrap()
 }
 
+fn agent_log(c: &Cluster, agent: &str) -> String {
+    std::fs::read_to_string(c.root().join(format!("agent-{agent}.log"))).unwrap()
+}
+
 fn state_dir(c: &Cluster, agent: &str) -> PathBuf {
     c.root().join("agents").join(agent).join("state")
 }

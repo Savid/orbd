@@ -544,3 +544,187 @@ fn what_is_held_in_ram_and_cannot_be_written() {
     refused(&j, "agent-a is not empty");
     assert!(said(&j).contains(WHY), "{}", said(&j));
 }
+
+const LONG_JOB: [(&str, &str); 1] = [("ORBD_DISPATCH_BUDGET_MS", "120000")];
+
+/// Its agent has just refused it, then is full, and its backup fails each time. The start is refused
+/// with that, and does not have it fail again and again for as long as the job lasts.
+#[test]
+fn a_backup_that_fails_each_time() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A, B]);
+    c.kill_agent(A);
+    c.start_agent(A, "agent::admit=1*return;agent::hold::left=return(600)");
+    c.wait_connected(2);
+    refused(&c.dispatch("spawn", "amp-1", &[]), "capacity exceeded");
+    fill(&c, &[B]);
+    for _ in 0..3 {
+        let (began, before) = (Instant::now(), begun(&c));
+        let j = c.dispatch("spawn", "amp-1", &LONG_JOB);
+        refused(&j, "it sleeps in RAM, and its memory could not be written");
+        assert!(began.elapsed() < LONG / 2, "{:?}", began.elapsed());
+        assert!(begun(&c) <= before + 1, "{} backups", begun(&c) - before);
+    }
+}
+
+/// The store answers nothing at all, so that the coordinator gets to no backup either.
+#[test]
+fn a_store_that_is_silent_altogether() {
+    let store = Store::new("");
+    let c = resting(&store, &[A, B]);
+    fill(&c, &[B]);
+    fake(&store).with(|s| s.silent = true);
+    let began = Instant::now();
+    let j = c.dispatch("spawn", "amp-1", &LONG_JOB);
+    let took = began.elapsed();
+    fake(&store).with(|s| s.silent = false);
+    refused(&j, "the store is slow or does not answer");
+    assert!(!said(&j).contains("still being stored"), "{}", said(&j));
+    assert!(took < LONG, "{took:?}");
+    assert_eq!(begun(&c), 0);
+}
+
+/// Over a slow line a backup takes a minute, in which the requests seem to stand still for longer
+/// than a store that is gone is waited for.
+#[test]
+fn a_slow_line() {
+    let mut store = Store::new("");
+    let line = store.line();
+    let c = resting(&store, &[A, B]);
+    let mut noise = vec![0; 12 << 20];
+    std::io::Read::read_exact(
+        &mut std::fs::File::open("/dev/urandom").unwrap(),
+        &mut noise,
+    )
+    .unwrap();
+    let p = payload_file(&state_dir(&c, A), c.orb_id("amp-1"));
+    let f = std::fs::File::options().write(true).open(p).unwrap();
+    f.write_all_at(&noise, 64 * MIB).unwrap();
+    fill(&c, &[B]);
+    line.rate.store(1_000_000, SeqCst);
+    let began = Instant::now();
+    let job = c.dispatch_bg("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "240000")]);
+    while begun(&c) == 0 || info(&c)["backup_current"] != true {
+        let why = info(&c)["no_backup"].to_string();
+        assert!(!why.contains("failing"), "{:?}: {why}", began.elapsed());
+        assert!(began.elapsed() < LONG * 4, "{why}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let took = began.elapsed();
+    line.rate.store(0, SeqCst);
+    assert_ok(&job.join().unwrap(), "a start");
+    assert!(took > LONG / 2, "{took:?}: no slow line");
+    assert_eq!(runs_on(&c, "amp-1", &[A, B]), [B]);
+}
+
+/// What a start waits for goes before what a move or a drain does.
+#[test]
+fn a_start_goes_before_a_move() {
+    let store = Store::new("");
+    let c = resting(&store, &[A, B]);
+    more_asleep(&c, &[B], &["amp-21"]);
+    fill(&c, &[B]);
+    fake(&store).with(|s| s.slow_put = Duration::from_secs(3600));
+    let moves = c.admin_bg(&["orb", "move", "amp-21", "--to", B]);
+    backing_up(&c);
+    let job = c.dispatch_bg("spawn", "amp-1", &LONG_JOB);
+    wait_until(LONG, "the other to make way", || {
+        c_log(&c).contains("a backup makes way")
+    });
+    fake(&store).with(|s| s.slow_put = Duration::ZERO);
+    assert_ok(&job.join().unwrap(), "a start");
+    assert_eq!(runs_on(&c, "amp-1", &[A, B]), [B]);
+    assert_ok(&moves.join().unwrap(), "the move, once it has its turn");
+}
+
+/// The coordinator has just started, and takes long to open the store: the start waits for that.
+#[test]
+fn a_start_while_the_store_is_opened() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A, B]);
+    fill(&c, &[B]);
+    c.kill_coordinator();
+    fake(&store).with(|s| s.hold = Some(String::new()));
+    c.start_coordinator("");
+    c.wait_connected(2);
+    let job = c.dispatch_bg("spawn", "amp-1", &LONG_JOB);
+    wait_until(LONG, "jobs to go on", || {
+        c_log(&c).contains("jobs go on without it")
+    });
+    std::thread::sleep(A_WHILE);
+    assert!(!job.is_finished(), "{}", said(&job.join().unwrap()));
+    fake(&store).with(|s| s.hold = None);
+    assert_ok(&job.join().unwrap(), "a start");
+    assert_eq!(runs_on(&c, "amp-1", &[A, B]), [B]);
+}
+
+/// A had no room for a moment. Now it has: the next message starts it there, however slow the store
+/// is, and so does the one after that, with nothing stored for it.
+#[test]
+fn a_host_that_refused_once() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A, B]);
+    fake(&store).with(|s| s.slow_put = Duration::from_secs(9));
+    c.kill_agent(A);
+    c.start_agent(A, "agent::admit=1*return");
+    c.wait_connected(2);
+    refused(&c.dispatch("spawn", "amp-1", &[]), "capacity exceeded");
+    assert_ok(&c.dispatch("spawn", "amp-1", &SOON), "the next message");
+    assert_eq!(runs_on(&c, "amp-1", &[A, B]), [A]);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let before = begun(&c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &SOON), "the one after that");
+    assert_eq!(runs_on(&c, "amp-1", &[A, B]), [A]);
+    assert_eq!(begun(&c), before, "stored for nothing");
+}
+
+/// Each answer takes 14 s, and the last ones are followed by no other request of the agent: that is
+/// slow, and no store that is gone.
+#[test]
+fn a_store_that_answers_slowly() {
+    let store = Store::new("");
+    let mut c = Cluster::new(&[A, B], 4);
+    c.waits = 1; // as long as they really are
+    let c = asleep_in(c, &store, &[A, B], 2, HOUR);
+    store_open(&c);
+    fill(&c, &[B]);
+    fake(&store).with(|s| s.slow_put = Duration::from_secs(14));
+    let j = c.dispatch("spawn", "amp-1", &[("ORBD_DISPATCH_BUDGET_MS", "300000")]);
+    assert_ok(&j, "a start");
+    assert_eq!(runs_on(&c, "amp-1", &[A, B]), [B]);
+}
+
+/// A backup that makes way has what it has sent recorded, and is built on that later.
+#[test]
+fn what_made_way_keeps_what_it_has_sent() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A, B]);
+    more_asleep(&c, &[B], &["amp-21"]);
+    let id = c.orb_id("amp-21");
+    // 64 MiB that do not compress: four packs.
+    make_disk(&payload_file(&state_dir(&c, A), id), 42);
+    c.kill_coordinator();
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    let old = "UPDATE orbs SET observation_json = json_set(observation_json,
+               '$.observed_at_unix_ms', 1000) WHERE amp_orb_id = 'amp-21'";
+    assert_eq!(db.execute(old, []).unwrap(), 1);
+    drop(db);
+    c.start_coordinator("");
+    c.wait_connected(2);
+    store_open(&c);
+    let scope = format!("data/orb-{id}/");
+    wait_until(LONG, "two packs", || store.names(&scope).len() >= 2);
+    fake(&store).with(|s| s.slow_put = Duration::from_secs(8));
+    fill(&c, &[B]);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn elsewhere");
+    fake(&store).with(|s| s.slow_put = Duration::ZERO);
+    assert!(c_log(&c).contains("a backup makes way"));
+    wait_until(LONG * 4, "the other's backup", || {
+        info_of(&c, "amp-21")["backup_current"] == true
+    });
+    let log = c_log(&c);
+    let mut its = log
+        .lines()
+        .filter(|l| l.contains(&format!("{BEGINS} orb={id}")));
+    assert!(its.any(|l| l.contains("again=true")), "{log}");
+}

@@ -134,6 +134,8 @@ pub(super) async fn again(sh: &Shared, wait: Duration) -> bool {
     }
 }
 
+const NO_PROGRESS: &str = "the store is slow or does not answer: nothing got there for a while";
+
 impl Signs {
     fn new(contact: &Arc<Contact>, id: &str) -> Self {
         Self {
@@ -197,9 +199,13 @@ impl Signer for Signs {
     }
     /// Nothing else would tell the coordinator, as a request that hangs asks for no other.
     async fn still(&self, name: &str, what: &Digests) {
-        let why = || "it does not answer".to_owned();
+        let why = || NO_PROGRESS.to_owned();
         self.contact.trouble().get_or_insert_with(why);
         // The coordinator hears of it with the next one otherwise.
+        let _ = self.sign(name, Some(what)).await;
+    }
+    async fn moves(&self, name: &str, what: &Digests) {
+        self.contact.trouble().take_if(|w| w == NO_PROGRESS);
         let _ = self.sign(name, Some(what)).await;
     }
 }

@@ -98,6 +98,12 @@ impl Orbs for OrbsService {
             false => Ok(None),
         };
         let idle_held = self.db.call(|c| super::clock::held(c)).await;
+        let mut backups = self.backups.status(&live, &snap.backups).1;
+        if let Some(b) = &mut backups {
+            let (orbs, than) =
+                (self.backups.overdue(&live, &snap.backups).await).map_err(internal)?;
+            (b.overdue, b.overdue_secs) = (orbs, than.as_secs());
+        }
         Ok(Response::new(pb::ListOrbsResponse {
             orbs,
             missing_backends: missing.into_keys().collect(),
@@ -122,7 +128,7 @@ impl Orbs for OrbsService {
                 .as_ref()
                 .and_then(|t| t.error())
                 .unwrap_or_default(),
-            backups: self.backups.status(&live, &snap.backups).1,
+            backups,
             unknown: self
                 .unknown
                 .lock()

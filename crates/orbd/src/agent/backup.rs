@@ -124,14 +124,15 @@ pub(super) async fn handle(sh: &Arc<Shared>, o: pb::BackupOrder) -> Result<()> {
         if running.get(&id).is_some_and(|r| r.task == order.task) {
             return Ok(());
         }
-        // The coordinator is done with that one.
+        // It has one under way on each agent, and is done with any other.
+        for r in running.values() {
+            r.cancel.cancel();
+        }
         let new = Running {
             task: order.task.clone(),
             cancel: cancel.clone(),
         };
-        if let Some(r) = running.insert(id, new) {
-            r.cancel.cancel();
-        }
+        running.insert(id, new);
     }
     let sh2 = sh.clone();
     sh.tasks.spawn(async move {
@@ -180,7 +181,7 @@ async fn run(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) {
             String::new()
         }
         Err(e) if e.is::<Cancelled>() || cancel.is_cancelled() => {
-            tracing::info!(orb = %o.orb.id, "backup stopped: the orb is wanted");
+            tracing::info!(orb = %o.orb.id, "backup stopped: the orb, or another backup, is wanted");
             String::new()
         }
         Err(e) => {

@@ -22,7 +22,8 @@
 //!
 //! A write that cannot fit on disk, or fails during a graceful stop, drops the hold
 //! instead (the VMM is killed; the guest synced its disk before the pause): the orb is
-//! recorded stopped without a checkpoint. A held VMM that ended (killed, the host's OOM
+//! recorded stopped without a checkpoint. One that is only for a backup does not: the sleep stays
+//! held for as long as it would without. A held VMM that ended (killed, the host's OOM
 //! killer, which prefers held VMMs) lost only RAM and is recorded the same way.
 
 use super::maintenance::{Outcome, Task};
@@ -332,9 +333,10 @@ pub(super) async fn make_room(
 }
 
 /// Queues a write of `orb`'s held sleep on its actor and waits for it; true once the
-/// orb is no longer held. One at a time per orb; a second caller waits for the first.
+/// orb is no longer held. One at a time per orb; a second caller waits for the first, and then
+/// has its own if that changed nothing: one for a backup does not drop what does not fit on disk.
 pub(super) async fn flush(sh: &Arc<Shared>, orb: OrbId, reason: &'static str) -> bool {
-    if !sh
+    while !sh
         .flush_queued
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -348,7 +350,10 @@ pub(super) async fn flush(sh: &Arc<Shared>, orb: OrbId, reason: &'static str) ->
         {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        return !still_held(sh, orb);
+        let held = still_held(sh, orb);
+        if !held || reason == "store" {
+            return !held;
+        }
     }
     struct Unqueue<'a>(&'a Shared, OrbId);
     impl Drop for Unqueue<'_> {
@@ -378,10 +383,13 @@ pub(super) async fn flush(sh: &Arc<Shared>, orb: OrbId, reason: &'static str) ->
     match rx.await {
         Ok(Outcome::Failed(e)) => {
             tracing::warn!(%orb, reason, error = %e, "writing a sleep held in RAM failed; it stays held");
-            sh.flush_backoff
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(orb, Instant::now() + BACKOFF);
+            // Whoever asks again and again for a backup must not keep a hold from running out.
+            if reason != "store" {
+                sh.flush_backoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(orb, Instant::now() + BACKOFF);
+            }
             false
         }
         Ok(_) => {

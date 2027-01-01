@@ -59,7 +59,8 @@ Two settings under `backup:` decide that:
   `0` stores each as soon as it sleeps.
 - `at_least_every_secs` (a day): an orb that always wakes earlier would never be stored. So if its last
   backup is older than this, two minutes of sleep are enough. `0` is no limit: such an orb is then not
-  stored at all, unless something needs it. It cannot be shorter than `after_secs`.
+  stored at all, unless something needs it. A day or more is always accepted, and less than that only if
+  it is not shorter than `after_secs`.
 
 **Every backup reads all that the orb has on its disk, however little has changed.** So lower values of
 either mean many more reads on the host's drive, and more load on it. An example, from 10 hours of real use:
@@ -75,16 +76,22 @@ about a day at most, for an orb that is used all day, but it can be more:
 - The daily backup waits while an orb [still sleeps in memory](#what-stays-on-its-host). After two days (twice
   `at_least_every_secs`) it no longer does.
 
-While a host is away, orbs that are not stored yet cannot start elsewhere. A message waits up to two and a
-half minutes for the host, and is then refused: send it again once the host is back.
+`orbd status` warns of orbs that were used and not stored since for twice `at_least_every_secs`, also while
+they run. In the first hour after the coordinator started it does not.
+
+While a host is away, orbs that are not stored yet cannot start elsewhere. A message waits up to five
+minutes while the host's agent stops, and then up to two and a half minutes until it is back. After that it is
+refused: send it again once the host is back.
 
 Some orbs do not wait for the hour. At once, and before all others, an orb is stored that
 
 - is moved, or whose agent is drained
-- is to start, but its host has no room for it and another one does. It then wakes there. If the backup takes
-  longer than Amp waits, it goes on, and a message a few minutes later finds the orb stored. If the store
-  takes nothing, the message is refused, and says why. The same goes for an orb that still sleeps in
-  memory, if its host's disk has no room for that. It stays there, with its programs.
+- is to start, but its host has no room for it and another one does. It then wakes there. It goes before
+  orbs that are moved or drained. If the backup takes longer than Amp waits, it goes on, and a message a few
+  minutes later finds the orb stored. If the store fails or stops answering, the message is refused after
+  about half a minute, and says why. The same goes for an orb that still sleeps in memory, if its host's
+  disk has no room for that. It stays there, with its programs, for as long as
+  [it would anyway](#what-stays-on-its-host).
 
 Orbs at rest on a host that had to refuse an orb for want of disk are stored at once too, so that they can go.
 Two minutes are enough on a host whose disk has no room for two more orbs, for an orb that stopped instead of
@@ -104,8 +111,9 @@ These are lost with their host, and wake only there. But if the host is full, an
 yet [is stored for another one](#when-an-orb-is-stored). An orb that is stored and runs again loses what it did
 since.
 
-A sleeping orb stays in memory for up to 15 minutes (Firecracker only). If the host crashes in that time, its
-programs are lost, but not its files. `ORBD_SLEEP_HOLD_MINUTES` changes it.
+A sleeping orb stays in memory for up to 15 minutes (Firecracker only). If the host crashes in that time, or its
+disk has no room for the memory after it, the programs of the orb are lost, but not its files.
+`ORBD_SLEEP_HOLD_MINUTES` changes it.
 
 ## Project snapshots on every host
 
