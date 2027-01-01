@@ -80,7 +80,9 @@ orb_types:
 #  command: [/etc/orbd/start-hosts]
 #  timeout_secs: 180                  # how long an orb waits for a host, at most 200
 #  sleep_command: [/etc/orbd/stop-hosts]
-#  sleep_after_idle_secs: 7200        # how long no orb ran; no default
+#  sleep_after_idle_secs: 7200        # how long no orb ran; no default. Orbs are stored 2 minutes after
+#                                     # the last one fell asleep, whatever backup.after_secs says, so
+#                                     # leave time for that
 #  hook_timeout_secs: 120             # either command is killed after this
 
 # Hardly ever needed:

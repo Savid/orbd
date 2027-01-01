@@ -99,7 +99,9 @@ This needs a [store](store.md). If its programs would be lost on the other host,
 ## Reboot a host
 
 Run `docker stop orbd-agent`, reboot, then `docker start orbd-agent`. Orbs and their programs
-are kept.
+are kept. Meanwhile orbs that are [not in the store yet](store.md#when-an-orb-is-stored) cannot start: a
+message waits up to two and a half minutes for the host, and is then refused. `orbd agent drain` before
+moves them all.
 
 ## Empty a host
 
@@ -145,6 +147,8 @@ docker compose up -d coordinator    # only on its machine
 docker compose up -d agent          # then the next host, once `orbd status` shows this one connected
 ```
 
+- Orbs of a host that is down [and not in the store yet](store.md#when-an-orb-is-stored) start once it is back.
+  A message waits for that up to two and a half minutes.
 - **Never `docker rm -f`, `docker kill` or `docker compose kill` an agent.** Its running orbs lose their
   programs.
 - **Never delete the volumes,** e.g. with `docker compose down -v`.

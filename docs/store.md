@@ -29,7 +29,7 @@ redundancy: RAID, or replicas on several machines.
    ```
 
 4. Check with `docker exec orbd orbd status`. Once an orb has slept for an hour, `docker exec orbd orbd orb
-   backups` lists it. `orbd orb move` stores one at once.
+   backups` lists it. With a second host, `orbd orb move` stores one at once.
 
 ## Save the key
 
@@ -75,12 +75,20 @@ about a day at most, for an orb that is used all day, but it can be more:
 - An agent may hold a sleep in RAM first (`ORBD_SLEEP_HOLD_MINUTES`). It is stored once that is over, and
   after two days (twice `at_least_every_secs`) without waiting for it.
 
-While a host is away, orbs that are not stored yet cannot start elsewhere.
+While a host is away, orbs that are not stored yet cannot start elsewhere. A message waits up to two and a
+half minutes for the host, and is then refused: send it again once the host is back.
 
-An orb is stored at once if it is moved or its agent is drained, if it is to start and its host has no room
-for it but another one does, if its host would not start it, and if the disk of its host is nearly full. An
-orb that stopped instead of falling asleep, one of which the store lost something, and all orbs once
-`wake.sleep_command` is about to run are stored after two minutes.
+Some orbs do not wait for the hour. At once, and before all others, an orb is stored that
+
+- is moved, or whose agent is drained
+- is to start, but its host has no room for it and another one does. It then wakes there. If the backup takes
+  longer than Amp waits, it goes on, and a message a few minutes later finds the orb stored. If the store
+  takes nothing, the message is refused, and says why.
+
+Orbs at rest on a host that had to refuse an orb for want of disk are stored at once too, so that they can go.
+Two minutes are enough on a host whose disk has no room for two more orbs, for an orb that stopped instead of
+falling asleep, for one of which the store lost something, and for all once no orb runs, if you use
+`wake.sleep_command`.
 
 Until an orb is stored, `orbd status` counts it as not stored yet, which is no problem, and
 `orbd orb list --json` says when it will be.
@@ -91,8 +99,9 @@ Until an orb is stored, `orbd status` counts it as not stored yet, which is no p
 - Orbs with `/dev/kvm`, orbs on Macs, and orbs on Boat
 - Orbs that started on an agent with `ORBD_STORE=off`: they are not backed up
 
-These are lost with their host. Until they are stored, they wake only there, and not while it is full. An
-orb that is stored and runs again loses what it did since.
+These are lost with their host, and wake only there. But if the host is full, an orb that is only not stored
+yet [is stored for another one](#when-an-orb-is-stored). An orb that is stored and runs again loses what it did
+since.
 
 ## Project snapshots on every host
 

@@ -148,7 +148,7 @@ impl Core {
         for o in run {
             let mut e = entry(o, Ok("waits for its turn to move".into()));
             if !moving {
-                match self.elsewhere(o, ask.lose_processes).await? {
+                match self.elsewhere(o, ask.lose_processes, false).await? {
                     Ok((to, other_pool)) => {
                         moving = true;
                         e.r#move = Some(pb::MoveOrbRequest {
@@ -239,11 +239,13 @@ impl Core {
     }
 
     /// Where `orb`, which runs, goes from its agent, and whether that is in the pool that its own
-    /// overflows into: with its programs if it can, as if it woke from the store.
+    /// overflows into: with its programs if it can, as if it woke from the store. `short_too`:
+    /// [`Only::short_too`], if no other can.
     pub(super) async fn elsewhere(
         &self,
         orb: &OrbRecord,
         lose_processes: bool,
+        short_too: bool,
     ) -> Result<std::result::Result<(AgentId, bool), String>> {
         let (at, source) = (name(&orb.location), self.orb_host(&orb.location, orb));
         let Some(its) = source.store else {
@@ -274,8 +276,14 @@ impl Core {
                     break;
                 }
                 let bytes = self.bytes_to_move(orb, keeps);
-                let room = self.room_to_fetch(orb, these, bytes, pool.clone(), guest, false);
-                match room.await? {
+                let ask = |short| {
+                    self.room_to_fetch(orb, these.clone(), bytes, pool.clone(), guest, short)
+                };
+                let mut room = ask(false).await?;
+                if room.is_err() && short_too {
+                    room = ask(true).await?;
+                }
+                match room {
                     Ok(at) => return Ok(Ok((AgentId::new(name(&at)), guest))),
                     Err(r) => why = r.message,
                 }
@@ -295,7 +303,6 @@ impl Core {
         let (Some(v), Some(store)) = (orb.location.stored(), &self.backups) else {
             return Ok(Some(Ok(String::new())));
         };
-        store.no_hurry(orb.id);
         let Ok(s) = store.stored(orb.id, v).await else {
             return Ok(None);
         };
@@ -352,6 +359,7 @@ mod tests {
             fetches: open,
             copy: false,
             fetched: false,
+            refused: false,
             named: false,
         };
         let (able, lossy, away) = (host(true, true), host(false, true), host(true, false));

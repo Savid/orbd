@@ -261,23 +261,44 @@ impl Core {
         Ok(())
     }
 
-    /// Which hosts have no room for two more of the largest orbs, or for one that they refused of
-    /// late, even if all copies there went: orbs at rest there are to be stored now.
+    /// Which hosts have no room for two more of the largest orbs that they get, or for one that they
+    /// refused of late, even if all copies there went: orbs at rest there are not to wait.
     async fn tick_room(&self, store: &Handle) -> Result<()> {
         let rest = self.db.call(|c| {
             let orbs = store::live_orbs_created(c)?.into_iter().map(|(o, ..)| o);
             let here = |o: &OrbRecord| matches!(o.location, Location::Fleet { .. }) && at_rest(o);
-            Ok(orbs.filter(here).map(|o| o.location).collect())
+            Ok(orbs.filter(here).map(|o| (o.location.clone(), o)).collect())
         });
-        let rest: HashSet<Location> = rest.await?;
-        let largest = self.offerings.values();
-        let largest = largest.map(|o| demand(&self.policy, &o.spec).disk_bytes);
-        let usual = largest.max().unwrap_or_default().saturating_mul(2);
+        let rest: HashMap<Location, OrbRecord> = rest.await?;
         let mut full = HashSet::new();
-        for at in rest {
-            let want = usual.max(store.lacked(&name(&at)));
-            if self.lacks(&at, None, want).await? > self.droppable(&at, None).await? {
-                full.insert(name(&at));
+        for (at, orb) in rest {
+            let host = self.orb_host(&at, &orb);
+            let Some(backend) = self.backend_of(&at) else {
+                continue;
+            };
+            // Nothing leaves one that does without the store.
+            let Some((_, limit)) = backend.disk(&at).filter(|_| host.store.is_some()) else {
+                continue;
+            };
+            let gets = |o: &&Offering| {
+                let runs = || backend.orb_host(&at, &o.spec.target)?.runs;
+                o.backend_id == *at.backend_id()
+                    && host.pool.as_ref() == Some(&o.pool)
+                    && runs() == Some(true)
+            };
+            let sizes = self.offerings.values().filter(gets);
+            let sizes = sizes.map(|o| demand(&self.policy, &o.spec).disk_bytes);
+            let largest = sizes.filter(|n| *n <= limit).max().unwrap_or(0);
+            let two = Some(largest.saturating_mul(2)).filter(|n| *n <= limit);
+            let refused = store.lacked(&name(&at), limit);
+            for (want, now) in [(two.unwrap_or(largest), false), (refused, true)] {
+                if want == 0 {
+                    continue;
+                }
+                let lacks = self.lacks(&at, None, want).await?;
+                if lacks > 0 && lacks > self.droppable(&at, None).await? {
+                    full.insert((name(&at), now));
+                }
             }
         }
         store.make_room(full);

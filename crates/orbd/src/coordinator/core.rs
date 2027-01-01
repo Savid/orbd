@@ -163,6 +163,8 @@ pub enum OperatorJob {
 
 pub struct Core {
     pub db: Db,
+    /// What is asked now is for an operator to see: no host is to make room for it.
+    pub(super) only_asks: bool,
     pub key: Arc<SecretKey>,
     pub epoch: u64,
     pub offerings: HashMap<OfferingId, Offering>,
@@ -289,6 +291,7 @@ impl Core {
         policy: Policy,
     ) -> Self {
         Self {
+            only_asks: false,
             waker: None,
             freeing: Default::default(),
             pulls: Default::default(),
@@ -1131,6 +1134,14 @@ impl Core {
             offering = Some(o2);
             planned = Some(Ok(p));
         }
+        // Its host had no room for it a moment ago, whatever it says now.
+        if head.action.starts()
+            && let Some(o) = orb.as_ref().filter(|o| o.location.stored().is_none())
+            && let Some(no) = self.refused_by(o.id, &o.location)
+            && self.home_refuses(head, o, no).await?.is_none()
+        {
+            return Ok(Step::Waiting);
+        }
         // The copy that an orb of the store starts from.
         let mut copy = None;
         if head.action.starts()
@@ -1179,14 +1190,21 @@ impl Core {
         {
             return Ok(Step::Waiting);
         }
-        if let (Err(r), Some(o)) = (&planned, &orb)
-            && head.action.starts()
-            && self.goes_by_the_store(head, o, r).await?
-        {
-            return Ok(Step::Waiting);
-        }
         let wakes =
             spawn && self.waker.is_some() && self.on_fleet(orb.as_ref(), offering.as_ref(), true);
+        let planned = match (planned, &orb) {
+            // The waker waits for its hosts itself.
+            (Err(r), Some(o))
+                if head.action.starts()
+                    && !(wakes && r.code == FailureCode::BackendUnavailable) =>
+            {
+                match self.home_refuses(head, o, r).await? {
+                    Some(r) => Err(r),
+                    None => return Ok(Step::Waiting),
+                }
+            }
+            (p, _) => p,
+        };
         let plan = match planned {
             Ok(p) => p,
             Err(r)
@@ -2230,7 +2248,8 @@ impl Core {
     /// some is made for the next try.
     fn note_lack(&self, at: &Location, short: &[(FailureCode, String)], need: Resources) {
         let disk = |(code, _): &(FailureCode, String)| *code == FailureCode::InsufficientDisk;
-        if let Some(b) = self.backups.as_ref().filter(|_| short.iter().any(disk)) {
+        let refused = !self.only_asks && short.iter().any(disk);
+        if let Some(b) = self.backups.as_ref().filter(|_| refused) {
             b.lacks_room(super::hosts::name(at), need.disk_bytes);
         }
     }
@@ -2776,14 +2795,12 @@ impl Core {
                 if ack {
                     self.ack(&cmd.location, key);
                 }
-                if matches!(cmd.action, Action::Spawn | Action::Resume)
-                    && (outcome.result.as_ref()).is_err_and(|f| f.code != FailureCode::Cancelled)
+                if let Err(no) = &outcome.result
+                    && matches!(cmd.action, Action::Spawn | Action::Resume)
                     && super::errand::at_rest(&orb)
-                    && let Some(b) = &self.backups
+                    && self.host_cannot_take(no, &cmd.location)
                 {
-                    // Its host would not start it. Others can once it is in the store; why it
-                    // cannot get there, `orbd status` says.
-                    b.want(&orb);
+                    self.host_refused(&orb, &cmd.location, no.clone()).await?;
                 }
                 self.evaluate(&ep, &aid).await;
                 return Ok(());

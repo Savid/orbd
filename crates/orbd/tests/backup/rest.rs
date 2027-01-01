@@ -173,6 +173,181 @@ fn start_from_a_full_host(restarts: bool) {
     assert_eq!(fulls.filter(|n| n.ends_with("-full")).count(), 1);
 }
 
+/// The coordinator has only just started, and the orb's own host is back later than the job or than
+/// the other one: the job waits for it.
+#[test]
+fn a_start_before_its_host_is_back() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A, B]);
+    c.kill_agent(A);
+    c.kill_coordinator();
+    c.start_coordinator("");
+    c.wait_connected(1);
+    store_open(&c);
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    std::thread::sleep(Duration::from_secs(2));
+    c.start_agent(A, "");
+    let j = job.join().unwrap();
+    assert_ok(&j, "spawn at home");
+    assert!(said(&j).contains("waits for agent-a"), "{}", said(&j));
+    assert_eq!(info(&c)["agent_id"], A);
+}
+
+/// Its host restarts, as for an update: a start waits for it. One that stays away is not waited for
+/// for ever, and the refusal says what to do.
+#[test]
+fn a_start_while_its_host_restarts() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A, B]);
+    c.kill_agent(A);
+    c.wait_connected(1);
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    std::thread::sleep(Duration::from_secs(2));
+    c.start_agent(A, "");
+    assert_ok(&job.join().unwrap(), "spawn at home");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+
+    restart(&mut c, "waits=return(20)", 2);
+    store_open(&c);
+    c.kill_agent(A);
+    c.wait_connected(1);
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    refused(&j, "the orb's host agent-a is unavailable");
+    refused(
+        &j,
+        "the orb is not stored yet: send the message again once the host is back",
+    );
+}
+
+/// amp-1 and amp-2 asleep on A, which then has no room for them, and amp-2 is being stored, as the
+/// store comes to nothing: it takes an hour, or refuses.
+fn behind_another(store: &Store, refuses: bool) -> Cluster {
+    let mut c = resting(store, &[A, B]);
+    assert_ok(&c.admin(&["agent", "close", B]), "close");
+    assert_ok(&c.dispatch("spawn", "amp-2", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-2", &[]), "pause");
+    make_disk(&payload_file(&state_dir(&c, A), c.orb_id("amp-2")), 2);
+    // Only amp-2 is due.
+    c.kill_agent(A);
+    c.kill_coordinator();
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    let sql = "UPDATE orbs SET observation_json = json_set(observation_json,
+               '$.observed_at_unix_ms', 1000) WHERE amp_orb_id = 'amp-2'";
+    assert_eq!(db.execute(sql, []).unwrap(), 1);
+    drop(db);
+    let opened = |c: &Cluster| c_log(c).matches("backup store open").count();
+    let before = opened(&c);
+    c.start_coordinator("");
+    wait_until(LONG, "the store open", || opened(&c) > before);
+    store.fake.as_ref().unwrap().with(|s| match refuses {
+        true => s.fail_data = true,
+        false => s.slow_put = Duration::from_secs(3600),
+    });
+    c.start_agent(A, "");
+    c.wait_connected(2);
+    backing_up(&c);
+    let its = format!("{BEGINS} orb={}", c.orb_id("amp-2"));
+    assert!(c_log(&c).contains(&its), "{}", c_log(&c));
+    c
+}
+
+/// As full as [`fill`] makes it.
+fn fill_besides(c: &Cluster) {
+    assert_ok(&c.admin(&["agent", "close", B]), "close");
+    let full = (3..20).any(|n| c.dispatch("spawn", &format!("amp-{n}"), &[]).code != 0);
+    assert!(full, "agent-a takes any number of orbs");
+    assert_ok(&c.admin(&["agent", "open", B]), "open");
+}
+
+/// A backup that nobody waits for makes way for one that a start waits for, however long it takes.
+#[test]
+fn a_start_does_not_wait_for_the_backup_of_another_orb() {
+    let store = Store::new("");
+    let c = behind_another(&store, false);
+    fill_besides(&c);
+    let job = c.dispatch_bg("spawn", "amp-1", &[]);
+    wait_until(LONG, "the other to make way", || {
+        c_log(&c).contains("a backup makes way")
+    });
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.slow_put = Duration::ZERO);
+    let j = job.join().unwrap();
+    assert_ok(&j, "spawn elsewhere");
+    assert_eq!(info(&c)["agent_id"], B);
+    // And the other one has its turn.
+    wait_until(LONG * 4, "the other's backup", || {
+        info_of(&c, "amp-2")["backup_current"] == true
+    });
+}
+
+/// The store takes nothing: the refusal says so.
+#[test]
+fn a_start_behind_another_orb_and_a_store_that_fails() {
+    let store = Store::new("");
+    let c = behind_another(&store, true);
+    fill_besides(&c);
+    let began = Instant::now();
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    refused(&j, "lacks capacity to run it");
+    refused(&j, "could wake the orb once it is in the store");
+    assert!(began.elapsed() < LONG, "{:?}", began.elapsed());
+}
+
+/// The job ends before its orb is stored. That goes on, and the next message finds it there.
+#[test]
+fn a_backup_outlives_the_start_that_waited_for_it() {
+    let store = Store::new("");
+    let c = resting(&store, &[A, B]);
+    fill(&c, &[B]);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.slow_put = Duration::from_secs(600));
+    let j = c.dispatch("spawn", "amp-1", &SOON);
+    refused(&j, "send the message again in a few minutes");
+    refused(&j, "It is still being stored, also without this job");
+    s.with(|s| s.slow_put = Duration::ZERO);
+    wait_backup(&c);
+    assert_eq!(c_log(&c).matches(BEGINS).count(), 1, "the same backup");
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "the next message");
+    assert_eq!(info(&c)["agent_id"], B);
+}
+
+/// A failure says nothing of a later sleep.
+#[test]
+fn an_old_failure_is_over_with_the_next_sleep() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A]);
+    longer(&mut c, 180, 1);
+    // So old that its held sleep is to be written out, which never works here.
+    created(&mut c, 49, "agent::hold::left=return(600)");
+    let failing = |c: &Cluster| status(c)["backups"]["failing"].as_u64().unwrap();
+    wait_until(LONG, "the failure", || failing(&c) == 1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert_eq!(failing(&c), 0);
+    assert_eq!(status(&c)["backups"]["resting"], 1);
+    assert_ok(&c.admin(&["status", "--check"]), "status --check");
+}
+
+/// A drain that was given up hurries nothing that falls asleep later.
+#[test]
+fn a_drain_that_was_cancelled_is_over() {
+    let store = Store::new("");
+    let c = resting(&store, &[A, B]);
+    let s = store.fake.as_ref().unwrap();
+    s.with(|s| s.slow_put = Duration::from_secs(600));
+    let mut drains = drain(&c);
+    backing_up(&c);
+    drains.kill().unwrap();
+    drop(done(drains));
+    assert_ok(&c.admin(&["agent", "open", A]), "open");
+    s.with(|s| s.slow_put = Duration::ZERO);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    std::thread::sleep(A_WHILE * 2);
+    assert_eq!(status(&c)["backups"]["resting"], 1);
+    assert_ne!(info(&c)["backup_current"], true);
+}
+
 /// Its host gets room while it waits: it starts there.
 #[test]
 fn a_start_from_a_host_that_gets_room() {
@@ -221,13 +396,42 @@ fn an_orb_that_its_agent_refuses_does_not_wait() {
     c.start_agent(A, "agent::admit=return");
     c.wait_connected(2);
     refused(&c.dispatch("spawn", "amp-1", &[]), "capacity exceeded");
-    wait_backup(&c);
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "the next message");
+    let woke = "the orb woke from memory, with its programs";
+    assert!(said(&j).contains(woke), "{}", said(&j));
+    assert_eq!(info(&c)["agent_id"], B);
 }
 
-/// A new orb needs the room that it takes: it is stored, and goes.
+/// No other could take it: nothing is stored for it.
+#[test]
+fn an_orb_that_its_agent_refuses_and_nobody_takes() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A]);
+    c.kill_agent(A);
+    c.start_agent(A, "agent::admit=1*return");
+    c.wait_connected(1);
+    refused(&c.dispatch("spawn", "amp-1", &[]), "capacity exceeded");
+    std::thread::sleep(A_WHILE);
+    assert!(!c_log(&c).contains(BEGINS));
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "it has room again");
+}
+
+/// A new orb needs the room that it takes: it is stored, and goes, also if its sleep is held in RAM.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_full_disk_does_not_wait() {
+    std::thread::scope(|s| {
+        s.spawn(|| full_disk(""));
+        s.spawn(|| full_disk(HELD));
+    });
+}
+
+/// It says once that it is held, for another ten minutes: an order to write it asks that first.
+const HELD: &str = "agent::hold::left=1*return(600)";
+
+#[cfg(target_os = "linux")]
+fn full_disk(failpoints: &str) {
     let store = Store::new("");
     let mut c = Cluster::new(&[A], 4);
     c.agent_env
@@ -239,13 +443,67 @@ fn a_full_disk_does_not_wait() {
     large.args(["-l", "6500MiB"]).arg(other_file(&c, A));
     assert!(large.status().unwrap().success());
     c.kill_agent(A);
-    c.start_agent(A, "");
+    c.start_agent(A, failpoints);
     restart(&mut c, AGAIN, 1);
     wait_until(LONG, "a new orb", || {
         c.dispatch("spawn", "amp-2", &[]).code == 0
     });
     assert!(!has_orb(&c, A, c.orb_id("amp-1")));
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "from the store");
+}
+
+/// A host that is small, or for which another pool's orbs are too large, is not full for that.
+#[test]
+fn a_small_host_is_not_full() {
+    let rests = |disk: &str, types: Option<String>| {
+        let store = Store::new("");
+        let mut c = Cluster::new(&[A], 4);
+        c.agent_env
+            .push(("ORBD_CAPACITY_DISK_GIB".into(), disk.into()));
+        if let Some(t) = types {
+            let path = c.root().join("coordinator.yaml");
+            let yaml = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, yaml + &t).unwrap();
+        }
+        let mut c = asleep_in(c, &store, &[A], 2, HOUR);
+        store_open(&c);
+        longer(&mut c, 180, 1);
+        std::thread::sleep(A_WHILE * 2);
+        assert_eq!(status(&c)["backups"]["resting"], 1);
+        assert!(!c_log(&c).contains(BEGINS));
+    };
+    std::thread::scope(|s| {
+        // Each orb counts for 3 GiB, and these for 6.
+        s.spawn(|| rests("5", None));
+        s.spawn(|| rests("12", Some(fake_type("large", 2, 5120, "    pool: spot\n"))));
+    });
+}
+
+/// The hosts are about to be put to sleep: two minutes are enough, also if the sleep is held in RAM.
+#[test]
+fn what_sleeps_before_its_host_does_not_wait() {
+    std::thread::scope(|s| {
+        for failpoints in ["", HELD] {
+            s.spawn(move || {
+                let store = Store::new("");
+                let mut c = resting(&store, &[A]);
+                c.kill_coordinator();
+                let path = c.root().join("coordinator.yaml");
+                let yaml = std::fs::read_to_string(&path).unwrap();
+                let wake = "wake:\n  command: [\"true\"]\n  sleep_command: [\"true\"]\n  \
+                            sleep_after_idle_secs: 7200\n";
+                std::fs::write(&path, yaml + wake).unwrap();
+                c.start_coordinator("");
+                c.wait_connected(1);
+                std::thread::sleep(A_WHILE);
+                assert_eq!(status(&c)["backups"]["resting"], 1);
+                c.kill_agent(A);
+                c.start_agent(A, failpoints);
+                longer(&mut c, 180, 1);
+                wait_backup(&c);
+            });
+        }
+    });
 }
 
 /// The store lost some of an orb that it had: that is stored again after two minutes.
@@ -315,16 +573,14 @@ fn a_held_sleep_is_written_after_two_days() {
     let store = Store::new("");
     let mut c = resting(&store, &[A]);
     longer(&mut c, 180, 1);
-    // It says once that it is held, for another ten minutes: an order to write it asks that first.
-    let held = "agent::hold::left=1*return(600)";
-    created(&mut c, 25, held);
+    created(&mut c, 25, HELD);
     wait_until(LONG, "that it is held", || {
         let why = info(&c)["no_backup"].to_string();
         why.contains("it sleeps in RAM")
     });
     std::thread::sleep(A_WHILE * 2);
     assert_ne!(info(&c)["backup_current"], true);
-    created(&mut c, 24, held);
+    created(&mut c, 24, HELD);
     wait_backup(&c);
 }
 

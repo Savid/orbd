@@ -375,8 +375,10 @@ impl Core {
         let used = used.and_then(|b| b.orb_disk(&orb.location));
         let used = used.and_then(|d| d.get(&orb.id).copied());
         let memory = orb.spec.template.resources.memory_bytes;
-        let bytes = used.unwrap_or_default().allocated_bytes;
-        bytes.saturating_add(if with_memory { memory } else { 0 })
+        let used = used.unwrap_or_default();
+        // Memory that is saved there is part of what it takes.
+        let disk = used.allocated_bytes.saturating_sub(used.checkpoint_bytes);
+        disk.saturating_add(if with_memory { memory } else { 0 })
     }
 
     /// Whether `orb` may go to `to` at all.

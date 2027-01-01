@@ -33,7 +33,7 @@
 //!   restore`, and `orbd orb locate` without `--force`, change nothing before the store says where
 //!   the orb will be. If nothing comes of it, the next one says where it still is.
 //! * A few backups at a time in the fleet, one on each agent: there, the orb that has waited
-//!   longest first.
+//!   longest first. One that something waits for goes before them all.
 //! * An orb is stored once it has been at rest for a while (`backup.after_secs`): most are woken
 //!   before, and each backup reads the whole disk. What needs it in the store does not wait for
 //!   that ([`Early`]), nor does an orb whose last whole backup is old ([`Pace`]).
@@ -381,6 +381,8 @@ struct Task {
 }
 
 struct Backoff {
+    /// The orb's last command by then: a failure says nothing of a later sleep.
+    generation: u64,
     until: Instant,
     wait: Duration,
     why: String,
@@ -388,58 +390,82 @@ struct Backoff {
     session: Option<Uuid>,
 }
 
-/// Who does not wait for `backup.after_secs`. Nothing of this is kept: who needs it says so again.
+/// Who does not wait for `backup.after_secs`, and since when (ms). Nothing of this is kept: who
+/// needs it says so again.
 #[derive(Clone, Default)]
 struct Early {
-    /// Orbs that are stored before any other, as soon as they are at rest.
-    hurried: HashSet<OrbId>,
-    /// The same, as they are after this command: a start waits for it.
-    wanted: HashMap<OrbId, u64>,
-    /// Agents whose disks are to get room. What is in the store can go from there.
-    full: HashSet<String>,
+    /// Orbs that something waits for, as they are after this command. Over with their next one.
+    urgent: HashMap<OrbId, (u64, u64)>,
+    /// Agents whose disks are to get room, as what is in the store can go from there: soon, or
+    /// (true) now, as an orb was refused for want of it.
+    full: HashMap<(String, bool), u64>,
     /// No orb runs, and the hosts are about to be put to sleep.
-    idle: bool,
+    idle: Option<u64>,
 }
 
 impl Early {
-    fn hurries(&self, orb: &OrbRecord) -> bool {
-        self.hurried.contains(&orb.id)
-            || self.wanted.get(&orb.id) == Some(&orb.last_issued_generation)
+    /// It is stored before any other.
+    fn is_urgent(&self, orb: &OrbRecord) -> bool {
+        let at = self.urgent.get(&orb.id);
+        at.is_some_and(|(generation, _)| *generation == orb.last_issued_generation)
     }
 
-    /// [`Self::hurries`], whatever it did since.
-    fn awaited(&self, orb: OrbId) -> bool {
-        self.hurried.contains(&orb) || self.wanted.contains_key(&orb)
+    /// A sleep held in RAM is written to disk for it.
+    fn flushes(&self, orb: &OrbRecord) -> bool {
+        let full = |now| self.full.contains_key(&(host(&orb.location), now));
+        self.is_urgent(orb) || self.idle.is_some() || full(false) || full(true)
     }
 
-    /// How long `orb` is to be at rest before it is stored, of `after`.
-    fn rest(&self, orb: &OrbRecord, after: Duration) -> Duration {
-        let soon = after.min(SOON);
-        if self.hurries(orb) {
-            return Duration::ZERO;
-        }
-        match (&orb.location, orb.observation.state.last_known()) {
-            // The store has lost some of it, and only a host's copy is whole.
-            (Location::Stored { .. }, _) => soon,
-            (at, _) if self.full.contains(&host(at)) => Duration::ZERO,
-            // Orbs on agents sleep. One that stopped has lost its memory: something went wrong
-            // there, which is when its disk is worth most in the store.
-            (_, StableOrbState::DiskOnlyStopped { .. }) => soon,
-            _ if self.idle => soon,
-            _ => after,
-        }
-    }
-
-    /// When `orb` is to be stored, if it stays at rest. `saved_ms`: see [`saved_ms`].
-    fn due_ms(&self, orb: &OrbRecord, pace: Pace, saved_ms: u64) -> u64 {
+    /// When `orb` is to be stored, if it stays at rest: by what says so first, and not before it
+    /// did.
+    fn due_ms(&self, orb: &OrbRecord, pace: Pace, saved: Saved) -> u64 {
         let ms = |d: Duration| d.as_millis() as u64;
         let at = orb.observation.observed_at_unix_ms;
-        let usual = at.saturating_add(ms(self.rest(orb, pace.after)));
-        let old = pace.every.map(|every| {
-            let soon = at.saturating_add(ms(pace.after.min(SOON)));
-            soon.max(saved_ms.saturating_add(ms(every)))
-        });
-        old.map_or(usual, |old| old.min(usual))
+        let soon = at.saturating_add(ms(pace.after.min(SOON)));
+        let urgent = self.urgent.get(&orb.id).filter(|_| self.is_urgent(orb));
+        let stored = orb.location.stored().is_some();
+        let full = |now| {
+            let since = self.full.get(&(host(&orb.location), now)).copied();
+            since.filter(|_| !stored)
+        };
+        // Orbs on agents sleep. One that stopped has lost its memory: something went wrong there,
+        // which is when its disk is worth most in the store.
+        let state = orb.observation.state.last_known();
+        let stopped = matches!(state, StableOrbState::DiskOnlyStopped { .. });
+        let reasons = [
+            urgent.map(|(_, since)| at.max(*since)),
+            full(true).map(|since| at.max(since)),
+            full(false).map(|since| soon.max(since)),
+            self.idle.map(|since| soon.max(since)),
+            stopped.then_some(soon),
+            // The store has lost some of it, and only a host's copy is whole.
+            stored.then_some(soon.max(saved.damaged_ms)),
+            (pace.every).map(|every| soon.max(saved.at_ms.saturating_add(ms(every)))),
+        ];
+        let usual = at.saturating_add(ms(pace.after));
+        reasons.into_iter().flatten().fold(usual, u64::min)
+    }
+}
+
+/// What the store has of an orb.
+#[derive(Clone, Copy)]
+struct Saved {
+    /// As of when it has all of it, by the last whole backup. An orb that has none, or a damaged
+    /// one, counts from its creation.
+    at_ms: u64,
+    /// When that was found damaged, if it was.
+    damaged_ms: u64,
+}
+
+impl Saved {
+    fn new(last: Option<&Row>, created_ms: u64) -> Self {
+        let damaged_ms = last.and_then(|r| r.damaged_ms);
+        Self {
+            at_ms: last
+                .filter(|_| damaged_ms.is_none())
+                .map_or(created_ms, |r| r.rest_ms),
+            damaged_ms: damaged_ms.unwrap_or_default(),
+        }
     }
 }
 
@@ -456,17 +482,10 @@ struct Pace {
 impl Pace {
     /// Whether not even a sleep held in RAM is waited for any more: an orb may always wake before
     /// that is on disk.
-    fn too_old(self, saved_ms: u64, now_ms: u64) -> bool {
-        let age = Duration::from_millis(now_ms.saturating_sub(saved_ms));
+    fn too_old(self, saved: Saved, now_ms: u64) -> bool {
+        let age = Duration::from_millis(now_ms.saturating_sub(saved.at_ms));
         self.every.is_some_and(|every| age / 2 >= every)
     }
-}
-
-/// As of when the store has all of an orb that was created at `created_ms`, by its last whole
-/// backup. An orb that has none, or a damaged one, counts from its creation.
-fn saved_ms(last: Option<&Row>, created_ms: u64) -> u64 {
-    let whole = last.filter(|r| r.damaged_ms.is_none());
-    whole.map_or(created_ms, |r| r.rest_ms)
 }
 
 #[derive(Default)]
@@ -516,13 +535,19 @@ struct Now {
     copies_stay: (usize, String),
     early: Early,
     /// How much room orbs were refused for on an agent's disk, and when.
-    lacked: HashMap<String, (u64, Instant)>,
+    lacked: HashMap<String, HashMap<u64, Instant>>,
     /// What agents may read for each trip under way.
     trips: HashMap<FetchId, Arc<HashSet<String>>>,
     snapshots: snapshots::Snapshots,
 }
 
 impl Now {
+    /// The last failure to store `orb` as it is.
+    fn failure(&self, orb: &OrbRecord) -> Option<&Backoff> {
+        let f = self.failed.get(&orb.id);
+        f.filter(|f| f.generation == orb.last_issued_generation)
+    }
+
     /// Why the store cannot be used now, if so.
     fn unusable(&self) -> Option<String> {
         let unopened = || (!self.open).then(|| "the store has not been opened yet".to_owned());
@@ -1881,7 +1906,7 @@ impl Backups {
                 let now = self.now();
                 let mut all = now.restores.values();
                 let busy = all.any(|(_, got)| got.elapsed() < crate::wait(FETCHING))
-                    && !orb.is_some_and(|o| now.early.hurries(o));
+                    && !orb.is_some_and(|o| now.early.is_urgent(o));
                 if !busy || Instant::now() >= until {
                     return;
                 }
@@ -1890,22 +1915,23 @@ impl Backups {
         }
     }
 
-    fn failed(&self, orb: OrbId, why: &str, session: Option<Uuid>) {
+    fn failed(&self, orb: &OrbRecord, why: &str, session: Option<Uuid>) {
         let mut now = self.now();
-        let last = now.failed.get(&orb).filter(|b| !b.why.is_empty());
+        let last = now.failure(orb).filter(|b| !b.why.is_empty());
         let wait = match (why.is_empty(), last) {
-            (true, _) if now.early.awaited(orb) => AWAITED,
+            (true, _) if now.early.is_urgent(orb) => AWAITED,
             (true, _) => self.pace.after.min(SOON),
             (_, None) => RETRY,
             (_, Some(b)) => (b.wait * 2).min(RETRY_MAX),
         };
         let b = Backoff {
+            generation: orb.last_issued_generation,
             until: Instant::now() + wait,
             wait,
             why: why.to_owned(),
             session,
         };
-        now.failed.insert(orb, b);
+        now.failed.insert(orb.id, b);
     }
 
     /// Of `agent`, if `id` is its task.
@@ -2330,7 +2356,7 @@ impl Inner {
         }
         if let Some(why) = why {
             tracing::info!(orb = %t.orb.id, agent = %t.agent, reason = why, "backup ended without a result");
-            b.failed(t.orb.id, why, self.session_of(&t.agent));
+            b.failed(&t.orb, why, self.session_of(&t.agent));
         }
         let id = t.id.clone();
         self.db.call(move |c| drop_task(c, &id)).await
@@ -2383,7 +2409,7 @@ impl Inner {
         let Ok(orb) = (&definition).try_into() else {
             return;
         };
-        let hurry = t.too_old || b.now().early.hurries(&t.orb);
+        let hurry = t.too_old || b.now().early.flushes(&t.orb);
         let order = pb::BackupOrder {
             hurry,
             task_id: t.id.clone(),
@@ -2420,8 +2446,11 @@ impl Inner {
     /// Starts backups while there is room for more: on each agent of the orb that has been at
     /// rest longest since its last one.
     async fn next_backups(&self, b: &Backups) -> Result<()> {
-        if b.now().tasks.len() >= AT_ONCE {
-            return Ok(());
+        {
+            let now = b.now();
+            if now.tasks.len() >= AT_ONCE && now.early.urgent.is_empty() {
+                return Ok(());
+            }
         }
         let (now_ms, pace) = (unix_ms_now(), b.pace);
         let early = b.now().early.clone();
@@ -2437,11 +2466,11 @@ impl Inner {
                         continue;
                     }
                     unstored.insert(orb.id, orb.last_issued_generation);
-                    let saved_ms = saved_ms(last, created_ms);
-                    if early.due_ms(&orb, pace, saved_ms) > now_ms {
+                    let saved = Saved::new(last, created_ms);
+                    if early.due_ms(&orb, pace, saved) > now_ms {
                         continue;
                     }
-                    let too_old = pace.too_old(saved_ms, now_ms);
+                    let too_old = pace.too_old(saved, now_ms);
                     if let Some(orb) = resting(c, orb.id)? {
                         for location in sources(c, &orb, last)? {
                             let orb = OrbRecord {
@@ -2458,16 +2487,20 @@ impl Inner {
         {
             let (st, mut now) = (self.lock(), b.now());
             now.held.retain(|_, (_, until, _)| *until > Instant::now());
-            let wanted = &mut now.early.wanted;
-            wanted.retain(|id, generation| unstored.get(id) == Some(generation));
+            // One may have been used since that was read.
+            let is =
+                |id: &OrbId, generation: u64| unstored.get(id).is_some_and(|g| *g <= generation);
+            (now.early.urgent).retain(|id, (generation, _)| is(id, *generation));
+            now.failed.retain(|id, f| is(id, f.generation));
             let waits = |o: &OrbRecord| {
-                let f = now.failed.get(&o.id).filter(|f| f.until > Instant::now());
+                let f = now.failure(o).filter(|f| f.until > Instant::now());
                 let agent = st.agents.get(&AgentId::new(host(&o.location)));
                 let session = agent.and_then(|s| s.session.as_ref()).map(|s| s.id);
                 let held = now.held.get(&o.id).is_some_and(|(generation, _, by)| {
                     *generation == o.last_issued_generation && *by == session
                 });
-                held || f.is_some_and(|f| f.why.is_empty() || f.session == session)
+                held && !first.flushes(o)
+                    || f.is_some_and(|f| f.why.is_empty() || f.session == session)
             };
             due.retain(|(o, _)| obstacle(&st, o).is_none() && !waits(o));
         }
@@ -2476,26 +2509,33 @@ impl Inner {
             let now = b.now();
             due.sort_by_key(|(o, too_old)| {
                 let since = o.observation.observed_at_unix_ms;
-                let later = since < now.opened_ms || now.failed.contains_key(&o.id);
-                (!(*too_old || first.hurries(o)), later, since)
+                let later = since < now.opened_ms || now.failure(o).is_some();
+                (!first.is_urgent(o), !too_old, later, since)
             });
         }
         for (orb, too_old) in due {
             let Location::Fleet { agent_id, .. } = orb.location.clone() else {
                 continue; // never: see `obstacle`
             };
-            let (busy, all) = {
+            // Something waits for it: a routine one on its agent makes way, and keeps what it has
+            // sent.
+            let urgent = first.is_urgent(&orb);
+            let (busy, all, stop) = {
                 let now = b.now();
                 let mut tasks = now.tasks.iter();
-                let busy = tasks.any(|t| t.agent == agent_id || t.orb.id == orb.id);
-                (busy, now.tasks.len() >= AT_ONCE)
+                let t = tasks.find(|t| t.agent == agent_id || t.orb.id == orb.id);
+                let way = |t: &&Task| urgent && t.orb.id != orb.id && !now.early.is_urgent(&t.orb);
+                let all = now.tasks.len() >= AT_ONCE && !urgent;
+                (t.is_some(), all, t.filter(way).cloned())
             };
-            if all {
-                break;
+            if all || busy && stop.is_none() {
+                continue;
             }
-            if !busy {
-                self.start_backup(b, orb, agent_id, too_old).await?;
+            if let Some(t) = stop {
+                tracing::info!(orb = %t.orb.id, waits = %orb.id, "a backup makes way for one that something waits for");
+                self.end_task(b, &t, Some("")).await?;
             }
+            self.start_backup(b, orb, agent_id, too_old).await?;
         }
         Ok(())
     }
@@ -2949,7 +2989,7 @@ impl Inner {
                 let held = (t.orb.last_issued_generation, until, self.session_of(agent));
                 {
                     let mut now = b.now();
-                    if !now.early.hurries(&t.orb) {
+                    if !now.early.flushes(&t.orb) {
                         now.held.insert(t.orb.id, held);
                     }
                 }
@@ -2989,10 +3029,10 @@ impl Inner {
                 n.current += 1;
                 continue;
             }
-            let saved_ms = saved_ms(rows.get(&o.id), *created_ms);
-            let due_ms = now.early.due_ms(o, b.pace, saved_ms);
+            let saved = Saved::new(rows.get(&o.id), *created_ms);
+            let due_ms = now.early.due_ms(o, b.pace, saved);
             let task = now.tasks.iter().find(|t| t.orb.id == o.id);
-            let failed = now.failed.get(&o.id).filter(|f| !f.why.is_empty());
+            let failed = now.failure(o).filter(|f| !f.why.is_empty());
             let trouble = task.and_then(|t| t.trouble.as_ref());
             let (count, why) = if !store::has_disk(o) {
                 continue;
@@ -3034,7 +3074,7 @@ impl Inner {
                     }
                     (_, Some(f)) => (&mut n.failing, format!("the last try failed: {}", f.why)),
                     _ if task.is_some() => (&mut n.waiting, "waiting: it is under way".into()),
-                    _ if now.held.contains_key(&o.id) => {
+                    _ if now.held.contains_key(&o.id) && !now.early.flushes(o) => {
                         let w = "waiting: it sleeps in RAM, and is stored once it is on disk";
                         (&mut n.waiting, w.into())
                     }
@@ -3088,31 +3128,9 @@ impl Handle {
     pub fn problem(&self) -> Option<String> {
         self.get()?.now().unusable()
     }
-    /// `orb`, at rest on its agent, is to be stored now, or once the store is open. Why it cannot
-    /// be, if so.
+    /// `orb`, at rest on its agent, is to be stored as it is now, or once the store is open. Why it
+    /// cannot be, if so. Over with its next command.
     pub fn hurry(&self, orb: &OrbRecord) -> Option<String> {
-        self.early(orb, |e| e.hurried.insert(orb.id))
-    }
-    /// The same for `orb` as it is, so that a start of it can go to another host. Over with its
-    /// next command. A store that takes nothing for a while is a reason too: a start does not wait
-    /// for that.
-    pub fn want(&self, orb: &OrbRecord) -> Option<String> {
-        let generation = orb.last_issued_generation;
-        let why = self.early(orb, |e| {
-            e.wanted.insert(orb.id, generation) != Some(generation)
-        });
-        why.or_else(|| {
-            let b = self.get()?;
-            let now = b.now();
-            let (why, since) = (now.tasks.iter())
-                .find(|t| t.orb.id == orb.id)?
-                .trouble
-                .as_ref()?;
-            (since.elapsed() >= crate::wait(TROUBLE)).then(|| why.clone())
-        })
-    }
-    /// `add` says whether that is new.
-    fn early(&self, orb: &OrbRecord, add: impl FnOnce(&mut Early) -> bool) -> Option<String> {
         let b = self.get()?;
         if let Some(why) = obstacle(&self.0.lock(), orb) {
             return Some(why);
@@ -3121,46 +3139,86 @@ impl Handle {
         if let Some(why) = &now.problem {
             return Some(why.clone());
         }
-        if add(&mut now.early) {
+        if !now.early.is_urgent(orb) {
+            let at = (orb.last_issued_generation, unix_ms_now());
+            now.early.urgent.insert(orb.id, at);
             // Tried anew.
             now.failed.remove(&orb.id);
             now.held.remove(&orb.id);
         }
-        let f = now.failed.get(&orb.id).filter(|f| !f.why.is_empty());
+        let f = now.failure(orb).filter(|f| !f.why.is_empty());
         f.map(|f| f.why.clone())
+    }
+    /// The same for a start that waits for it: how far that is, or why it is not to wait. That is
+    /// also that the store takes nothing for a while, of this orb or of another that is stored
+    /// before it.
+    pub fn want(&self, orb: &OrbRecord) -> Result<&'static str, String> {
+        if let Some(why) = self.hurry(orb) {
+            return Err(why);
+        }
+        let Some(b) = self.get() else {
+            return Err("there is no store".into());
+        };
+        let (now, at) = (b.now(), host(&orb.location));
+        let own = now.tasks.iter().find(|t| t.orb.id == orb.id);
+        // A routine one makes way.
+        let mut first = (now.tasks.iter()).filter(|t| t.agent.as_str() == at);
+        let first = first.find(|t| now.early.is_urgent(&t.orb));
+        let trouble = own.or(first).and_then(|t| t.trouble.as_ref());
+        match trouble.filter(|(_, since)| since.elapsed() >= crate::wait(TROUBLE)) {
+            Some((why, _)) => Err(format!("the store takes nothing now: {why}")),
+            None if own.is_some() => Ok("it is being stored"),
+            None if first.is_some() => Ok("another orb there is stored first"),
+            None => Ok("its turn comes next"),
+        }
+    }
+    /// Whether it is stored as it is now as soon as can be.
+    pub fn hurries(&self, orb: &OrbRecord) -> bool {
+        self.get().is_some_and(|b| b.now().early.is_urgent(orb))
     }
     pub fn no_hurry(&self, orb: OrbId) {
         if let Some(b) = self.get() {
-            b.now().early.hurried.remove(&orb);
+            b.now().early.urgent.remove(&orb);
         }
     }
     /// An orb that needs `bytes` on the disk of `agent` was refused for want of them.
     pub fn lacks_room(&self, agent: String, bytes: u64) {
         if let Some(b) = self.get() {
-            b.now().lacked.insert(agent, (bytes, Instant::now()));
+            let mut now = b.now();
+            let of = now.lacked.entry(agent).or_default();
+            of.insert(bytes, Instant::now());
         }
     }
-    /// How much that was of late.
-    pub fn lacked(&self, agent: &str) -> u64 {
+    /// The most that was of late, of what its disk could hold at all.
+    pub fn lacked(&self, agent: &str, limit: u64) -> u64 {
         let Some(b) = self.get() else { return 0 };
         let mut now = b.now();
-        now.lacked.retain(|_, (_, at)| at.elapsed() < ROOM);
-        now.lacked.get(agent).map_or(0, |(bytes, _)| *bytes)
+        now.lacked.retain(|_, of| {
+            of.retain(|_, at| at.elapsed() < ROOM);
+            !of.is_empty()
+        });
+        let of = now.lacked.get(agent);
+        let all = of.into_iter().flat_map(|of| of.keys().copied());
+        all.filter(|n| *n <= limit).max().unwrap_or(0)
     }
-    /// The disks of these agents are to get room: what is at rest there is stored at once, and can
-    /// go then.
-    pub fn make_room(&self, agents: HashSet<String>) {
+    /// The disks of these agents are to get room: what is at rest there is stored soon, or at once
+    /// (true), and can go then.
+    pub fn make_room(&self, agents: HashSet<(String, bool)>) {
         let Some(b) = self.get() else { return };
-        let mut now = b.now();
-        for agent in agents.difference(&now.early.full) {
-            tracing::info!(%agent, "its disk is nearly full: orbs at rest there are stored at once, so that they can go");
+        let full = &mut b.now().early.full;
+        full.retain(|a, _| agents.contains(a));
+        for agent in agents {
+            full.entry(agent).or_insert_with_key(|(agent, now)| {
+                tracing::info!(%agent, refused = now, "its disk is nearly full: orbs at rest there are stored early, so that they can go");
+                unix_ms_now()
+            });
         }
-        now.early.full = agents;
     }
     /// Whether the hosts are about to be put to sleep.
     pub fn idle(&self, idle: bool) {
         if let Some(b) = self.get() {
-            b.now().early.idle = idle;
+            let since = &mut b.now().early.idle;
+            *since = idle.then(|| since.unwrap_or_else(unix_ms_now));
         }
     }
     /// See [`Backups::stored`].
@@ -3406,74 +3464,93 @@ mod tests {
         };
         orb.observation.observed_at_unix_ms = now - 60_000;
         let day = Some(Duration::from_secs(24 * 3600));
-        let left = |e: &Early, orb: &OrbRecord, after| {
-            let due = e.due_ms(orb, Pace { after, every: day }, now);
-            (due > now).then(|| Duration::from_millis(due - now))
+        let saved = |at_ms| Saved {
+            at_ms,
+            damaged_ms: 0,
         };
-        let secs = |n| Some(Duration::from_secs(n));
+        // In how many seconds it is due.
+        let due = |e: &Early, orb: &OrbRecord, after| {
+            let due = e.due_ms(orb, Pace { after, every: day }, saved(now));
+            (due as i64 - now as i64) / 1000
+        };
         let usual = Early::default();
-        assert_eq!(left(&usual, &orb, hour), secs(3540));
-        assert_eq!(left(&usual, &orb, Duration::ZERO), None);
-        assert_eq!(left(&usual, &orb, Duration::from_secs(60)), None);
+        assert_eq!(due(&usual, &orb, hour), 3540);
+        assert_eq!(due(&usual, &orb, Duration::ZERO), -60);
 
         // Its last whole backup shows it as it was so many minutes ago.
         let old = |minutes: u64, every, after| {
             let pace = Pace { after, every };
-            let due = usual.due_ms(&orb, pace, now - minutes * 60_000);
-            (due > now).then(|| (due - now) / 1000)
+            let due = usual.due_ms(&orb, pace, saved(now - minutes * 60_000));
+            (due as i64 - now as i64) / 1000
         };
-        assert_eq!(old(23 * 60, day, hour), Some(3540));
-        assert_eq!(old(23 * 60 + 50, day, hour), Some(600));
-        assert_eq!(old(24 * 60, day, hour), Some(60));
-        assert_eq!(old(72 * 60, day, hour), Some(60));
-        assert_eq!(old(72 * 60, day, Duration::from_secs(30)), None);
+        assert_eq!(old(23 * 60, day, hour), 3540);
+        assert_eq!(old(23 * 60 + 50, day, hour), 600);
+        assert_eq!(old(24 * 60, day, hour), 60);
+        assert_eq!(old(72 * 60, day, hour), 60);
         // A longer time than a day does not change that.
-        assert_eq!(old(24 * 60, day, hour * 100), Some(60));
+        assert_eq!(old(24 * 60, day, hour * 100), 60);
         // Another limit, and none.
         let week = day.map(|d| d * 7);
-        assert_eq!(old(3 * 24 * 60, week, hour), Some(3540));
-        assert_eq!(old(7 * 24 * 60, week, hour), Some(60));
-        assert_eq!(old(1000 * 24 * 60, None, hour), Some(3540));
+        assert_eq!(old(3 * 24 * 60, week, hour), 3540);
+        assert_eq!(old(7 * 24 * 60, week, hour), 60);
+        assert_eq!(old(1000 * 24 * 60, None, hour), 3540);
         let too_old = |hours: u64, every| {
             let pace = Pace { after: hour, every };
-            pace.too_old(now - hours * 3_600_000, now)
+            pace.too_old(saved(now - hours * 3_600_000), now)
         };
         assert!(!too_old(47, day) && too_old(48, day));
         assert!(!too_old(48, week) && too_old(14 * 24, week) && !too_old(24_000, None));
 
+        // What does not wait waits since it may not, and not since the orb fell asleep.
         let mut e = Early::default();
-        e.hurried.insert(orb.id);
-        assert_eq!(left(&e, &orb, hour), None);
-        // Wanted as it was before its last command.
-        let mut e = Early::default();
-        e.wanted.insert(orb.id, orb.last_issued_generation);
-        assert_eq!(left(&e, &orb, hour), None);
+        let since = now - 5_000;
+        e.urgent.insert(orb.id, (orb.last_issued_generation, since));
+        assert_eq!(due(&e, &orb, hour), -5);
+        assert!(e.flushes(&orb));
+        // Only as it was before its next command.
         let mut used = orb.clone();
         used.last_issued_generation += 1;
-        assert_eq!(left(&e, &used, hour), secs(3540));
+        assert_eq!(due(&e, &used, hour), 3540);
+        assert!(!e.flushes(&used));
         let mut e = Early::default();
-        e.full.insert("b".into());
-        assert_eq!(left(&e, &orb, hour), secs(3540));
-        e.full.insert("a".into());
-        assert_eq!(left(&e, &orb, hour), None);
+        e.full.insert(("b".into(), true), since);
+        assert_eq!(due(&e, &orb, hour), 3540);
+        assert!(!e.flushes(&orb));
+        e.full.insert(("a".into(), false), since);
+        assert_eq!(due(&e, &orb, hour), 60);
+        assert!(e.flushes(&orb));
+        e.full.insert(("a".into(), true), since);
+        assert_eq!(due(&e, &orb, hour), -5);
+        assert!(e.flushes(&orb));
         let idle = Early {
-            idle: true,
+            idle: Some(since),
             ..Early::default()
         };
-        assert_eq!(left(&idle, &orb, hour), secs(60));
-        assert_eq!(left(&idle, &orb, Duration::from_secs(30)), None);
+        assert_eq!(due(&idle, &orb, hour), 60);
+        assert!(idle.flushes(&orb));
+        let mut long = orb.clone();
+        long.observation.observed_at_unix_ms = now - 600_000;
+        assert_eq!(due(&idle, &long, hour), -5);
 
         let mut stopped = orb.clone();
         stopped.observation.state = OrbState::known(StableOrbState::DiskOnlyStopped {
             reason: String::new(),
         });
-        assert_eq!(left(&usual, &stopped, hour), secs(60));
-        let mut lost = orb.clone();
+        assert_eq!(due(&usual, &stopped, hour), 60);
+        let mut lost = long.clone();
         lost.location = Location::Stored {
             backend_id: crate::model::BackendId::new("fleet"),
             version: OrbVersion("v".into()),
         };
-        assert_eq!(left(&usual, &lost, hour), secs(60));
+        let pace = Pace {
+            after: hour,
+            every: day,
+        };
+        let damaged = Saved {
+            at_ms: now,
+            damaged_ms: since,
+        };
+        assert_eq!(usual.due_ms(&lost, pace, damaged), since);
     }
 
     /// What is in stores has to stay readable: a build that writes another format reads this one
