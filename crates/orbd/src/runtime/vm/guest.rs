@@ -34,7 +34,7 @@ const HELLO_ATTEMPT_MAX: Duration = Duration::from_secs(10);
 /// connection; twice as long each time. A restored guest can take a request on the connection it
 /// held from before the save, and then drop that with its answer; the host's end of a
 /// virtio-serial port stays open. To repeat them is safe: the guest does one at a time, and
-/// wakes only once per generation. A Wake takes 5-10 s, after a cold boot longer.
+/// wakes only once per generation. A Wake takes 1-10 s, after a cold boot longer.
 const RESYNC_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 const WAKE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 

@@ -3,7 +3,10 @@
 use crate::cmd::{self, check, run};
 use crate::files::{create_dirs_owned, user_ids, write_atomic};
 use crate::proto::{EnvVar, Resync, Wake};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -20,9 +23,16 @@ const ENV_FILE: &str = "/home/user/.config/amp/headless-bootstrap.env";
 /// they stay down until fresh credentials arrive. /run is tmpfs: a cold boot clears it, a
 /// memory restore keeps it.
 pub const CREDENTIALS_READY: &str = "/run/orbd-guest/credentials-ready";
+/// `amp orb bootstrap` writes its pid here once Amp has accepted the orb's token, and
+/// removes it when it ends. A token that Amp refuses, or an Amp that cannot be reached,
+/// ends it before that.
+const ACCEPTED_FILE: &str = "/home/user/.cache/amp/pids/headless-bootstrap.pid";
 /// How long the bootstrap unit must stay up (same process, no restarts) to count as
-/// started. `amp orb bootstrap` never exits on success.
+/// started without [`ACCEPTED_FILE`]. `amp orb bootstrap` never exits on success.
 const BOOTSTRAP_SETTLE: Duration = Duration::from_secs(5);
+/// How often [`ACCEPTED_FILE`] is looked at, and the unit, while it starts.
+const LOOK: Duration = Duration::from_millis(50);
+const LOOK_AT_UNIT: Duration = Duration::from_millis(500);
 const SYSTEMD_BOOT_WAIT: Duration = Duration::from_secs(90);
 const SYSTEMCTL: Duration = Duration::from_secs(60);
 
@@ -40,6 +50,9 @@ impl crate::server::Handler for Bootstrap {
 }
 
 pub fn wake(w: &Wake) -> Result<(), String> {
+    /// The latest Wake's generation.
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    LATEST.store(w.generation, Ordering::SeqCst);
     log!(
         "wake: generation {} ({} boot)",
         w.generation,
@@ -76,6 +89,8 @@ pub fn wake(w: &Wake) -> Result<(), String> {
 
     wait_for_systemd();
 
+    // One that was left behind, e.g. by a VM that was killed, says nothing.
+    let stale = AcceptedFile::read(Path::new(ACCEPTED_FILE));
     let unit = if has_unit(BOOTSTRAP_UNIT)? {
         log!("restarting {BOOTSTRAP_UNIT}");
         let out = run(&["systemctl", "restart", BOOTSTRAP_UNIT], SYSTEMCTL)?;
@@ -117,21 +132,105 @@ pub fn wake(w: &Wake) -> Result<(), String> {
     };
 
     let first = UnitState::get(unit)?;
-    let settled_at = Instant::now() + BOOTSTRAP_SETTLE;
-    let mut state = first.clone();
-    while state.running() && state.main_pid == first.main_pid && state.restarts == first.restarts {
-        if Instant::now() >= settled_at {
-            log!("{unit} is running");
-            return Ok(());
+    let until = Instant::now() + BOOTSTRAP_SETTLE;
+    let accepted = || {
+        AcceptedFile::read(Path::new(ACCEPTED_FILE))
+            .is_some_and(|f| Some(&f) != stale.as_ref() && f.pid == first.main_pid)
+    };
+    match started(&first, until, accepted, || UnitState::get(unit))? {
+        Started::Accepted => {
+            log!("{unit} is running, and Amp accepted its token");
+            // Nobody waits for the rest: systemd starts the unit again if it fails now.
+            let generation = w.generation;
+            std::thread::spawn(move || {
+                if let Ok(Started::Ended(s)) =
+                    started(&first, until, || false, || UnitState::get(unit))
+                    && LATEST.load(Ordering::SeqCst) == generation
+                {
+                    log!("{}", s.did_not_stay(unit));
+                }
+            });
+            Ok(())
         }
-        std::thread::sleep(Duration::from_millis(500));
-        state = UnitState::get(unit)?;
+        Started::StayedUp => {
+            log!("{unit} is running");
+            Ok(())
+        }
+        Started::Ended(s) => Err(redact(&failed(unit, &s.did_not_stay(unit)))),
     }
-    let what = format!(
-        "{unit} did not stay running ({}/{}, restarts {})",
-        state.active, state.sub, state.restarts
-    );
-    Err(redact(&failed(unit, &what)))
+}
+
+/// How a start of the bootstrap unit went.
+#[derive(Debug, PartialEq)]
+enum Started {
+    /// It runs, and Amp accepted the orb's token.
+    Accepted,
+    /// It ran until the time was over.
+    StayedUp,
+    /// It is not what was started any more.
+    Ended(UnitState),
+}
+
+/// Watches what was started as `first` until it is `accepted`, ends, or `until` is over.
+fn started(
+    first: &UnitState,
+    until: Instant,
+    accepted: impl Fn() -> bool,
+    unit: impl Fn() -> Result<UnitState, String>,
+) -> Result<Started, String> {
+    let same =
+        |s: &UnitState| s.running() && s.main_pid == first.main_pid && s.restarts == first.restarts;
+    if !same(first) {
+        return Ok(Started::Ended(first.clone()));
+    }
+    let mut looked = Instant::now();
+    loop {
+        std::thread::sleep(LOOK);
+        let (accepted, over) = (accepted(), Instant::now() >= until);
+        if accepted || over || looked.elapsed() >= LOOK_AT_UNIT {
+            let now = unit()?;
+            if !same(&now) {
+                return Ok(Started::Ended(now));
+            }
+            looked = Instant::now();
+        }
+        if accepted {
+            return Ok(Started::Accepted);
+        }
+        if over {
+            return Ok(Started::StayedUp);
+        }
+    }
+}
+
+/// [`ACCEPTED_FILE`] as it was read: which file, and whose pid is in it.
+#[derive(Debug, PartialEq)]
+struct AcceptedFile {
+    inode: u64,
+    modified: (i64, i64),
+    pid: String,
+}
+
+impl AcceptedFile {
+    /// None if there is none, or it is not as Amp writes it: `{"pid":<pid>,...}`. The orb's
+    /// user can put anything in its place, so nothing here waits for it.
+    fn read(path: &Path) -> Option<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok().filter(|m| m.is_file())?;
+        let mut text = String::new();
+        file.take(4096).read_to_string(&mut text).ok()?;
+        let (_, rest) = text.split_once("\"pid\":")?;
+        let (pid, _) = rest.trim_start().split_once([',', '}'])?;
+        Some(Self {
+            inode: meta.ino(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            pid: pid.trim().to_owned(),
+        })
+    }
 }
 
 /// `Resync`: clock and network only, after a restore no spawn asked for.
@@ -205,7 +304,7 @@ fn has_unit(unit: &str) -> Result<bool, String> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct UnitState {
     active: String,
     sub: String,
@@ -242,6 +341,13 @@ impl UnitState {
 
     fn running(&self) -> bool {
         self.active == "active" && self.sub == "running"
+    }
+
+    fn did_not_stay(&self, unit: &str) -> String {
+        format!(
+            "{unit} did not stay running ({}/{}, restarts {})",
+            self.active, self.sub, self.restarts
+        )
     }
 }
 
@@ -307,4 +413,107 @@ fn redact(text: &str, env: &[EnvVar]) -> String {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn unit(active: &str, main_pid: &str, restarts: &str) -> UnitState {
+        UnitState {
+            active: active.into(),
+            sub: if active == "active" {
+                "running"
+            } else {
+                "dead"
+            }
+            .into(),
+            main_pid: main_pid.into(),
+            restarts: restarts.into(),
+        }
+    }
+
+    /// A start is over as soon as Amp accepted it, not after [`BOOTSTRAP_SETTLE`].
+    #[test]
+    fn an_accepted_bootstrap_is_not_waited_for() {
+        let first = unit("active", "7", "0");
+        let began = Instant::now();
+        let until = began + BOOTSTRAP_SETTLE;
+        let accepted = || began.elapsed() >= Duration::from_millis(200);
+        let end = started(&first, until, accepted, || Ok(first.clone()));
+        assert_eq!(end, Ok(Started::Accepted));
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Without a word of Amp's it has to stay up all the time; any end before is one.
+    #[test]
+    fn a_bootstrap_that_ends_before_it_is_accepted_failed() {
+        let first = unit("active", "7", "0");
+        for then in [
+            unit("failed", "0", "0"),
+            unit("active", "8", "0"),
+            unit("active", "7", "1"),
+        ] {
+            // Also if Amp accepted it, or the time is over, just before.
+            for (accepted, until) in [
+                (false, BOOTSTRAP_SETTLE),
+                (true, BOOTSTRAP_SETTLE),
+                (false, LOOK),
+            ] {
+                let until = Instant::now() + until;
+                let end = started(&first, until, || accepted, || Ok(then.clone()));
+                assert_eq!(end, Ok(Started::Ended(then.clone())));
+            }
+        }
+        let gone = unit("failed", "0", "0");
+        let end = started(&gone, Instant::now(), || true, || unreachable!());
+        assert_eq!(end, Ok(Started::Ended(gone)));
+
+        let looks = Cell::new(0);
+        let until = Instant::now() + LOOK_AT_UNIT * 3;
+        let end = started(
+            &first,
+            until,
+            || false,
+            || {
+                looks.set(looks.get() + 1);
+                Ok(first.clone())
+            },
+        );
+        assert_eq!(end, Ok(Started::StayedUp));
+        assert!(Instant::now() >= until && looks.get() >= 1);
+    }
+
+    #[test]
+    fn what_amp_writes_is_read_and_anything_else_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("headless-bootstrap.pid");
+        assert_eq!(AcceptedFile::read(&path), None);
+
+        let amps = r#"{"pid":932,"processIdentity":"linux:b:51","credentialExpiresAt":17}"#;
+        std::fs::write(&path, amps).unwrap();
+        let left = AcceptedFile::read(&path).unwrap();
+        assert_eq!(left.pid, "932");
+        // The same pid written again, as after another boot, is not the same file.
+        assert_eq!(AcceptedFile::read(&path).as_ref(), Some(&left));
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, amps).unwrap();
+        assert_ne!(AcceptedFile::read(&path).unwrap(), left);
+
+        // Half of it, something else, a link, and a pipe that nobody writes to.
+        for other in [r#"{"pid":93"#, "932", ""] {
+            std::fs::write(&path, other).unwrap();
+            assert_eq!(AcceptedFile::read(&path), None, "{other:?}");
+        }
+        std::fs::write(&path, amps).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(AcceptedFile::read(&link), None);
+        let pipe = dir.path().join("pipe");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(AcceptedFile::read(&pipe), None);
+    }
 }

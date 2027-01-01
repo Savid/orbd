@@ -1,6 +1,17 @@
 #!/bin/bash
 # Stands in for `amp orb bootstrap`: proves the credentials arrived, never prints them.
 echo "fake-amp-bootstrap: ORB_TOKEN has ${#ORB_TOKEN} chars"
+# As Amp's does: a token that Amp refuses (E2E_TOKEN=refused) ends it; one that Amp accepts
+# is followed by its pid file, unless this is to be an Amp that writes none (E2E_TOKEN=quiet).
+pid_file=$HOME/.cache/amp/pids/headless-bootstrap.pid
+case "$E2E_TOKEN" in
+refused) exit 1 ;;
+quiet) ;;
+*)
+    mkdir -p "${pid_file%/*}"
+    echo "{\"pid\":$$,\"processIdentity\":\"linux:test:1\"}" >"$pid_file"
+    ;;
+esac
 # Active LSMs, read as the unprivileged user (needs securityfs, which systemd mounts).
 echo "guest lsm: $(cat /sys/kernel/security/lsm 2>&1)"
 # Landlock ABI version: landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION),

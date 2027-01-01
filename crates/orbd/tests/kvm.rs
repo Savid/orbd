@@ -1609,6 +1609,73 @@ fn disk_limits_apply_to_boots_and_wakes() {
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }
 
+/// A spawn ends as soon as Amp accepted the orb's token, after a boot and after a sleep. If
+/// nothing says so, the bootstrap has to stay up for 5 s; if Amp refuses the token, the spawn
+/// fails and says why. What an earlier boot left behind counts for nothing.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn a_spawn_ends_once_amp_accepts_the_orb() {
+    let mut c = cluster(1);
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    let spawn = |token: &str| {
+        let names = "AMP_URL ORB_TOKEN AMP_THREAD_ID AMP_SANDBOX_ID E2E_TOKEN";
+        let job = c.dispatch(
+            "spawn",
+            "amp-1",
+            &[("E2E_TOKEN", token), ("ORB_ENVS", names)],
+        );
+        // From the helper's first answer on: a boot takes its time before that.
+        let ms = |what: &str| -> Option<u64> {
+            let log = output(&job);
+            let (_, rest) = log.split_once(what)?;
+            rest.split_once("after ")?.1.split(' ').next()?.parse().ok()
+        };
+        let took = ms("guest acked generation").zip(ms("guest helper "));
+        eprintln!("token {token}: {took:?} ms");
+        (job, took.map_or(0, |(acked, answered)| acked - answered))
+    };
+    let pause = || assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    // The guest's log gets to the console a little later.
+    let accepted = |times: usize| {
+        let said = || {
+            console(&orb_dir(&c))
+                .matches("Amp accepted its token")
+                .count()
+        };
+        wait_until(Duration::from_secs(10), "the guest's word of it", || {
+            said() >= times
+        });
+        assert_eq!(said(), times);
+    };
+
+    let (job, _) = spawn("accepted");
+    assert_ok(&job, "the first spawn");
+    accepted(1);
+    pause();
+    let (job, took) = spawn("accepted");
+    assert_ok(&job, "a wake");
+    assert!(took < 4000, "{took} ms:\n{}", output(&job));
+    accepted(2);
+
+    // The pid file of the bootstrap before is still there.
+    pause();
+    let (job, took) = spawn("quiet");
+    assert_ok(&job, "a wake without a word of Amp's");
+    assert!(took >= 5000, "{took} ms:\n{}", output(&job));
+    accepted(2);
+
+    pause();
+    let (job, _) = spawn("refused");
+    assert_ne!(job.code, 0, "{}", output(&job));
+    assert!(
+        output(&job).contains("did not stay running"),
+        "{}",
+        output(&job)
+    );
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+}
+
 /// The guest's services with watchdogs (3 minutes: journald, udevd) neither restart nor time
 /// out across a wake from RAM after longer than that, and the kernel reports no lockup or stall.
 #[test]
