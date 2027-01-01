@@ -10,6 +10,8 @@ write_pid_file() {
     mkdir -p "${pid_file%/*}"
     echo "{\"pid\":$$,\"processIdentity\":\"linux:test:1\"$1}" >"$pid_file"
 }
+# E2E_EVAL="<bash>": what a hostile or broken bootstrap does before that.
+[ -n "$E2E_EVAL" ] && eval "$E2E_EVAL"
 case "$E2E_TOKEN" in
 refused) exit 1 ;;
 quiet) ;;
@@ -24,7 +26,14 @@ expired)
     rm "$pid_file"
     exit 0
     ;;
-# The same, but the time in the file does not tell.
+# Accepted, but it ends soon after.
+late)
+    write_pid_file ",\"credentialExpiresAt\":$(($(date +%s) + 3600))000"
+    sleep 1
+    rm "$pid_file"
+    exit 1
+    ;;
+# As expired, but the time in the file does not tell.
 brief)
     write_pid_file ",\"credentialExpiresAt\":$(($(date +%s) + 3600))000"
     sleep 0.1

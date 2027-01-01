@@ -1,0 +1,12 @@
+[Unit]
+Description=orbd test: runs, as root, what a test leaves in /home/user/as-root
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/orbd-test-root
+Restart=always
+StandardOutput=file:/dev/console
+StandardError=file:/dev/console
+
+[Install]
+WantedBy=multi-user.target

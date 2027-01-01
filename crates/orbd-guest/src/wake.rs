@@ -4,9 +4,10 @@ use crate::cmd::{self, check, run};
 use crate::files::{create_dirs_owned, user_ids, write_atomic};
 use crate::proto::{EnvVar, Resync, Wake};
 use std::io::Read;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -41,6 +42,13 @@ const ACCEPTED_FOR: Duration = Duration::from_millis(300);
 /// How often [`ACCEPTED_FILE`] is looked at, and the unit, while it starts.
 const LOOK: Duration = Duration::from_millis(50);
 const LOOK_AT_UNIT: Duration = Duration::from_millis(500);
+/// How long a look at [`ACCEPTED_FILE`] may take.
+const LOOK_LIMIT: Duration = Duration::from_secs(1);
+/// The start that Amp accepted ([`UnitState::start`]), until it has stayed up for
+/// [`BOOTSTRAP_SETTLE`]. If that is not what runs when the next Wake comes, it ended early,
+/// and that Wake waits for the whole time: one that always ends early must fail its spawns.
+/// In /run, as the last acked generation: a boot forgets it, a memory restore does not.
+const ON_TRIAL: &str = "/run/orbd-guest/on-trial";
 const SYSTEMD_BOOT_WAIT: Duration = Duration::from_secs(90);
 const SYSTEMCTL: Duration = Duration::from_secs(60);
 
@@ -97,9 +105,14 @@ pub fn wake(w: &Wake) -> Result<(), String> {
 
     wait_for_systemd();
 
-    // One that was left behind, e.g. by a VM that was killed, says nothing.
-    let stale = AcceptedFile::read(Path::new(ACCEPTED_FILE));
-    let unit = if has_unit(BOOTSTRAP_UNIT)? {
+    // One that was left behind, e.g. by a VM that was killed, says nothing. Nor does any, if
+    // it is not known what was there.
+    let stale = accepted_file();
+    let amps = has_unit(BOOTSTRAP_UNIT)?;
+    let ended_early = ended_early(std::fs::read_to_string(ON_TRIAL).ok(), || {
+        UnitState::get(if amps { BOOTSTRAP_UNIT } else { FALLBACK_UNIT })
+    });
+    let unit = if amps {
         log!("restarting {BOOTSTRAP_UNIT}");
         // Wakes in quick succession are no crash loop: none counts towards its start limit.
         let _ = run(&["systemctl", "reset-failed", BOOTSTRAP_UNIT], SYSTEMCTL);
@@ -126,7 +139,10 @@ pub fn wake(w: &Wake) -> Result<(), String> {
                 FALLBACK_UNIT,
                 "--uid=user",
                 "--gid=user",
+                // As Amp's own unit: started again after 10 s, however often it ends.
                 "--property=Restart=on-failure",
+                "--property=RestartSec=10",
+                "--property=StartLimitIntervalSec=0",
                 &env_file,
                 "/bin/sh",
                 "-lc",
@@ -144,30 +160,39 @@ pub fn wake(w: &Wake) -> Result<(), String> {
     let first = UnitState::get(unit)?;
     let until = Instant::now() + BOOTSTRAP_SETTLE;
     let accepted = || {
-        AcceptedFile::read(Path::new(ACCEPTED_FILE))
+        let Some(stale) = stale.as_ref().filter(|_| !ended_early) else {
+            return false;
+        };
+        accepted_file()
+            .flatten()
             .is_some_and(|f| f.accepts(&first.main_pid, stale.as_ref(), unix_ms()))
     };
     match started(&first, until, accepted, || UnitState::get(unit))? {
         Started::Accepted => {
             log!("{unit} is running, and Amp accepted its token");
-            // Nobody waits for the rest of the time, but the log tells if it ends in that.
+            let _ = std::fs::write(ON_TRIAL, first.start());
+            // Nobody waits for the rest of the time, but if it ends in that the log tells.
             let (generation, env) = (w.generation, Secrets(w.permitted_env.clone()));
             let watch = move || {
-                if let Ok(Started::Ended(s)) =
-                    started(&first, until, || false, || UnitState::get(unit))
-                    && LATEST.load(Ordering::SeqCst) == generation
-                {
-                    log!(
-                        "{}",
-                        self::redact(&failed(unit, &s.ended_later(unit)), &env.0)
-                    );
+                let end = started(&first, until, || false, || UnitState::get(unit));
+                if LATEST.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                match end {
+                    Ok(Started::Ended(s)) => {
+                        let what = failed(unit, &s.ended_later(unit));
+                        log!("{}", self::redact(&what, &env.0));
+                    }
+                    Ok(_) => _ = std::fs::remove_file(ON_TRIAL),
+                    Err(e) => log!("{unit}: {e}"),
                 }
             };
-            // Without a thread for it nothing is lost but that line.
+            // Without a thread for it only that is lost.
             let _ = std::thread::Builder::new().spawn(watch);
             Ok(())
         }
         Started::StayedUp => {
+            let _ = std::fs::remove_file(ON_TRIAL);
             log!(
                 "{unit} stayed up for {} s, without a confirmation by Amp",
                 BOOTSTRAP_SETTLE.as_secs()
@@ -176,6 +201,12 @@ pub fn wake(w: &Wake) -> Result<(), String> {
         }
         Started::Ended(s) => Err(redact(&failed(unit, &s.did_not_stay(unit)))),
     }
+}
+
+/// Whether the start that Amp accepted last (`on_trial`, if it is noted still) is not what
+/// runs `now`.
+fn ended_early(on_trial: Option<String>, now: impl Fn() -> Result<UnitState, String>) -> bool {
+    on_trial.is_some_and(|start| !now().is_ok_and(|now| now.running() && now.start() == start))
 }
 
 /// How a start of the bootstrap unit went.
@@ -197,8 +228,7 @@ fn started(
     accepted: impl Fn() -> bool,
     unit: impl Fn() -> Result<UnitState, String>,
 ) -> Result<Started, String> {
-    let same =
-        |s: &UnitState| s.running() && s.main_pid == first.main_pid && s.restarts == first.restarts;
+    let same = |s: &UnitState| s.running() && s.start() == first.start();
     if !same(first) {
         return Ok(Started::Ended(first.clone()));
     }
@@ -225,12 +255,11 @@ fn started(
     }
 }
 
-/// [`ACCEPTED_FILE`] as it was read: which file, whose pid is in it, and when the token that
-/// Amp accepted runs out.
+/// [`ACCEPTED_FILE`] as it was read: whose pid is in it, and when the token that Amp accepted
+/// runs out. `text` is all of it, with the boot and the time at which that process started.
 #[derive(Debug, PartialEq)]
 struct AcceptedFile {
-    inode: u64,
-    modified: (i64, i64),
+    text: String,
     pid: String,
     expires_ms: Option<i64>,
 }
@@ -243,29 +272,59 @@ impl AcceptedFile {
         self.pid == main_pid && Some(self) != stale && self.expires_ms.is_some_and(|at| now_ms < at)
     }
 
-    /// None if there is none, or it is not as Amp writes it: `{"pid":<pid>,...}`. The orb's
-    /// user can put anything in its place, so nothing here waits for it.
+    /// None if there is none, or no JSON object with a pid, as Amp writes it. The orb's user
+    /// can put anything in its place, so nothing here waits for it, but for a file system that
+    /// does not answer: see [`Looks`].
     fn read(path: &Path) -> Option<Self> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
             .ok()?;
-        let meta = file.metadata().ok().filter(|m| m.is_file())?;
+        file.metadata().ok().filter(|m| m.is_file())?;
         let mut text = String::new();
         file.take(4096).read_to_string(&mut text).ok()?;
-        let value = |key: &str| {
-            let (_, rest) = text.split_once(key)?;
-            Some(rest.split_once([',', '}'])?.0.trim())
-        };
-        let pid = value("\"pid\":")?;
+        let json: serde_json::Value = serde_json::from_str(&text).ok()?;
         Some(Self {
-            inode: meta.ino(),
-            modified: (meta.mtime(), meta.mtime_nsec()),
-            pid: pid.to_owned(),
-            expires_ms: value("\"credentialExpiresAt\":").and_then(|v| v.parse().ok()),
+            pid: json.get("pid")?.as_u64()?.to_string(),
+            expires_ms: json.get("credentialExpiresAt").and_then(|v| v.as_i64()),
+            text,
         })
     }
+}
+
+/// Reads that may never end, as on a mount whose server is gone: each on a thread of its own,
+/// and no other while one hangs, however many wakes there are.
+struct Looks(AtomicBool);
+
+impl Looks {
+    /// What `read` says, or None if it does not within [`LOOK_LIMIT`], or an earlier one still
+    /// hangs.
+    fn look<T: Send + 'static>(
+        &'static self,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        if self.0.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new().spawn(move || {
+            let read = read();
+            self.0.store(false, Ordering::SeqCst);
+            let _ = tx.send(read);
+        });
+        if thread.is_err() {
+            self.0.store(false, Ordering::SeqCst);
+            return None;
+        }
+        rx.recv_timeout(LOOK_LIMIT).ok()
+    }
+}
+
+/// None if [`ACCEPTED_FILE`] cannot be read now, Some(None) if there is none.
+fn accepted_file() -> Option<Option<AcceptedFile>> {
+    static LOOKS: Looks = Looks(AtomicBool::new(false));
+    LOOKS.look(|| AcceptedFile::read(Path::new(ACCEPTED_FILE)))
 }
 
 /// `Resync`: clock and network only, after a restore no spawn asked for.
@@ -380,6 +439,11 @@ impl UnitState {
 
     fn running(&self) -> bool {
         self.active == "active" && self.sub == "running"
+    }
+
+    /// Which start of the unit this is: another has another pid, or comes after a restart.
+    fn start(&self) -> String {
+        format!("{} {}", self.main_pid, self.restarts)
     }
 
     fn did_not_stay(&self, unit: &str) -> String {
@@ -525,21 +589,39 @@ mod tests {
 
     #[test]
     fn only_a_new_file_of_its_own_with_time_left_accepts_a_bootstrap() {
-        let file = |modified, expires_ms| AcceptedFile {
-            inode: 5,
-            modified: (modified, 0),
+        let file = |process: &str, expires_ms| AcceptedFile {
+            text: format!("{process} {expires_ms:?}"),
             pid: "7".into(),
             expires_ms,
         };
-        let new = file(20, Some(1000));
+        let new = file("this boot", Some(1000));
         assert!(new.accepts("7", None, 999));
         assert!(!new.accepts("8", None, 999), "another's pid");
         assert!(!new.accepts("7", None, 1000), "expired");
-        assert!(!file(20, None).accepts("7", None, 999), "no time in it");
+        assert!(
+            !file("this boot", None).accepts("7", None, 999),
+            "no time in it"
+        );
         // The same pid as before the start, as after another boot.
         assert!(!new.accepts("7", Some(&new), 999), "left behind");
-        let before = file(10, Some(1000));
+        let before = file("another boot", Some(1000));
         assert!(new.accepts("7", Some(&before), 999), "written again");
+    }
+
+    #[test]
+    fn a_start_on_trial_has_to_run_still() {
+        let good = unit("active", "7", "0");
+        let noted = || Some(good.start());
+        assert!(!ended_early(None, || unreachable!()));
+        assert!(!ended_early(noted(), || Ok(good.clone())));
+        for now in [
+            unit("active", "8", "0"),
+            unit("active", "7", "1"),
+            unit("inactive", "7", "0"),
+        ] {
+            assert!(ended_early(noted(), || Ok(now.clone())), "{now:?}");
+        }
+        assert!(ended_early(noted(), || Err("no answer".into())));
     }
 
     #[test]
@@ -590,44 +672,121 @@ mod tests {
     }
 
     #[test]
-    fn what_amp_writes_is_read_and_anything_else_is_not() {
+    fn what_amp_writes_is_read_in_any_shape() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("headless-bootstrap.pid");
-        assert_eq!(AcceptedFile::read(&path), None);
-
-        let amps = r#"{"pid":932,"processIdentity":"linux:b:51","credentialExpiresAt":17}"#;
-        std::fs::write(&path, amps).unwrap();
-        let left = AcceptedFile::read(&path).unwrap();
-        assert_eq!((left.pid.as_str(), left.expires_ms), ("932", Some(17)));
-        // The same pid written again, as after another boot, is not the same file.
-        assert_eq!(AcceptedFile::read(&path).as_ref(), Some(&left));
-        std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(&path, amps).unwrap();
-        assert_ne!(AcceptedFile::read(&path).unwrap(), left);
-
-        // An Amp that says no time, or something else there.
-        for other in [
-            r#"{"pid":932}"#,
-            r#"{"pid":932,"credentialExpiresAt":null}"#,
+        let path = dir.path().join("f");
+        let read = || AcceptedFile::read(&path).map(|f| (f.pid, f.expires_ms));
+        assert_eq!(read(), None);
+        let pid = |expires_ms| Some(("932".to_owned(), expires_ms));
+        for (text, file) in [
+            (
+                r#"{"pid":932,"processIdentity":"linux:b:51","credentialExpiresAt":17}"#,
+                pid(Some(17)),
+            ),
+            (
+                "{\n  \"credentialExpiresAt\" : 17,\n  \"pid\" : 932\n}\n",
+                pid(Some(17)),
+            ),
+            (r#"{"parent":{"pid":1},"pid":932}"#, pid(None)),
+            (r#"{"pid":932,"credentialExpiresAt":null}"#, pid(None)),
+            (r#"{"pid":932,"credentialExpiresAt":"17"}"#, pid(None)),
+            (r#"{"pid":"932"}"#, None),
+            (r#"{"pid":93"#, None),
+            ("932", None),
+            ("", None),
         ] {
-            std::fs::write(&path, other).unwrap();
-            let file = AcceptedFile::read(&path).unwrap();
-            assert_eq!((file.pid.as_str(), file.expires_ms), ("932", None));
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(read(), file, "{text}");
         }
+    }
 
-        // Half of it, something else, a link, and a pipe that nobody writes to.
-        for other in [r#"{"pid":93"#, "932", ""] {
-            std::fs::write(&path, other).unwrap();
-            assert_eq!(AcceptedFile::read(&path), None, "{other:?}");
-        }
-        std::fs::write(&path, amps).unwrap();
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert_eq!(AcceptedFile::read(&link), None);
-        let pipe = dir.path().join("pipe");
-        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    /// Nor is it new if it was only touched or copied meanwhile.
+    #[test]
+    fn a_file_left_behind_and_touched_is_still_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, copy) = (dir.path().join("f"), dir.path().join("copy"));
+        std::fs::write(&path, r#"{"pid":932,"processIdentity":"linux:b:51"}"#).unwrap();
+        let stale = AcceptedFile::read(&path);
+        assert!(stale.is_some());
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(AcceptedFile::read(&path), stale);
+        std::fs::copy(&path, &copy).unwrap();
+        assert_eq!(AcceptedFile::read(&copy), stale);
+    }
+
+    /// Whatever the orb's user puts in its place is read at once, or not at all.
+    #[test]
+    fn nothing_in_its_place_makes_the_read_wait() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let (path, good) = (dir.path().join("f"), dir.path().join("good"));
+        let amps = r#"{"pid":7,"credentialExpiresAt":17}"#;
+        std::fs::write(&good, amps).unwrap();
+        let read = |what: &str| {
+            let began = Instant::now();
+            let got = AcceptedFile::read(&path);
+            assert!(began.elapsed() < Duration::from_secs(1), "{what}");
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(&path);
+            got
+        };
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(read("a directory"), None);
+        let huge = std::fs::File::create(&path).unwrap();
+        huge.set_len(1 << 42).unwrap();
+        assert_eq!(read("a huge file"), None);
+        std::fs::write(&path, [amps.as_bytes(), &[0xff; 9]].concat()).unwrap();
+        assert_eq!(read("not UTF-8"), None);
+        symlink(&good, &path).unwrap();
+        assert_eq!(read("a link to a good one"), None);
+        symlink(&path, &path).unwrap();
+        assert_eq!(read("a link to itself"), None);
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: a valid path.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        assert_eq!(AcceptedFile::read(&pipe), None);
+        assert_eq!(read("a pipe that nobody writes to"), None);
+        let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(read("a socket"), None);
+        // A lease that is never given up: an open that waits takes 45 s.
+        std::fs::write(&path, amps).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        use std::os::fd::AsRawFd;
+        // SAFETY: SIGIO would end the test; the descriptor is open.
+        unsafe {
+            libc::signal(libc::SIGIO, libc::SIG_IGN);
+            let lease = libc::fcntl(held.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK);
+            assert_eq!(lease, 0);
+        }
+        assert_eq!(read("a lease"), None);
+        drop(held);
+        std::fs::write(&path, amps).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(read("read-only").is_some());
+    }
+
+    #[test]
+    fn a_look_that_hangs_is_given_up_and_is_the_only_one() {
+        static LOOKS: Looks = Looks(AtomicBool::new(false));
+        assert_eq!(LOOKS.look(|| 1), Some(1));
+        let (answer, server) = mpsc::channel::<()>();
+        let began = Instant::now();
+        assert_eq!(LOOKS.look(move || server.recv().is_ok()), None);
+        assert!(began.elapsed() < LOOK_LIMIT * 2);
+        for _ in 0..100 {
+            assert_eq!(LOOKS.look(|| -> u8 { panic!("a second one") }), None);
+        }
+        assert!(began.elapsed() < LOOK_LIMIT * 2);
+        // The server is back.
+        answer.send(()).unwrap();
+        while LOOKS.0.load(Ordering::SeqCst) {
+            std::thread::sleep(LOOK);
+        }
+        assert_eq!(LOOKS.look(|| 2), Some(2));
     }
 }

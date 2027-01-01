@@ -1618,23 +1618,7 @@ fn a_spawn_ends_once_amp_accepts_the_orb() {
     let mut c = cluster(1);
     let _vms = Vms(c.root().to_owned());
     c.start_all();
-    let spawn = |token: &str| {
-        let names = "AMP_URL ORB_TOKEN AMP_THREAD_ID AMP_SANDBOX_ID E2E_TOKEN";
-        let job = c.dispatch(
-            "spawn",
-            "amp-1",
-            &[("E2E_TOKEN", token), ("ORB_ENVS", names)],
-        );
-        // From the helper's first answer on: a boot takes its time before that.
-        let ms = |what: &str| -> Option<u64> {
-            let log = output(&job);
-            let (_, rest) = log.split_once(what)?;
-            rest.split_once("after ")?.1.split(' ').next()?.parse().ok()
-        };
-        let took = ms("guest acked generation").zip(ms("guest helper "));
-        eprintln!("token {token}: {took:?} ms");
-        (job, took.map_or(0, |(acked, answered)| acked - answered))
-    };
+    let spawn = |token: &str| spawn_with(&c, token, "");
     let pause = || assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     // The guest's log gets to the console a little later.
     let accepted = |times: usize| {
@@ -1674,6 +1658,125 @@ fn a_spawn_ends_once_amp_accepts_the_orb() {
     }
     accepted(2);
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+}
+
+/// A spawn of `amp-1` whose bootstrap first runs `eval` (bash, one line), then goes on as
+/// `token` says. Returns the job and how long the helper took for its Wake, in ms: a boot
+/// takes its time before that.
+fn spawn_with(c: &Cluster, token: &str, eval: &str) -> (Job, u64) {
+    let names = "AMP_URL ORB_TOKEN AMP_THREAD_ID AMP_SANDBOX_ID E2E_TOKEN E2E_EVAL";
+    let env = [
+        ("E2E_TOKEN", token),
+        ("ORB_ENVS", names),
+        ("E2E_EVAL", eval),
+    ];
+    let began = Instant::now();
+    let job = c.dispatch("spawn", "amp-1", &env);
+    let ms = |what: &str| -> Option<u64> {
+        let log = output(&job);
+        let (_, rest) = log.split_once(what)?;
+        rest.split_once("after ")?.1.split(' ').next()?.parse().ok()
+    };
+    let took = ms("guest acked generation").zip(ms("guest helper "));
+    let took = took.map_or(0, |(acked, answered)| acked - answered);
+    let all = began.elapsed().as_millis();
+    eprintln!(
+        "code {} helper {took} ms, spawn {all} ms: {token}: {eval}",
+        job.code
+    );
+    (job, took)
+}
+
+/// bash that has `script` run as root by orbd-test-root, and waits until that is done.
+fn as_root(script: &str) -> String {
+    format!(
+        "rm -f ~/.done; printf '%s\\n' '{}' ': >/home/user/.done' >~/.as-root; mv ~/.as-root ~/as-root; while [ ! -e ~/.done ]; do sleep 0.01; done;",
+        script.replace('\'', "'\\''")
+    )
+}
+
+/// A bootstrap that ends soon after Amp accepted it is seen once the spawn is done. The next
+/// spawn then waits for the full 5 s, and fails if it does so again, until one stays up.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn a_bootstrap_that_ends_once_accepted_fails_the_next_spawn() {
+    let mut c = cluster(1);
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    assert_ok(&spawn_with(&c, "late", "").0, "a spawn");
+    wait_until(Duration::from_secs(20), "the word of its end", || {
+        line_count(&orb_dir(&c), "though Amp had confirmed it") == 1
+    });
+    for _ in 0..2 {
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        let job = spawn_with(&c, "late", "").0;
+        assert_ne!(job.code, 0, "{}", output(&job));
+    }
+    for full in [true, false] {
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        let (job, took) = spawn_with(&c, "accepted", "");
+        assert_ok(&job, "a wake");
+        assert_eq!(took >= 5000, full, "{took} ms");
+    }
+}
+
+/// The pid file's directory is on a file system whose server answers nothing (a dead sshfs or
+/// rclone mount): the wake goes on without it, and so do the sleep and the wake after it.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn a_dead_file_system_at_the_pid_file_hangs_no_wake() {
+    let mut c = cluster(1);
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    assert_ok(&spawn_with(&c, "accepted", "").0, "a spawn");
+    // mount(2) is 165 on x86_64 and 40 on arm64.
+    let nr = if cfg!(target_arch = "x86_64") {
+        165
+    } else {
+        40
+    };
+    let options = "rootmode=40000,user_id=1000,group_id=1000,allow_other";
+    let mount = as_root(&format!(
+        r#"perl -e 'open(F,"+</dev/fuse") or die; ($x,$d,$t,$o)=("x","/home/user/.cache/amp/pids","fuse","fd=".fileno(F).",{options}"); syscall({nr},$x,$d,$t,0,$o); sleep 1000' & sleep 0.5; echo "mounted $(grep -c amp/pids /proc/mounts)""#
+    ));
+    for eval in [mount.as_str(), ""] {
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        let (job, took) = spawn_with(&c, "quiet", eval);
+        assert_ok(&job, "a wake");
+        assert!((5000..8000).contains(&took), "{took} ms");
+    }
+    assert_eq!(line_count(&orb_dir(&c), "mounted 1"), 1);
+}
+
+/// An image without Amp's unit: the one that the helper makes for it is started again however
+/// often it ends, as Amp's is.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn the_helpers_own_unit_is_not_given_up() {
+    let mut c = cluster(1);
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    let no_unit = as_root(
+        r##"printf "#!/bin/bash\nexec /usr/local/bin/fake-amp-bootstrap >/dev/console\n" >/usr/local/bin/amp; chmod 755 /usr/local/bin/amp; chmod 666 /dev/console; cd /etc/systemd/system; rm -rf amp-headless-bootstrap.service* multi-user.target.wants/amp-headless-bootstrap.service; systemctl daemon-reload"##,
+    );
+    let first = spawn_with(&c, "accepted", &no_unit).0;
+    assert_ok(&first, "a spawn with the unit");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    // Ends after a second, every time. With systemd's own limit that was the end after 6.
+    let look = as_root(
+        r#"(sleep 20; echo 20 s later: $(systemctl show -p ActiveState,NRestarts orbd-amp-bootstrap)) >/dev/console 2>&1 &"#,
+    );
+    let eval = format!("if [ ! -e ~/looked ]; then : >~/looked; {look} fi;");
+    let job = spawn_with(&c, "late", &eval).0;
+    assert_ok(&job, "a spawn without it");
+    let orb = orb_dir(&c);
+    wait_until(Duration::from_secs(60), "how it is later", || {
+        line_count(&orb, "20 s later: ") == 1
+    });
+    let text = printed(&orb);
+    let later = text.lines().find(|l| l.contains("20 s later: ")).unwrap();
+    assert!(!later.contains("ActiveState=failed"), "{later}");
+    assert!(!later.contains("NRestarts=0"), "{later}");
 }
 
 /// After a sleep on disk the guest's clock is right: neither behind by the time that it slept,

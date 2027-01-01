@@ -1,0 +1,10 @@
+#!/bin/bash
+# What the orb's user puts at /home/user/as-root is run once, as root (an orb's user may do
+# that in Amp's image: it has sudo).
+while :; do
+    if [ -f /home/user/as-root ] && mv /home/user/as-root /run/as-root 2>/dev/null; then
+        bash /run/as-root
+        echo "as-root done"
+    fi
+    sleep 0.02
+done
