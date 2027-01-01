@@ -28,7 +28,7 @@ redundancy: RAID, or replicas on several machines.
    docker exec orbd orbd orb backups --use-bucket
    ```
 
-4. Check with `docker exec orbd orbd status`. After an orb fell asleep, `docker exec orbd orbd orb backups`
+4. Check with `docker exec orbd orbd status`. 20 minutes after an orb fell asleep, `docker exec orbd orbd orb backups`
    lists it.
 
 ## Save the key
@@ -53,12 +53,15 @@ there, orbs of other hosts start from their disks.
 
 ## What stays on its host
 
-- Orbs that run, and those that fell asleep in the last minutes
+- Orbs that run, and those that fell asleep in the last 15 to 20 minutes
 - Orbs with `/dev/kvm`, orbs on Macs, and orbs on Boat
 - Orbs that started on an agent with `ORBD_STORE=off`: they are not backed up
 
 These are lost with their host. Until they are stored, they wake only there, and not while it is full. An
 orb that is stored and runs again loses what it did since.
+
+A sleeping orb stays in memory for 15 minutes, as most wake again by then, and is stored after that.
+`ORBD_SLEEP_HOLD_MINUTES=5` stores it sooner, but writes to the disk more often.
 
 ## Project snapshots on every host
 
