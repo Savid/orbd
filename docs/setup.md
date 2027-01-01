@@ -132,9 +132,9 @@ Then run `systemctl daemon-reload`.
 
 ## Give a slow disk time to save
 
-An agent that stops saves the memory of its running orbs, one after the other. Orbs not saved in time
-lose their programs, but keep their files. The quick start allows 5 minutes. An SSD that writes 80 MB/s
-needs about 13 seconds per GiB.
+An agent that stops saves the memory of its running orbs, and of those that fell asleep in the last 15
+minutes, one after the other. Orbs not saved in time lose their programs, but keep their files. The quick
+start allows 5 minutes. An SSD that writes 80 MB/s needs about 13 seconds per GiB.
 
 To allow more, [set](#change-an-agents-settings) `ORBD_STOP_SECS=900`, for example. Keep Docker's
 `TimeoutStopSec` above it.

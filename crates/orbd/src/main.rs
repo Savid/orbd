@@ -440,7 +440,7 @@ struct AgentArgs {
     /// Keep a sleeping Firecracker orb's memory in RAM this long before writing its
     /// checkpoint: a wake within it resumes in place and writes nothing. Held memory is
     /// written as soon as another orb needs it, and when the agent stops; 0 writes every
-    /// checkpoint at once [default: 5].
+    /// checkpoint at once [default: 15].
     #[arg(long, env = "ORBD_SLEEP_HOLD_MINUTES")]
     sleep_hold_minutes: Option<u64>,
     /// How long the agent may take to stop, saving the memory of its running orbs: what the
