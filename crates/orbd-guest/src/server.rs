@@ -4,6 +4,7 @@
 //! The protocol (greeting, acked Wake generations, sync before sleep, poweroff) is
 //! handled here; what Wake and Resync do is the [`Handler`]'s.
 
+use crate::clock::ticks;
 use crate::proto::{
     Ack, Error, GuestMessage, Hello, HelloReply, HostMessage, Resync, Wake, guest_message,
     host_message,
@@ -12,7 +13,7 @@ use crate::transport::{Connector, Session};
 use prost::Message;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 pub const MAX_FRAME: usize = 64 * 1024;
@@ -38,7 +39,8 @@ struct Job {
     request_id: u64,
     session: Arc<dyn Session>,
     body: host_message::Body,
-    received: Instant,
+    /// In [`ticks`].
+    received: Duration,
 }
 
 /// Serves the host on `connector` forever, one connection at a time.
@@ -151,7 +153,7 @@ fn run_session(
                         request_id: msg.request_id,
                         session: session.clone(),
                         body,
-                        received: Instant::now(),
+                        received: ticks(),
                     });
                 }
             }
@@ -161,7 +163,7 @@ fn run_session(
 
 fn worker(rx: mpsc::Receiver<Job>, shared: &Shared, handler: &dyn Handler) {
     // The last Wake that failed: its generation, when it did, and why.
-    let mut failed: Option<(u64, Instant, String)> = None;
+    let mut failed: Option<(u64, Duration, String)> = None;
     for mut job in rx {
         // It is later now than when the host said how late it is.
         if let host_message::Body::Wake(Wake {
@@ -174,7 +176,7 @@ fn worker(rx: mpsc::Receiver<Job>, shared: &Shared, handler: &dyn Handler) {
         }) = &mut job.body
             && *t > 0
         {
-            *t += job.received.elapsed().as_nanos() as i64;
+            *t += ticks().saturating_sub(job.received).as_nanos() as i64;
         }
         let result = match &job.body {
             host_message::Body::Wake(w) => {
@@ -202,7 +204,7 @@ fn worker(rx: mpsc::Receiver<Job>, shared: &Shared, handler: &dyn Handler) {
                         w.generation
                     });
                     if let Err(why) = &done {
-                        failed = Some((w.generation, Instant::now(), why.clone()));
+                        failed = Some((w.generation, ticks(), why.clone()));
                     }
                     done
                 }
@@ -374,7 +376,7 @@ mod tests {
                     request_id: 1,
                     session: said.clone(),
                     body,
-                    received: Instant::now(),
+                    received: ticks(),
                 })
                 .unwrap();
                 std::thread::sleep(pause);

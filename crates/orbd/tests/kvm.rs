@@ -1675,6 +1675,49 @@ fn a_spawn_ends_once_amp_accepts_the_orb() {
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
 }
 
+/// After a sleep on disk the guest's clock is right: neither behind by the time that it slept,
+/// nor ahead by it.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn a_wake_sets_the_clock() {
+    let mut c = cluster(1);
+    let _vms = Vms(c.root().to_owned());
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "0");
+    c.start_all();
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let orb = orb_dir(&c);
+    wait_progress(&orb, (0, 0));
+    let mut wrong = Vec::new();
+    for _ in 0..3 {
+        assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+        std::thread::sleep(Duration::from_secs(10));
+        let before = counts(&orb);
+        assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
+        wait_progress(&orb, before);
+        // The counter prints the guest's time every second.
+        let guest: i64 = printed(&orb)
+            .lines()
+            .rev()
+            .find_map(|l| {
+                l.split_once("counter pid=")?
+                    .1
+                    .split_once(" t=")?
+                    .1
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .expect("a line of the counter");
+        let host = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+        eprintln!("the guest's clock is ahead by {} s", guest - host);
+        if (guest - host).abs() > 5 {
+            wrong.push(guest - host);
+        }
+    }
+    assert!(wrong.is_empty(), "ahead by {wrong:?} s");
+    assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+}
+
 /// The guest's services with watchdogs (3 minutes: journald, udevd) neither restart nor time
 /// out across a wake from RAM after longer than that, and the kernel reports no lockup or stall.
 #[test]

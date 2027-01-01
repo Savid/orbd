@@ -252,7 +252,8 @@ fn step_clock(unix_ns: i64) -> Result<(), String> {
         tv_sec: unix_ns.div_euclid(1_000_000_000) as _,
         tv_nsec: unix_ns.rem_euclid(1_000_000_000) as _,
     };
-    let before = std::time::SystemTime::now();
+    // As the kernel counts it: see `clock::ticks`.
+    let before = crate::clock::read(libc::CLOCK_REALTIME_COARSE);
     // SAFETY: valid timespec.
     if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } < 0 {
         return Err(format!(
@@ -260,10 +261,7 @@ fn step_clock(unix_ns: i64) -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
-    let skew_ms = (unix_ns / 1_000_000)
-        - before
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
+    let skew_ms = unix_ns / 1_000_000 - before.as_millis() as i64;
     log!("clock: stepped by {skew_ms} ms");
     Ok(())
 }
