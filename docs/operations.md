@@ -25,7 +25,7 @@ lacks disk needs you to delete sleeping orbs.
 | Crash or power cut | kept, except the last writes | lost |
 | Host lost, orb in the [store](store.md) | kept | kept on a [like host](store.md#keep-programs-across-hosts) |
 | Host lost, orb used since it was stored | as it was stored | same, if it woke less than a day ago |
-| Host lost, orb not in the store | lost | lost |
+| Host lost, orb [not stored yet](store.md#when-an-orb-is-stored) | lost | lost |
 | Coordinator lost without a copy, orb in the store | kept | lost |
 | Orb deleted, was in the store | for a day, by `orbd orb restore --deleted` | same |
 | Orb deleted, not in the store | lost | lost |
@@ -99,7 +99,9 @@ This needs a [store](store.md). If its programs would be lost on the other host,
 ## Reboot a host
 
 Run `docker stop orbd-agent`, reboot, then `docker start orbd-agent`. Orbs and their programs
-are kept.
+are kept. Meanwhile orbs that are [not in the store yet](store.md#when-an-orb-is-stored) cannot start: a
+message waits up to five minutes while the agent stops, then up to two and a half minutes until it is back,
+and is then refused. `orbd agent drain` before moves them all.
 
 ## Empty a host
 
@@ -116,7 +118,8 @@ docker exec -it orbd orbd agent drain host-1
 - Nothing is lost for it. An orb that cannot leave stays, and the output says why.
   `--lose-processes` also moves orbs whose programs cannot go on elsewhere.
 - Ctrl-C stops it after the present move. It needs the `-t` of `docker exec -it`. Run it again to go on.
-  `orbd agent open host-1` ends it.
+  `orbd agent open host-1` ends it. The sleeping orbs that were waiting for the store are still stored, one
+  after the other. A message for an orb of this host goes before them.
 - Without a store, and for orbs with `/dev/kvm`: push their work, then run
   `orbd orb delete --force <orb>`.
 
@@ -145,6 +148,8 @@ docker compose up -d coordinator    # only on its machine
 docker compose up -d agent          # then the next host, once `orbd status` shows this one connected
 ```
 
+- Orbs of a host that is down [and not in the store yet](store.md#when-an-orb-is-stored) start once it is back.
+  A message waits for that up to five minutes while the agent stops, and then up to two and a half minutes.
 - **Never `docker rm -f`, `docker kill` or `docker compose kill` an agent.** Its running orbs lose their
   programs.
 - **Never delete the volumes,** e.g. with `docker compose down -v`.

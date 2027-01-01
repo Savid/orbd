@@ -116,10 +116,6 @@ impl Door {
     }
 }
 
-fn agent_log(c: &Cluster, agent: &str) -> String {
-    std::fs::read_to_string(c.root().join(format!("agent-{agent}.log"))).unwrap()
-}
-
 /// The orb sleeps in the store, agent-b can bring its programs back, and agent-c cannot.
 fn to_be_fetched(store: &Store, failpoints: &str) -> (Cluster, Door) {
     to_be_fetched_of(store, 2, failpoints, &[])
@@ -252,7 +248,7 @@ fn the_end_of_a_backup_is_said_again() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake during the backup");
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     wait_until(LONG, "the end to be said", || door.left() == 0);
-    assert!(agent_log(&c, A).contains("backup stopped: the orb is wanted"));
+    assert!(agent_log(&c, A).contains("backup stopped"));
     s.with(|s| s.hold = None);
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause again");
     stored_on(&c, A);

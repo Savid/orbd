@@ -10,16 +10,21 @@
 //! doubt about it ([`backup::doubt`]) as that is recorded. If there is, the copy stays past its
 //! time, `orbd status` says so, and what needs the room is refused.
 //!
+//! An orb at rest that is not in the store yet takes room that nothing can have. So where there is
+//! little left, these are stored without the usual wait ([`Core::tick_room`]), before an orb has to
+//! be refused.
+//!
 //! While a copy is on its way out no orb starts from it. Only its host's word ends that.
 //!
 //! [`Handle::prove`]: crate::backend::fleet::backup::Handle::prove
 
-use super::core::{Core, Msg};
+use super::core::{Core, Msg, demand};
+use super::errand::at_rest;
 use super::hosts::name;
 use super::pull::Latest;
 use super::store;
 use crate::backend::CopyOrder;
-use crate::backend::fleet::backup;
+use crate::backend::fleet::backup::{self, Handle};
 use crate::model::*;
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -248,10 +253,55 @@ impl Core {
             }
         }
         store.copies_stay(stay.len(), stay.first().cloned());
+        self.tick_room(&store).await?;
         // What runs there may have grown.
         for at in hosts(&kept) {
             self.make_room(&at, None, 0).await?;
         }
+        Ok(())
+    }
+
+    /// Which hosts have no room for two more of the largest orbs that they get, or for one that they
+    /// refused of late, even if all copies there went: orbs at rest there are not to wait.
+    async fn tick_room(&self, store: &Handle) -> Result<()> {
+        let rest = self.db.call(|c| {
+            let orbs = store::live_orbs_created(c)?.into_iter().map(|(o, ..)| o);
+            let here = |o: &OrbRecord| matches!(o.location, Location::Fleet { .. }) && at_rest(o);
+            Ok(orbs.filter(here).map(|o| (o.location.clone(), o)).collect())
+        });
+        let rest: HashMap<Location, OrbRecord> = rest.await?;
+        let mut full = HashSet::new();
+        for (at, orb) in rest {
+            let host = self.orb_host(&at, &orb);
+            let Some(backend) = self.backend_of(&at) else {
+                continue;
+            };
+            // Nothing leaves one that does without the store.
+            let Some((_, limit)) = backend.disk(&at).filter(|_| host.store.is_some()) else {
+                continue;
+            };
+            let gets = |o: &&Offering| {
+                let runs = || backend.orb_host(&at, &o.spec.target)?.runs;
+                o.backend_id == *at.backend_id()
+                    && host.pool.as_ref() == Some(&o.pool)
+                    && runs() == Some(true)
+            };
+            let sizes = self.offerings.values().filter(gets);
+            let sizes = sizes.map(|o| demand(&self.policy, &o.spec).disk_bytes);
+            let largest = sizes.filter(|n| *n <= limit).max().unwrap_or(0);
+            let two = Some(largest.saturating_mul(2)).filter(|n| *n <= limit);
+            let refused = store.lacked(&name(&at), limit);
+            for (want, now) in [(two.unwrap_or(largest), false), (refused, true)] {
+                if want == 0 {
+                    continue;
+                }
+                let lacks = self.lacks(&at, None, want).await?;
+                if lacks > 0 && lacks > self.droppable(&at, None).await? {
+                    full.insert((name(&at), now));
+                }
+            }
+        }
+        store.make_room(full);
         Ok(())
     }
 
@@ -466,6 +516,23 @@ impl Core {
             && !self.errands.contains_key(&k.orb.id)
     }
 
+    /// How much `at` lacks to have `disk_bytes` free, for `orb` or a new one, besides its reserve
+    /// and what is held for the others.
+    async fn lacks(&self, at: &Location, orb: Option<OrbId>, disk_bytes: u64) -> Result<u64> {
+        let Some((disk, limit)) = self.backend_of(at).and_then(|b| b.disk(at)) else {
+            return Ok(0);
+        };
+        let (backend, pool) = (at.backend_id().to_string(), name(at));
+        let used = self
+            .db
+            .call(move |c| store::pool_used(c, &backend, &pool, orb))
+            .await?;
+        let held = used.held.disk_bytes + self.arriving(at, orb).disk_bytes + disk_bytes;
+        Ok((disk.reserve_bytes + held)
+            .saturating_sub(disk.free_bytes)
+            .max((disk.allocated_bytes + held).saturating_sub(limit)))
+    }
+
     /// `at` is to have `disk_bytes` free, for `orb` or a new one, besides its reserve and what is
     /// held for the others. If that needs copies to go, true: they do, and it is to be asked again.
     pub(super) async fn make_room(
@@ -474,18 +541,7 @@ impl Core {
         orb: Option<OrbId>,
         disk_bytes: u64,
     ) -> Result<bool> {
-        let Some((disk, limit)) = self.backend_of(at).and_then(|b| b.disk(at)) else {
-            return Ok(false);
-        };
-        let (backend, pool) = (at.backend_id().to_string(), name(at));
-        let used = self
-            .db
-            .call(move |c| store::pool_used(c, &backend, &pool, orb))
-            .await?;
-        let held = used.held.disk_bytes + self.arriving(at, orb).disk_bytes + disk_bytes;
-        let lacks = (disk.reserve_bytes + held)
-            .saturating_sub(disk.free_bytes)
-            .max((disk.allocated_bytes + held).saturating_sub(limit));
+        let lacks = self.lacks(at, orb, disk_bytes).await?;
         if lacks == 0 {
             return Ok(false);
         }

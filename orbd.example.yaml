@@ -57,7 +57,12 @@ orb_types:
 #  secret_access_key_file: /etc/orbd/tokens/s3
 #  key_file: /var/lib/orbd/backup.key # the default; without this file nothing there can be read
 #  ca_file: /etc/orbd/s3-ca.pem       # for https with an authority of your own
-#  after_secs: 120                    # how long an orb sleeps before it is stored
+#  # Every backup reads all that the orb has on its disk, however little has changed. So lower values of
+#  # the next two mean many more reads on the hosts' drives, and more load on them. In 10 hours of real
+#  # use, 50 backups within minutes of falling asleep read 1.4 TB to store 40 GB. Waiting an hour would
+#  # have left 3 backups and about 50 GB (worked out from the same log, not measured).
+#  after_secs: 3600                   # how long an orb sleeps before it is stored; 0: at once
+#  at_least_every_secs: 86400         # if it was not stored for so long, 2 minutes do; 0: no limit
 #  keep_copy_secs: 3600               # how long its host keeps it after that, for a fast wake
 #  warn_gib: 0                        # `orbd status` warns above this size; 0: never
 
@@ -75,7 +80,9 @@ orb_types:
 #  command: [/etc/orbd/start-hosts]
 #  timeout_secs: 180                  # how long an orb waits for a host, at most 200
 #  sleep_command: [/etc/orbd/stop-hosts]
-#  sleep_after_idle_secs: 7200        # how long no orb ran; no default
+#  sleep_after_idle_secs: 7200        # how long no orb ran; no default. Orbs are stored 2 minutes after
+#                                     # the last one fell asleep, whatever backup.after_secs says, so
+#                                     # leave time for that
 #  hook_timeout_secs: 120             # either command is killed after this
 
 # Hardly ever needed:
