@@ -1488,7 +1488,6 @@ fn set_agent_env(c: &mut Cluster, key: &str, value: &str) {
 }
 
 /// The dispatch job's output, both streams.
-#[cfg(target_os = "linux")]
 fn output(job: &Job) -> String {
     format!("{}{}", job.stdout, job.stderr)
 }
