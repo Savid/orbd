@@ -4241,6 +4241,8 @@ mod kept;
 mod mixed;
 #[path = "backup/rest.rs"]
 mod rest;
+#[path = "backup/starts.rs"]
+mod starts;
 
 /// `orbd agent drain agent-a`, in the background.
 fn drain(c: &Cluster) -> std::process::Child {

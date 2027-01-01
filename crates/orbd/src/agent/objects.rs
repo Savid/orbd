@@ -195,6 +195,13 @@ impl Signer for Signs {
         }
         *trouble = why;
     }
+    /// Nothing else would tell the coordinator, as a request that hangs asks for no other.
+    async fn still(&self, name: &str, what: &Digests) {
+        let why = || "it does not answer".to_owned();
+        self.contact.trouble().get_or_insert_with(why);
+        // The coordinator hears of it with the next one otherwise.
+        let _ = self.sign(name, Some(what)).await;
+    }
 }
 
 /// What all transfers of this host keep to together.

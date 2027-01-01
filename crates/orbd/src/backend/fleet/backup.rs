@@ -418,9 +418,14 @@ impl Early {
 
     /// When `orb` is to be stored, if it stays at rest: by what says so first, and not before it
     /// did.
-    fn due_ms(&self, orb: &OrbRecord, pace: Pace, saved: Saved) -> u64 {
+    fn due_ms(&self, orb: &OrbRecord, pace: Pace, saved: Saved, now_ms: u64) -> u64 {
         let ms = |d: Duration| d.as_millis() as u64;
         let at = orb.observation.observed_at_unix_ms;
+        // The clock was ahead, and nobody knows since when it is at rest.
+        let at = match at > now_ms.saturating_add(ms(SOON)) {
+            true => now_ms.saturating_sub(ms(pace.after)),
+            false => at,
+        };
         let soon = at.saturating_add(ms(pace.after.min(SOON)));
         let urgent = self.urgent.get(&orb.id).filter(|_| self.is_urgent(orb));
         let stored = orb.location.stored().is_some();
@@ -2467,7 +2472,7 @@ impl Inner {
                     }
                     unstored.insert(orb.id, orb.last_issued_generation);
                     let saved = Saved::new(last, created_ms);
-                    if early.due_ms(&orb, pace, saved) > now_ms {
+                    if early.due_ms(&orb, pace, saved, now_ms) > now_ms {
                         continue;
                     }
                     let too_old = pace.too_old(saved, now_ms);
@@ -3030,10 +3035,12 @@ impl Inner {
                 continue;
             }
             let saved = Saved::new(rows.get(&o.id), *created_ms);
-            let due_ms = now.early.due_ms(o, b.pace, saved);
+            let due_ms = now.early.due_ms(o, b.pace, saved, now_ms);
             let task = now.tasks.iter().find(|t| t.orb.id == o.id);
             let failed = now.failure(o).filter(|f| !f.why.is_empty());
             let trouble = task.and_then(|t| t.trouble.as_ref());
+            let lasts = |t: &&(String, Instant)| t.1.elapsed() >= crate::wait(TROUBLE);
+            let trouble = trouble.filter(lasts);
             let (count, why) = if !store::has_disk(o) {
                 continue;
             } else if o.location.stored().is_some() && task.is_none() && failed.is_none() {
@@ -3151,8 +3158,15 @@ impl Handle {
     }
     /// The same for a start that waits for it: how far that is, or why it is not to wait. That is
     /// also that the store takes nothing for a while, of this orb or of another that is stored
-    /// before it.
+    /// before it. Then its backup goes on, but makes way for others that are waited for.
     pub fn want(&self, orb: &OrbRecord) -> Result<&'static str, String> {
+        let how = self.wanted(orb);
+        if how.is_err() {
+            self.no_hurry(orb.id);
+        }
+        how
+    }
+    fn wanted(&self, orb: &OrbRecord) -> Result<&'static str, String> {
         if let Some(why) = self.hurry(orb) {
             return Err(why);
         }
@@ -3470,7 +3484,7 @@ mod tests {
         };
         // In how many seconds it is due.
         let due = |e: &Early, orb: &OrbRecord, after| {
-            let due = e.due_ms(orb, Pace { after, every: day }, saved(now));
+            let due = e.due_ms(orb, Pace { after, every: day }, saved(now), now);
             (due as i64 - now as i64) / 1000
         };
         let usual = Early::default();
@@ -3480,7 +3494,7 @@ mod tests {
         // Its last whole backup shows it as it was so many minutes ago.
         let old = |minutes: u64, every, after| {
             let pace = Pace { after, every };
-            let due = usual.due_ms(&orb, pace, saved(now - minutes * 60_000));
+            let due = usual.due_ms(&orb, pace, saved(now - minutes * 60_000), now);
             (due as i64 - now as i64) / 1000
         };
         assert_eq!(old(23 * 60, day, hour), 3540);
@@ -3550,7 +3564,14 @@ mod tests {
             at_ms: now,
             damaged_ms: since,
         };
-        assert_eq!(usual.due_ms(&lost, pace, damaged), since);
+        assert_eq!(usual.due_ms(&lost, pace, damaged, now), since);
+
+        // A clock that was a day ahead, and one that was set back by a little.
+        let mut ahead = orb.clone();
+        ahead.observation.observed_at_unix_ms = now + 86_400_000;
+        assert_eq!(due(&usual, &ahead, hour), 0);
+        ahead.observation.observed_at_unix_ms = now + 5_000;
+        assert_eq!(due(&usual, &ahead, hour), 3605);
     }
 
     /// What is in stores has to stay readable: a build that writes another format reads this one

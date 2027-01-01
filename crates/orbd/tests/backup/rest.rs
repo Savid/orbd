@@ -3,10 +3,10 @@
 
 use super::*;
 
-const HOUR: &str = "  after_secs: 3600\n";
+pub(super) const HOUR: &str = "  after_secs: 3600\n";
 
 /// amp-1 asleep on A, not stored for the next hour.
-fn resting(store: &Store, agents: &[&str]) -> Cluster {
+pub(super) fn resting(store: &Store, agents: &[&str]) -> Cluster {
     resting_with(store, agents, "")
 }
 /// `extra`: more lines of `backup:`.
@@ -22,7 +22,7 @@ fn since(c: &Cluster) -> u64 {
 }
 
 /// As if the orbs had been at rest since `secs` earlier than they were, while the coordinator is away.
-fn longer(c: &mut Cluster, secs: i64, agents: usize) {
+pub(super) fn longer(c: &mut Cluster, secs: i64, agents: usize) {
     c.kill_coordinator();
     let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
     let sql = "UPDATE orbs SET observation_json = json_set(observation_json,
@@ -37,9 +37,9 @@ fn status(c: &Cluster) -> serde_json::Value {
     serde_json::from_str(&c.admin(&["status", "--json"]).stdout).unwrap()
 }
 
-const BEGINS: &str = "backing an orb up";
+pub(super) const BEGINS: &str = "backing an orb up";
 
-fn backing_up(c: &Cluster) {
+pub(super) fn backing_up(c: &Cluster) {
     wait_until(LONG, "a backup under way", || c_log(c).contains(BEGINS));
 }
 

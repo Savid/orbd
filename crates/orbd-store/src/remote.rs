@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 /// Without a byte in either direction.
 const STALL: Duration = Duration::from_secs(120);
 const CONNECT: Duration = Duration::from_secs(20);
+/// After this long without one, whoever signs is told ([`Signer::still`]).
+const STILL: Duration = Duration::from_secs(10);
 /// How a body is cut up, so that it can be paced.
 const PIECE: usize = 32 << 10;
 /// Tries that are refused, not failed, before it is given up.
@@ -63,6 +65,8 @@ pub trait Signer: Send + Sync {
     async fn get(&self, name: &str) -> Result<Signed>;
     /// How each request ended.
     fn tried(&self, _error: Option<&anyhow::Error>) {}
+    /// This one, to store something, has made no progress for a while. It goes on.
+    async fn still(&self, _name: &str, _what: &Digests) {}
 }
 
 /// The store's answer to a request it did not do.
@@ -101,20 +105,21 @@ impl Beat {
     fn beat(&self) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
+    /// Once nothing has moved for so long.
+    async fn still(&self, time: Duration) {
+        loop {
+            let since = self.0.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+            let Some(left) = time.checked_sub(since) else {
+                return;
+            };
+            tokio::time::sleep(left + Duration::from_millis(1)).await;
+        }
+    }
     /// `f`, unless nothing moves for `stall`.
     async fn during<T>(&self, stall: Duration, f: impl Future<Output = Result<T>>) -> Result<T> {
-        let still = async {
-            loop {
-                let since = self.0.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
-                let Some(left) = stall.checked_sub(since) else {
-                    return;
-                };
-                tokio::time::sleep(left + Duration::from_millis(1)).await;
-            }
-        };
         tokio::select! {
             r = f => r,
-            () = still => anyhow::bail!("nothing moved for {} seconds", stall.as_secs()),
+            () = self.still(stall) => anyhow::bail!("nothing moved for {} seconds", stall.as_secs()),
         }
     }
 }
@@ -196,7 +201,19 @@ impl<S: Signer> Remote<S> {
         body: Option<Bytes>,
         most: u64,
     ) -> Result<Bytes> {
-        let beat = Beat::new();
+        self.send_by(&Beat::new(), method, s, range, body, most)
+            .await
+    }
+
+    async fn send_by(
+        &self,
+        beat: &Beat,
+        method: Method,
+        s: &Signed,
+        range: Option<Range<u64>>,
+        body: Option<Bytes>,
+        most: u64,
+    ) -> Result<Bytes> {
         let mut r = self.http.request(method, &s.url);
         for (k, v) in &s.headers {
             r = r.header(k, v);
@@ -299,7 +316,16 @@ impl<S: Signer> Remote<S> {
         self.retried(|| async {
             let s = self.signer.put(name, &what).await?;
             let data = Some(data.clone());
-            self.send(Method::PUT, &s, None, data, 1 << 20).await
+            let beat = Beat::new();
+            let tell = async {
+                beat.still(STILL).await;
+                self.signer.still(name, &what).await;
+                std::future::pending().await
+            };
+            tokio::select! {
+                r = self.send_by(&beat, Method::PUT, &s, None, data, 1 << 20) => r,
+                never = tell => never,
+            }
         })
         .await
         .map(|_| ())
