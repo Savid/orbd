@@ -54,6 +54,7 @@ fn the_defaults_in_the_example_are_those_of_the_code() {
         "running_orb_disk_headroom_gib",
         "region",
         "after_secs",
+        "at_least_every_secs",
         "keep_copy_secs",
         "warn_gib",
         "auto_stop_secs",

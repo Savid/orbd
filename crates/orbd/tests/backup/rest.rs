@@ -7,7 +7,11 @@ const HOUR: &str = "  after_secs: 3600\n";
 
 /// amp-1 asleep on A, not stored for the next hour.
 fn resting(store: &Store, agents: &[&str]) -> Cluster {
-    let c = asleep_with(store, agents, 2, HOUR);
+    resting_with(store, agents, "")
+}
+/// `extra`: more lines of `backup:`.
+fn resting_with(store: &Store, agents: &[&str], extra: &str) -> Cluster {
+    let c = asleep_with(store, agents, 2, &format!("{HOUR}{extra}"));
     store_open(&c);
     c
 }
@@ -259,5 +263,92 @@ fn a_damaged_orb_does_not_wait() {
     wait_until(Duration::from_secs(400), "it to be whole", || {
         let status = c.admin(&["status"]).stdout;
         !status.contains("missing something in the store")
+    });
+}
+
+/// `amp-1`, which this agent puts to sleep with `failpoints`, was created so many hours ago.
+fn created(c: &mut Cluster, hours: i64, failpoints: &str) {
+    c.kill_agent(A);
+    c.kill_coordinator();
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    let sql = "UPDATE orbs SET created_ms = created_ms - ?1";
+    assert_eq!(db.execute(sql, [hours * 3_600_000]).unwrap(), 1);
+    drop(db);
+    c.start_coordinator("");
+    c.start_agent(A, failpoints);
+    c.wait_connected(1);
+}
+
+/// One that is always woken within the hour is stored once a day all the same, after two minutes.
+/// Then the day begins anew, also for a coordinator that restarts.
+#[test]
+fn an_orb_is_stored_once_a_day() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A]);
+    created(&mut c, 23, "");
+    longer(&mut c, 180, 1);
+    std::thread::sleep(A_WHILE * 2);
+    assert_eq!(status(&c)["backups"]["resting"], 1);
+    created(&mut c, 2, "");
+    wait_backup(&c);
+
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    longer(&mut c, 180, 1);
+    std::thread::sleep(A_WHILE * 2);
+    assert_eq!(status(&c)["backups"]["resting"], 1, "stored a moment ago");
+    // That was yesterday.
+    c.kill_coordinator();
+    let db = rusqlite::Connection::open(c.root().join("coordinator/coordinator.sqlite")).unwrap();
+    let sql = "UPDATE backups SET rest_ms = rest_ms - 86400000";
+    assert!(db.execute(sql, []).unwrap() > 0);
+    drop(db);
+    c.start_coordinator("");
+    c.wait_connected(1);
+    wait_backup(&c);
+}
+
+/// For that, a sleep held in RAM is not written to disk before its time, until two days have
+/// passed.
+#[test]
+fn a_held_sleep_is_written_after_two_days() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A]);
+    longer(&mut c, 180, 1);
+    // It says once that it is held, for another ten minutes: an order to write it asks that first.
+    let held = "agent::hold::left=1*return(600)";
+    created(&mut c, 25, held);
+    wait_until(LONG, "that it is held", || {
+        let why = info(&c)["no_backup"].to_string();
+        why.contains("it sleeps in RAM")
+    });
+    std::thread::sleep(A_WHILE * 2);
+    assert_ne!(info(&c)["backup_current"], true);
+    created(&mut c, 24, held);
+    wait_backup(&c);
+}
+
+/// As often as the setting says, or never.
+#[test]
+fn how_often_at_least_is_a_setting() {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let store = Store::new("");
+            let mut c = resting_with(&store, &[A], "  at_least_every_secs: 604800\n");
+            longer(&mut c, 180, 1);
+            created(&mut c, 6 * 24, "");
+            std::thread::sleep(A_WHILE * 2);
+            assert_eq!(status(&c)["backups"]["resting"], 1);
+            created(&mut c, 24, "");
+            wait_backup(&c);
+        });
+        s.spawn(|| {
+            let store = Store::new("");
+            let mut c = resting_with(&store, &[A], "  at_least_every_secs: 0\n");
+            longer(&mut c, 180, 1);
+            created(&mut c, 1000 * 24, "");
+            std::thread::sleep(A_WHILE * 2);
+            assert_eq!(status(&c)["backups"]["resting"], 1);
+        });
     });
 }

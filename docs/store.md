@@ -53,22 +53,41 @@ there, orbs of other hosts start from their disks.
 
 ## When an orb is stored
 
-Once it has slept for an hour (`backup.after_secs`). Most orbs are woken before that, and storing one reads
-its whole disk. Until then `orbd status` counts it as not stored yet, which is no problem.
+Two settings under `backup:` decide that:
 
-It is stored at once if it is moved or its agent is drained, if it is to start and its host has no room for it
-but another one does, if its host would not start it, and if the disk of its host is nearly full. An orb that
-stopped instead of falling asleep, one of which the store lost something, and all orbs once
+- `after_secs` (an hour): an orb is stored once it has slept for so long. Most are woken before that.
+  `0` stores each as soon as it sleeps.
+- `at_least_every_secs` (a day): an orb that always wakes earlier would never be stored. So if its last
+  backup is older than this, two minutes of sleep are enough. `0` is no limit: such an orb is then not
+  stored at all, unless something needs it. It cannot be shorter than `after_secs`.
+
+**Every backup reads all that the orb has on its disk, however little has changed.** So lower values of
+either mean many more reads on the host's drive, and more load on it. An example, from 10 hours of real use:
+when orbs were stored within minutes of falling asleep, 50 backups read 1.4 TB to store 40 GB. Waiting an hour
+would have left 3 backups and about 50 GB. That second figure is worked out from the same log, not measured,
+and backups for the daily limit, or because something needs an orb, come on top.
+
+**If a host is lost, so is what its orbs did since they were last stored.** With the defaults that is usually
+about a day at most, for an orb that is used all day, but it can be more:
+
+- An orb that runs on, or never sleeps for two minutes, is not stored. Nor is one that always wakes before
+  its backup is done.
+- An agent may hold a sleep in RAM first (`ORBD_SLEEP_HOLD_MINUTES`). It is stored once that is over, and
+  after two days (twice `at_least_every_secs`) without waiting for it.
+
+While a host is away, orbs that are not stored yet cannot start elsewhere.
+
+An orb is stored at once if it is moved or its agent is drained, if it is to start and its host has no room
+for it but another one does, if its host would not start it, and if the disk of its host is nearly full. An
+orb that stopped instead of falling asleep, one of which the store lost something, and all orbs once
 `wake.sleep_command` is about to run are stored after two minutes.
 
-**If a host is lost, so is what its orbs did since they were last stored.** With an hour that is up to an hour
-of sleep more than if they were stored at once. An orb that is woken more often than that is not stored at all
-in between, however long it has been in use. And while a host is away, orbs that are not stored yet cannot
-start elsewhere. `after_secs: 0` stores each orb as soon as it sleeps.
+Until an orb is stored, `orbd status` counts it as not stored yet, which is no problem, and
+`orbd orb list --json` says when it will be.
 
 ## What stays on its host
 
-- Orbs that run, and those that fell asleep in the last hour
+- Orbs that run, and those that are [not stored yet](#when-an-orb-is-stored)
 - Orbs with `/dev/kvm`, orbs on Macs, and orbs on Boat
 - Orbs that started on an agent with `ORBD_STORE=off`: they are not backed up
 

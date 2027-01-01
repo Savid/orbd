@@ -91,7 +91,6 @@ impl Orbs for OrbsService {
     ) -> Result<Response<pb::ListOrbsResponse>, Status> {
         let live = self.live().await?;
         let snap = self.snapshot(&live, RECENT_COMMANDS).await?;
-        let records: Vec<OrbRecord> = live.iter().map(|(o, ..)| o.clone()).collect();
         let orbs = self.infos(&snap, &live).await;
         let missing = super::on_missing_backends(&live, |b| self.backends.contains_key(b));
         let unconfirmed = match self.backups.is_configured() {
@@ -123,7 +122,7 @@ impl Orbs for OrbsService {
                 .as_ref()
                 .and_then(|t| t.error())
                 .unwrap_or_default(),
-            backups: self.backups.status(&records, &snap.backups).1,
+            backups: self.backups.status(&live, &snap.backups).1,
             unknown: self
                 .unknown
                 .lock()
@@ -684,7 +683,7 @@ impl OrbsService {
             HashMap::new();
         let mut out = Vec::with_capacity(orbs.len());
         let records: Vec<OrbRecord> = orbs.iter().map(|(o, ..)| o.clone()).collect();
-        let without = self.backups.status(&records, &snap.backups).0;
+        let without = self.backups.status(orbs, &snap.backups).0;
         let WouldWake {
             mut refused,
             droppable,
