@@ -6,6 +6,7 @@
 #   orbd-test-nested   a nested KVM guest (QEMU as `user`) printing `l2: l2counter n=<n>`
 #   orbd-test-marker   `marker created|present <id>`: a disk's identity, kept by snapshots
 #   orbd-test-dns      `stale-dns: ...`: leaves resolv.conf as a killed tailscaled would
+#   orbd-test-ntp      an NTP server on 127.0.0.1, the only one that timesyncd asks here
 #   orbd-test-security `security: <name>=<value>`: LSMs, hardening sysctls, and what an
 #                      unprivileged process may do (ptrace, dmesg, user namespaces)
 #
@@ -17,9 +18,9 @@
 set -euo pipefail
 arch="${ARCH:-x86_64}"
 case "$arch" in
-x86_64) nested=1 console=ttyS0 packages=systemd-sysv,qemu-system-x86,passwd,login,sed ;;
+x86_64) nested=1 console=ttyS0 packages=systemd-sysv,systemd-timesyncd,qemu-system-x86,passwd,login,sed ;;
 # Hypervisor.framework gives orbs no /dev/kvm: no nested guest.
-arm64) nested=0 console=ttyAMA0 packages=systemd-sysv,passwd,login,sed ;;
+arm64) nested=0 console=ttyAMA0 packages=systemd-sysv,systemd-timesyncd,passwd,login,sed ;;
 *) echo "unsupported ARCH=$arch (x86_64 or arm64)" >&2; exit 1 ;;
 esac
 if [ "$(id -u)" = 0 ]; then
@@ -36,7 +37,7 @@ work=$(mktemp -d)
 chmod 0755 "$work"   # read by the unprivileged namespace root
 trap 'rm -rf "$work"' EXIT
 
-units="orbd-guest.service amp-headless-bootstrap.service orbd-test-counter.service orbd-test-marker.service orbd-test-dns.service orbd-test-security.service orbd-test-watchdog.service"
+units="orbd-guest.service amp-headless-bootstrap.service orbd-test-counter.service orbd-test-marker.service orbd-test-dns.service orbd-test-security.service orbd-test-watchdog.service orbd-test-root.service"
 nested_hooks=()
 if [ "$nested" = 1 ]; then
     # Nested (L2) guest: the same kernel (built without initrd support) booting a tiny

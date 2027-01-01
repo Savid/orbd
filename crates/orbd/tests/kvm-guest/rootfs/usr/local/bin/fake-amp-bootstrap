@@ -1,6 +1,47 @@
 #!/bin/bash
 # Stands in for `amp orb bootstrap`: proves the credentials arrived, never prints them.
 echo "fake-amp-bootstrap: ORB_TOKEN has ${#ORB_TOKEN} chars"
+# As Amp's does: a token that Amp refuses (E2E_TOKEN=refused) ends it; one that Amp accepts
+# is followed by its pid file. If that token has expired by the guest's clock (expired), the
+# file goes again at once, and the exit code is 0. Two that Amp's is not, but could be: one
+# that writes no file (quiet), and one that writes it before Amp refuses the token (early).
+pid_file=$HOME/.cache/amp/pids/headless-bootstrap.pid
+write_pid_file() {
+    mkdir -p "${pid_file%/*}"
+    echo "{\"pid\":$$,\"processIdentity\":\"linux:test:1\"$1}" >"$pid_file"
+}
+# E2E_EVAL="<bash>": what a hostile or broken bootstrap does before that.
+[ -n "$E2E_EVAL" ] && eval "$E2E_EVAL"
+case "$E2E_TOKEN" in
+refused) exit 1 ;;
+quiet) ;;
+early)
+    write_pid_file
+    sleep 1
+    exit 1
+    ;;
+expired)
+    write_pid_file ",\"credentialExpiresAt\":$(($(date +%s) - 60))000"
+    sleep 0.04
+    rm "$pid_file"
+    exit 0
+    ;;
+# Accepted, but it ends soon after.
+late)
+    write_pid_file ",\"credentialExpiresAt\":$(($(date +%s) + 3600))000"
+    sleep 1
+    rm "$pid_file"
+    exit 1
+    ;;
+# As expired, but the time in the file does not tell.
+brief)
+    write_pid_file ",\"credentialExpiresAt\":$(($(date +%s) + 3600))000"
+    sleep 0.1
+    rm "$pid_file"
+    exit 0
+    ;;
+*) write_pid_file ",\"credentialExpiresAt\":$(($(date +%s) + 3600))000" ;;
+esac
 # Active LSMs, read as the unprivileged user (needs securityfs, which systemd mounts).
 echo "guest lsm: $(cat /sys/kernel/security/lsm 2>&1)"
 # Landlock ABI version: landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION),

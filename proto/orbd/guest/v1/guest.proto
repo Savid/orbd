@@ -47,7 +47,8 @@ message PrepareSleep {}
 // steps the wall clock, applies network/DNS, writes the env to the bootstrap env file
 // (0600, owner user), on cold boot stops a stale amp-headless.service, restarts
 // amp-headless-bootstrap.service (falling back to `amp orb bootstrap` only when that unit
-// is not-found, logged), waits until it stays up, and acks the generation.
+// is not-found, logged), waits until Amp accepted the orb's token (or, if nothing says so,
+// until the unit stayed up for 5 s), and acks the generation.
 message Wake {
   uint64 generation = 1;
   int64 current_time_unix_ns = 2;

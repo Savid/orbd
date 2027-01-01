@@ -12,6 +12,7 @@ publish.workspace = true
 orbd-proto.workspace = true
 libc = "0.2"
 prost.workspace = true
+serde_json.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

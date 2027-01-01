@@ -12,11 +12,15 @@ use crate::transport::{Connector, Session};
 use prost::Message;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 pub const MAX_FRAME: usize = 64 * 1024;
 const GENERATION_FILE: &str = "/run/orbd-guest/generation";
+/// The most that a message is taken to have waited for the one before it: a bound on what a
+/// clock that jumps after a memory restore can add. Hardly any waits for longer. One that does,
+/// behind a slow boot and a systemd that does not answer, leaves the clock behind by the rest.
+const MAX_WAITED: Duration = Duration::from_secs(120);
 
 struct Shared {
     /// Highest acked Wake generation since boot. Kept in /run (tmpfs) so it survives a
@@ -174,7 +178,7 @@ fn worker(rx: mpsc::Receiver<Job>, shared: &Shared, handler: &dyn Handler) {
         }) = &mut job.body
             && *t > 0
         {
-            *t += job.received.elapsed().as_nanos() as i64;
+            *t += job.received.elapsed().min(MAX_WAITED).as_nanos() as i64;
         }
         let result = match &job.body {
             host_message::Body::Wake(w) => {
@@ -318,7 +322,6 @@ fn send(session: &Arc<dyn Session>, request_id: u64, body: guest_message::Body) 
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use std::time::Duration;
 
     const SLOW: Duration = Duration::from_millis(300);
 

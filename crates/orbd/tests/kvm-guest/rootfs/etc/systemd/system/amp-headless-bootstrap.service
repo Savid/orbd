@@ -6,6 +6,7 @@ User=user
 EnvironmentFile=/home/user/.config/amp/headless-bootstrap.env
 ExecStart=/usr/local/bin/fake-amp-bootstrap
 StandardOutput=file:/dev/console
+StandardError=journal
 Restart=on-failure
 
 [Install]

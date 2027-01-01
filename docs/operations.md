@@ -12,6 +12,17 @@ docker logs orbd         # the coordinator
 docker logs orbd-agent   # the agent, on its host
 ```
 
+If Amp says that an orb runs, but its agent does not answer, look at these:
+
+```sh
+docker exec orbd-agent tail -n 100 /var/lib/orbd/orbs/<id>/logs/console.log   # on its host
+cat ~/.cache/amp/logs/headless-bootstrap.log   # in the orb: why Amp's program started or ended
+cat ~/.cache/amp/logs/headless.log             # in the orb: what Amp's agent does
+```
+
+`orbd orb show` names the `<id>`, as the orb's directory on the agent. The console also says so if Amp's
+program in the orb ended just after a wake.
+
 If an orb does not wake, its host usually lacks memory: run `orbd orb pause <orb>` on one that you do not
 need. With a [store](store.md), a sleeping orb goes to another host by itself. Without one, a host that
 lacks disk needs you to delete sleeping orbs.
