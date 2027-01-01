@@ -1179,6 +1179,12 @@ impl Core {
         {
             return Ok(Step::Waiting);
         }
+        if let (Err(r), Some(o)) = (&planned, &orb)
+            && head.action.starts()
+            && self.goes_by_the_store(head, o, r).await?
+        {
+            return Ok(Step::Waiting);
+        }
         let wakes =
             spawn && self.waker.is_some() && self.on_fleet(orb.as_ref(), offering.as_ref(), true);
         let plan = match planned {
@@ -1477,7 +1483,7 @@ impl Core {
     /// Whether the coordinator's refusal `r` of an orb at `location` says that host
     /// cannot take it now: no room or unable to run it, or gone (disconnected) well
     /// beyond a restart ([`HOST_GONE`]) or removed. Not while it restarts or drains.
-    fn host_cannot_take(&self, r: &Refusal, location: &Location) -> bool {
+    pub(super) fn host_cannot_take(&self, r: &Refusal, location: &Location) -> bool {
         match r.code {
             FailureCode::InsufficientMemory
             | FailureCode::InsufficientDisk
@@ -2004,6 +2010,7 @@ impl Core {
                 let need = wake_demand(&self.policy, template, &orb.observation.state, release);
                 let used = self.pool_used(&cand, Some(orb.id)).await?;
                 let short = shortfalls(&cand, &used, need);
+                self.note_lack(&cand.location, &short, need);
                 if let Some(first) = short.first() {
                     return Ok(Err(refuse(
                         first.0,
@@ -2143,6 +2150,7 @@ impl Core {
             .saturating_add(only.map_or(0, |o| o.disk_bytes));
         let mut fitting: Vec<Fit> = Vec::new();
         let mut refusals: Vec<(String, Vec<(FailureCode, String)>)> = Vec::new();
+        let mut lacking = Vec::new();
         let short_too = only.is_some_and(|o| o.short_too);
         for mut cand in available {
             if let Some(m) = cand.memory.as_mut().filter(|_| short_too) {
@@ -2186,10 +2194,14 @@ impl Core {
                     avoided,
                 });
             } else {
+                lacking.push((cand.location.clone(), short.clone()));
                 refusals.push((cand.capacity_pool.clone(), short));
             }
         }
         if fitting.is_empty() {
+            for (at, short) in &lacking {
+                self.note_lack(at, short, demand);
+            }
             let mut hosts: Vec<String> = refusals
                 .iter()
                 .map(|(pool, short)| format!("{pool}: {}", describe(short)))
@@ -2212,6 +2224,15 @@ impl Core {
         let (chosen, passed_over) = choose(fitting, snap_key.is_some());
         seen.holder_passed_over = seen.holder_passed_over.or(passed_over);
         Ok(Ok((chosen, demand, offering.spec.clone())))
+    }
+
+    /// The host at `at` lacks `short` for an orb that needs `need`: if that is room on its disk,
+    /// some is made for the next try.
+    fn note_lack(&self, at: &Location, short: &[(FailureCode, String)], need: Resources) {
+        let disk = |(code, _): &(FailureCode, String)| *code == FailureCode::InsufficientDisk;
+        if let Some(b) = self.backups.as_ref().filter(|_| short.iter().any(disk)) {
+            b.lacks_room(super::hosts::name(at), need.disk_bytes);
+        }
     }
 
     /// The most that waking one of the orbs recently asleep or stopped on a host needs, of each
@@ -2755,6 +2776,15 @@ impl Core {
                 if ack {
                     self.ack(&cmd.location, key);
                 }
+                if matches!(cmd.action, Action::Spawn | Action::Resume)
+                    && (outcome.result.as_ref()).is_err_and(|f| f.code != FailureCode::Cancelled)
+                    && super::errand::at_rest(&orb)
+                    && let Some(b) = &self.backups
+                {
+                    // Its host would not start it. Others can once it is in the store; why it
+                    // cannot get there, `orbd status` says.
+                    b.want(&orb);
+                }
                 self.evaluate(&ep, &aid).await;
                 return Ok(());
             }
@@ -3003,6 +3033,9 @@ impl Core {
                 .iter()
                 .any(|(pool, u)| pool.starts_with(&fleet) && u.running > 0);
             w.tick(fleet_jobs || running);
+            if let Some(b) = &self.backups {
+                b.idle(w.idle());
+            }
         }
         metrics::gauge!("orbd_queue_depth").set(queued as f64);
         metrics::gauge!("orbd_active_commands").set(active as f64);

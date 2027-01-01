@@ -25,7 +25,7 @@ lacks disk needs you to delete sleeping orbs.
 | Crash or power cut | kept, except the last writes | lost |
 | Host lost, orb in the [store](store.md) | kept | kept on a [like host](store.md#keep-programs-across-hosts) |
 | Host lost, orb used since it was stored | as it was stored | same, if it woke less than a day ago |
-| Host lost, orb not in the store | lost | lost |
+| Host lost, orb [not stored yet](store.md#when-an-orb-is-stored) | lost | lost |
 | Coordinator lost without a copy, orb in the store | kept | lost |
 | Orb deleted, was in the store | for a day, by `orbd orb restore --deleted` | same |
 | Orb deleted, not in the store | lost | lost |

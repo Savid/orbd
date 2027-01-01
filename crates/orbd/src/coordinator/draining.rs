@@ -240,7 +240,7 @@ impl Core {
 
     /// Where `orb`, which runs, goes from its agent, and whether that is in the pool that its own
     /// overflows into: with its programs if it can, as if it woke from the store.
-    async fn elsewhere(
+    pub(super) async fn elsewhere(
         &self,
         orb: &OrbRecord,
         lose_processes: bool,

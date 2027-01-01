@@ -10,16 +10,21 @@
 //! doubt about it ([`backup::doubt`]) as that is recorded. If there is, the copy stays past its
 //! time, `orbd status` says so, and what needs the room is refused.
 //!
+//! An orb at rest that is not in the store yet takes room that nothing can have. So where there is
+//! little left, these are stored without the usual wait ([`Core::tick_room`]), before an orb has to
+//! be refused.
+//!
 //! While a copy is on its way out no orb starts from it. Only its host's word ends that.
 //!
 //! [`Handle::prove`]: crate::backend::fleet::backup::Handle::prove
 
-use super::core::{Core, Msg};
+use super::core::{Core, Msg, demand};
+use super::errand::at_rest;
 use super::hosts::name;
 use super::pull::Latest;
 use super::store;
 use crate::backend::CopyOrder;
-use crate::backend::fleet::backup;
+use crate::backend::fleet::backup::{self, Handle};
 use crate::model::*;
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -248,10 +253,34 @@ impl Core {
             }
         }
         store.copies_stay(stay.len(), stay.first().cloned());
+        self.tick_room(&store).await?;
         // What runs there may have grown.
         for at in hosts(&kept) {
             self.make_room(&at, None, 0).await?;
         }
+        Ok(())
+    }
+
+    /// Which hosts have no room for two more of the largest orbs, or for one that they refused of
+    /// late, even if all copies there went: orbs at rest there are to be stored now.
+    async fn tick_room(&self, store: &Handle) -> Result<()> {
+        let rest = self.db.call(|c| {
+            let orbs = store::live_orbs_created(c)?.into_iter().map(|(o, ..)| o);
+            let here = |o: &OrbRecord| matches!(o.location, Location::Fleet { .. }) && at_rest(o);
+            Ok(orbs.filter(here).map(|o| o.location).collect())
+        });
+        let rest: HashSet<Location> = rest.await?;
+        let largest = self.offerings.values();
+        let largest = largest.map(|o| demand(&self.policy, &o.spec).disk_bytes);
+        let usual = largest.max().unwrap_or_default().saturating_mul(2);
+        let mut full = HashSet::new();
+        for at in rest {
+            let want = usual.max(store.lacked(&name(&at)));
+            if self.lacks(&at, None, want).await? > self.droppable(&at, None).await? {
+                full.insert(name(&at));
+            }
+        }
+        store.make_room(full);
         Ok(())
     }
 
@@ -466,6 +495,23 @@ impl Core {
             && !self.errands.contains_key(&k.orb.id)
     }
 
+    /// How much `at` lacks to have `disk_bytes` free, for `orb` or a new one, besides its reserve
+    /// and what is held for the others.
+    async fn lacks(&self, at: &Location, orb: Option<OrbId>, disk_bytes: u64) -> Result<u64> {
+        let Some((disk, limit)) = self.backend_of(at).and_then(|b| b.disk(at)) else {
+            return Ok(0);
+        };
+        let (backend, pool) = (at.backend_id().to_string(), name(at));
+        let used = self
+            .db
+            .call(move |c| store::pool_used(c, &backend, &pool, orb))
+            .await?;
+        let held = used.held.disk_bytes + self.arriving(at, orb).disk_bytes + disk_bytes;
+        Ok((disk.reserve_bytes + held)
+            .saturating_sub(disk.free_bytes)
+            .max((disk.allocated_bytes + held).saturating_sub(limit)))
+    }
+
     /// `at` is to have `disk_bytes` free, for `orb` or a new one, besides its reserve and what is
     /// held for the others. If that needs copies to go, true: they do, and it is to be asked again.
     pub(super) async fn make_room(
@@ -474,18 +520,7 @@ impl Core {
         orb: Option<OrbId>,
         disk_bytes: u64,
     ) -> Result<bool> {
-        let Some((disk, limit)) = self.backend_of(at).and_then(|b| b.disk(at)) else {
-            return Ok(false);
-        };
-        let (backend, pool) = (at.backend_id().to_string(), name(at));
-        let used = self
-            .db
-            .call(move |c| store::pool_used(c, &backend, &pool, orb))
-            .await?;
-        let held = used.held.disk_bytes + self.arriving(at, orb).disk_bytes + disk_bytes;
-        let lacks = (disk.reserve_bytes + held)
-            .saturating_sub(disk.free_bytes)
-            .max((disk.allocated_bytes + held).saturating_sub(limit));
+        let lacks = self.lacks(at, orb, disk_bytes).await?;
         if lacks == 0 {
             return Ok(false);
         }

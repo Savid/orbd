@@ -57,7 +57,7 @@ orb_types:
 #  secret_access_key_file: /etc/orbd/tokens/s3
 #  key_file: /var/lib/orbd/backup.key # the default; without this file nothing there can be read
 #  ca_file: /etc/orbd/s3-ca.pem       # for https with an authority of your own
-#  after_secs: 120                    # how long an orb sleeps before it is stored
+#  after_secs: 3600                   # how long an orb sleeps before it is stored; 0: at once
 #  keep_copy_secs: 3600               # how long its host keeps it after that, for a fast wake
 #  warn_gib: 0                        # `orbd status` warns above this size; 0: never
 

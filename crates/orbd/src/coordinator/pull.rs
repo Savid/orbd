@@ -14,6 +14,7 @@
 use super::core::{
     Core, Only, PlacementReport, Refusal, Seen, Step, demand, overflows, plus, refuse,
 };
+use super::errand::at_rest;
 use super::freeing::Unshown;
 use super::hosts::{RESEND, name};
 use super::store;
@@ -261,6 +262,41 @@ impl Core {
         waits
     }
 
+    /// Whether `head`, a start of `orb`, at rest on its host and not in the store yet, is to wait
+    /// until it is: its host refused it with `no`, and another one would take it from there, as it
+    /// is. That one is chosen only then.
+    pub(super) async fn goes_by_the_store(
+        &mut self,
+        head: &Req,
+        orb: &OrbRecord,
+        no: &Refusal,
+    ) -> Result<bool> {
+        let Some(store) = self.backups.clone().filter(|s| s.is_configured()) else {
+            return Ok(false);
+        };
+        if orb.location.stored().is_some()
+            || !at_rest(orb)
+            || !store.is_ready()
+            || !self.host_cannot_take(no, &orb.location)
+        {
+            return Ok(false);
+        }
+        if self.elsewhere(orb, !asleep(orb)).await?.is_err() {
+            // One that could take it may not be back yet.
+            let target = &orb.spec.template.target;
+            return Ok(self.settling() && self.may_come(orb.location.backend_id(), target));
+        }
+        if store.want(orb).is_some() {
+            return Ok(false);
+        }
+        let at = name(&orb.location);
+        self.say_awaited(
+            head,
+            format!("the store, for another host to wake it: {at} has no room for it now"),
+        );
+        Ok(true)
+    }
+
     /// Whether `orb`, which is in the store, would wake now, by what decides it for a job that
     /// starts it. Changes nothing.
     pub(super) async fn would_wake(
@@ -496,7 +532,8 @@ impl Core {
         self.send_progress(inv, m);
     }
 
-    /// If `head` is a start of an orb that only the store has: what it waited for.
+    /// If `head` is a start of an orb that only the store has, or is to have first: what it waited
+    /// for.
     pub(super) async fn kept_by_the_store(&self, head: &Req) -> Result<Option<String>> {
         let (ep, amp) = (head.amp_endpoint.clone(), head.amp_orb_id.clone());
         let get = move |c: &mut _| store::get_orb_by_identity(c, ep.as_str(), amp.as_str());
@@ -505,9 +542,13 @@ impl Core {
             true => self.db.call(get).await?,
             false => None,
         };
+        let awaited = self.pulls.awaited.get(&head.invocation_id);
+        let awaited = awaited.map(|(_, who)| {
+            format!("the orb waited for {who}: send the message again in a few minutes")
+        });
         let v = orb.as_ref().and_then(|o| o.location.stored().cloned());
         let Some((orb, v)) = orb.zip(v) else {
-            return Ok(None);
+            return Ok(awaited.filter(|_| starts));
         };
         let trip = self.pulls.trips.get(&orb.id).map(|t| name(&t.at));
         let problem = self.backups.as_ref().and_then(|b| b.problem());
@@ -522,12 +563,7 @@ impl Core {
                 Some(m)
             }
             (None, Some(at)) => Some(format!("{at} still fetches the orb from the store")),
-            (None, None) => {
-                let awaited = self.pulls.awaited.get(&head.invocation_id);
-                awaited.map(|(_, who)| {
-                    format!("the orb waited for {who}: send the message again in a few minutes")
-                })
-            }
+            (None, None) => awaited,
         })
     }
 

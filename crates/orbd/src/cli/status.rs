@@ -1439,6 +1439,7 @@ fn backup_line(b: &pb::BackupStatus, now: u64) -> String {
         out += &format!(" (the first since {waits})");
     }
     for (n, what) in [
+        (b.resting, "not stored yet as they fell asleep lately"),
         (b.running, "running"),
         (b.not_covered, "that cannot be backed up"),
     ] {
@@ -1727,6 +1728,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                 let since = Some(b.waiting_since_unix_ms).filter(|t| *t > 0);
                 serde_json::json!({
                     "current": b.current,
+                    "resting": b.resting,
                     "waiting": b.waiting,
                     "failing": b.failing,
                     "running": b.running,

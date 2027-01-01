@@ -136,7 +136,10 @@ pub struct BackupConfig {
     /// PEM: the authorities that sign the certificate of an `https` store, and no others.
     /// Agents get it from the coordinator. Default: those each host trusts.
     pub ca_file: Option<PathBuf>,
-    /// How long an orb has been at rest before it is backed up.
+    /// How long an orb has been at rest before it is backed up. Sooner if anything needs it in the
+    /// store: a move, a drain, a start that its host has no room for, or a disk that is nearly
+    /// full; and after two minutes at most if it stopped instead of falling asleep. Until then a
+    /// host that is lost takes with it what the orb did since its last backup. 0: at once.
     #[serde(default = "default_backup_after")]
     pub after_secs: u64,
     /// How long a host keeps its copy of an orb that is in the store: a wake there then fetches
@@ -155,7 +158,7 @@ fn default_region() -> String {
 }
 
 fn default_backup_after() -> u64 {
-    120
+    3600
 }
 
 fn default_keep_copy() -> u64 {
@@ -658,6 +661,18 @@ impl CoordinatorConfig {
 mod tests {
     use super::super::from_yaml;
     use super::*;
+
+    #[test]
+    fn orbs_are_backed_up_after_an_hour_at_rest_or_as_set() {
+        let yaml = "endpoint: http://192.0.2.20:8333\nbucket: b\naccess_key_id: i\n\
+                    secret_access_key_file: /s\n";
+        let after = |more: &str| {
+            let b: BackupConfig = from_yaml(&format!("{yaml}{more}")).unwrap();
+            b.after_secs
+        };
+        assert_eq!(after(""), 3600);
+        assert_eq!(after("after_secs: 0\n"), 0);
+    }
 
     #[test]
     fn a_token_is_only_sent_encrypted_or_to_this_host() {

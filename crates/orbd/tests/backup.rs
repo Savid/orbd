@@ -275,9 +275,13 @@ impl Store {
         std::fs::write(&file, secret).unwrap();
         let path = c.root().join("coordinator.yaml");
         let yaml = std::fs::read_to_string(&path).unwrap();
+        let after = match extra.contains("after_secs") {
+            true => "",
+            false => "  after_secs: 1\n",
+        };
         let backup = format!(
             "backup:\n  endpoint: {url}\n  bucket: {bucket}\n  region: {region}\n  \
-             access_key_id: {id}\n  secret_access_key_file: {}\n  after_secs: 1\n{extra}",
+             access_key_id: {id}\n  secret_access_key_file: {}\n{after}{extra}",
             file.display()
         );
         std::fs::write(&path, format!("{yaml}{backup}")).unwrap();
@@ -4235,6 +4239,8 @@ fn a_sleep_held_in_ram_is_stored_later() {
 mod kept;
 #[path = "backup/mixed.rs"]
 mod mixed;
+#[path = "backup/rest.rs"]
+mod rest;
 
 /// `orbd agent drain agent-a`, in the background.
 fn drain(c: &Cluster) -> std::process::Child {

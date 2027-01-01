@@ -28,8 +28,8 @@ redundancy: RAID, or replicas on several machines.
    docker exec orbd orbd orb backups --use-bucket
    ```
 
-4. Check with `docker exec orbd orbd status`. After an orb fell asleep, `docker exec orbd orbd orb backups`
-   lists it.
+4. Check with `docker exec orbd orbd status`. Once an orb has slept for an hour, `docker exec orbd orbd orb
+   backups` lists it. `orbd orb move` stores one at once.
 
 ## Save the key
 
@@ -51,9 +51,24 @@ in its own pool first. Without such a pool the wake is refused, and the refusal 
 Hosts trust the memory that other hosts stored. An agent with `ORBD_FOREIGN_MEMORY=refuse` does not:
 there, orbs of other hosts start from their disks.
 
+## When an orb is stored
+
+Once it has slept for an hour (`backup.after_secs`). Most orbs are woken before that, and storing one reads
+its whole disk. Until then `orbd status` counts it as not stored yet, which is no problem.
+
+It is stored at once if it is moved or its agent is drained, if it is to start and its host has no room for it
+but another one does, if its host would not start it, and if the disk of its host is nearly full. An orb that
+stopped instead of falling asleep, one of which the store lost something, and all orbs once
+`wake.sleep_command` is about to run are stored after two minutes.
+
+**If a host is lost, so is what its orbs did since they were last stored.** With an hour that is up to an hour
+of sleep more than if they were stored at once. An orb that is woken more often than that is not stored at all
+in between, however long it has been in use. And while a host is away, orbs that are not stored yet cannot
+start elsewhere. `after_secs: 0` stores each orb as soon as it sleeps.
+
 ## What stays on its host
 
-- Orbs that run, and those that fell asleep in the last minutes
+- Orbs that run, and those that fell asleep in the last hour
 - Orbs with `/dev/kvm`, orbs on Macs, and orbs on Boat
 - Orbs that started on an agent with `ORBD_STORE=off`: they are not backed up
 

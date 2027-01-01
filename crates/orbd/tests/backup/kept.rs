@@ -9,7 +9,7 @@ const OFTEN: u32 = 10;
 const A_LOOK: Duration = Duration::from_secs(9);
 
 /// A pack of the last backup's `of`: its disk or its memory.
-fn a_pack(store: &Store, c: &Cluster, of: &str) -> String {
+pub(super) fn a_pack(store: &Store, c: &Cluster, of: &str) -> String {
     let key = std::fs::read_to_string(c.root().join("coordinator/backup.key")).unwrap();
     let key: [u8; 32] = hex::decode(key.trim()).unwrap().try_into().unwrap();
     let full = store.names("records/").into_iter();
@@ -29,7 +29,7 @@ fn a_pack(store: &Store, c: &Cluster, of: &str) -> String {
 }
 
 /// The store loses `pack`, and takes no data until [`takes_data`].
-fn loses(store: &Store, c: &mut Cluster, pack: &str, agents: usize) {
+pub(super) fn loses(store: &Store, c: &mut Cluster, pack: &str, agents: usize) {
     store.fake.as_ref().unwrap().with(|s| {
         s.fail_data = true;
         s.objects.remove(pack).unwrap();
@@ -40,7 +40,7 @@ fn loses(store: &Store, c: &mut Cluster, pack: &str, agents: usize) {
         status.contains("missing something in the store")
     });
 }
-fn takes_data(store: &Store) {
+pub(super) fn takes_data(store: &Store) {
     store.fake.as_ref().unwrap().with(|s| s.fail_data = false);
 }
 
