@@ -9,7 +9,6 @@ macro_rules! log {
     ($($arg:tt)*) => { eprintln!("orbd-guest: {}", format_args!($($arg)*)) };
 }
 
-pub mod clock;
 pub mod cmd;
 pub mod files;
 pub mod init;

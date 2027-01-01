@@ -4,7 +4,6 @@
 //! The protocol (greeting, acked Wake generations, sync before sleep, poweroff) is
 //! handled here; what Wake and Resync do is the [`Handler`]'s.
 
-use crate::clock::ticks;
 use crate::proto::{
     Ack, Error, GuestMessage, Hello, HelloReply, HostMessage, Resync, Wake, guest_message,
     host_message,
@@ -18,6 +17,9 @@ use zeroize::Zeroize;
 
 pub const MAX_FRAME: usize = 64 * 1024;
 const GENERATION_FILE: &str = "/run/orbd-guest/generation";
+/// The most that a message is taken to have waited for the one before it. Longer than any
+/// does, and a bound on what a clock that jumps after a memory restore can add.
+const MAX_WAITED: Duration = Duration::from_secs(120);
 
 struct Shared {
     /// Highest acked Wake generation since boot. Kept in /run (tmpfs) so it survives a
@@ -39,8 +41,7 @@ struct Job {
     request_id: u64,
     session: Arc<dyn Session>,
     body: host_message::Body,
-    /// In [`ticks`].
-    received: Duration,
+    received: Instant,
 }
 
 /// Serves the host on `connector` forever, one connection at a time.
@@ -153,7 +154,7 @@ fn run_session(
                         request_id: msg.request_id,
                         session: session.clone(),
                         body,
-                        received: ticks(),
+                        received: Instant::now(),
                     });
                 }
             }
@@ -163,7 +164,7 @@ fn run_session(
 
 fn worker(rx: mpsc::Receiver<Job>, shared: &Shared, handler: &dyn Handler) {
     // The last Wake that failed: its generation, when it did, and why.
-    let mut failed: Option<(u64, Duration, String)> = None;
+    let mut failed: Option<(u64, Instant, String)> = None;
     for mut job in rx {
         // It is later now than when the host said how late it is.
         if let host_message::Body::Wake(Wake {
@@ -176,7 +177,7 @@ fn worker(rx: mpsc::Receiver<Job>, shared: &Shared, handler: &dyn Handler) {
         }) = &mut job.body
             && *t > 0
         {
-            *t += ticks().saturating_sub(job.received).as_nanos() as i64;
+            *t += job.received.elapsed().min(MAX_WAITED).as_nanos() as i64;
         }
         let result = match &job.body {
             host_message::Body::Wake(w) => {
@@ -204,7 +205,7 @@ fn worker(rx: mpsc::Receiver<Job>, shared: &Shared, handler: &dyn Handler) {
                         w.generation
                     });
                     if let Err(why) = &done {
-                        failed = Some((w.generation, ticks(), why.clone()));
+                        failed = Some((w.generation, Instant::now(), why.clone()));
                     }
                     done
                 }
@@ -320,7 +321,6 @@ fn send(session: &Arc<dyn Session>, request_id: u64, body: guest_message::Body) 
 mod tests {
     use super::*;
     use std::sync::Mutex;
-    use std::time::Duration;
 
     const SLOW: Duration = Duration::from_millis(300);
 
@@ -376,7 +376,7 @@ mod tests {
                     request_id: 1,
                     session: said.clone(),
                     body,
-                    received: ticks(),
+                    received: Instant::now(),
                 })
                 .unwrap();
                 std::thread::sleep(pause);

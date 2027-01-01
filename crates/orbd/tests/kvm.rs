@@ -1694,6 +1694,50 @@ fn as_root(script: &str) -> String {
     )
 }
 
+/// What the unit wrote to the journal comes with a failure, during the spawn and after it, but
+/// without secrets: this start's are redacted, and nothing of an earlier start is in it.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn a_failure_tells_what_this_start_wrote_to_the_journal() {
+    let mut c = cluster(1);
+    let _vms = Vms(c.root().to_owned());
+    c.start_all();
+    // Every value of its environment is redacted, so what it says has none but the token.
+    let spawn = |kind: &str, which: &str, secret: &str| {
+        let names = "AMP_URL ORB_TOKEN AMP_THREAD_ID AMP_SANDBOX_ID E2E_TOKEN E2E_EVAL";
+        // journald looks up whose line it is only once it has it: that one has to live still.
+        let says = format!("systemd-cat bash -c 'echo \"start {which} has $ORB_TOKEN\"; sleep 1';");
+        let env = [
+            ("E2E_TOKEN", kind),
+            ("ORB_ENVS", names),
+            ("E2E_EVAL", says.as_str()),
+            ("ORB_TOKEN", secret),
+        ];
+        c.dispatch("spawn", "amp-1", &env)
+    };
+    assert_ok(&spawn("late", "one", "first-secret"), "a spawn");
+    let orb = orb_dir(&c);
+    let told = || line_count(&orb, "start one has [ORB_TOKEN redacted]");
+    let until = Instant::now() + Duration::from_secs(20);
+    while told() == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(told(), 1, "{}", tail(&console(&orb)));
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let job = spawn("refused", "two", "second-secret");
+    let said = output(&job);
+    assert_ne!(job.code, 0, "{said}");
+    assert!(
+        said.contains("start two has [ORB_TOKEN redacted]"),
+        "{said}"
+    );
+    assert!(said.contains("Main process exited"), "{said}");
+    assert!(!said.contains("start one"), "{said}");
+    for text in [said, console(&orb), agent_log(&c)] {
+        assert!(!text.contains("-secret"), "{text}");
+    }
+}
+
 /// A bootstrap that ends soon after Amp accepted it is seen once the spawn is done. The next
 /// spawn then waits for the full 5 s, and fails if it does so again, until one stays up.
 #[test]
@@ -1799,28 +1843,86 @@ fn a_wake_sets_the_clock() {
         let before = counts(&orb);
         assert_ok(&c.dispatch("spawn", "amp-1", &[]), "wake");
         wait_progress(&orb, before);
-        // The counter prints the guest's time every second.
-        let guest: i64 = printed(&orb)
-            .lines()
-            .rev()
-            .find_map(|l| {
-                l.split_once("counter pid=")?
-                    .1
-                    .split_once(" t=")?
-                    .1
-                    .trim()
-                    .parse()
-                    .ok()
-            })
-            .expect("a line of the counter");
-        let host = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
-        eprintln!("the guest's clock is ahead by {} s", guest - host);
-        if (guest - host).abs() > 5 {
-            wrong.push(guest - host);
+        let ahead = clock_ahead(&orb);
+        if ahead.abs() > 5 {
+            wrong.push(ahead);
         }
     }
     assert!(wrong.is_empty(), "ahead by {wrong:?} s");
     assert_ok(&c.dispatch("delete", "amp-1", &[]), "delete");
+}
+
+/// By how many seconds the guest's clock is ahead, as its counter prints it every second.
+fn clock_ahead(orb: &Path) -> i64 {
+    let time = |l: &str| {
+        l.split_once("counter pid=")?
+            .1
+            .split_once(" t=")?
+            .1
+            .trim()
+            .parse()
+            .ok()
+    };
+    let guest: i64 = printed(orb)
+        .lines()
+        .rev()
+        .find_map(time)
+        .expect("a line of the counter");
+    let host = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    eprintln!("the guest's clock is ahead by {} s", guest - host);
+    guest - host
+}
+
+/// An NTP answer that timesyncd got by the old clock, and handles only once the helper has set
+/// it, does not set the clock ahead by the whole sleep. timesyncd runs again afterwards, also
+/// after many wakes, and with its note of the time in the future.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+fn an_ntp_answer_from_before_the_wake_does_not_set_the_clock() {
+    let mut c = cluster(1);
+    let _vms = Vms(c.root().to_owned());
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "0");
+    c.start_all();
+    // The clock is set back, as if the VM had slept for 5000 s. timesyncd asks at once, and
+    // is stopped before the answer comes. It goes on as soon as the clock is set.
+    let stale = as_root(
+        r#"orbd-test-ntp & ntp=$!; sleep 0.2; s=systemd-timesyncd; rm -f /run/systemd/timesync/synchronized; systemctl restart $s; for i in $(seq 100); do [ -e /run/systemd/timesync/synchronized ] && break; sleep 0.1; done; pid=$(systemctl show -p MainPID --value $s); date -s "5000 seconds ago"; sleep 0.5; kill -STOP $pid; sleep 1; kill $ntp; echo "stale $(date +%s) synchronized $(ls /run/systemd/timesync)"; (t=$(date +%s); while [ $(date +%s) -lt $((t + 2500)) ]; do sleep 0.01; done; kill -CONT $pid) &"#,
+    );
+    assert_ok(&spawn_with(&c, "accepted", &stale).0, "a spawn");
+    let orb = orb_dir(&c);
+    wait_until(Duration::from_secs(10), "an answer that waits", || {
+        line_count(&orb, " synchronized synchronized") == 1
+    });
+    let pause = || assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let wake = |eval: &str| {
+        let before = counts(&orb);
+        assert_ok(&spawn_with(&c, "accepted", eval).0, "a wake");
+        wait_progress(&orb, before);
+        let ahead = clock_ahead(&orb);
+        assert!(ahead.abs() <= 5, "ahead by {ahead} s");
+    };
+    pause();
+    wake("");
+
+    // Behind and ahead in turn, and more often than systemd lets a unit start in 10 s.
+    for i in 0..8 {
+        pause();
+        let off = ["1 hour ago", "1 hour"][i % 2];
+        let set = as_root(&format!(
+            r#"date -s "{off}"; touch /var/lib/systemd/timesync/clock"#
+        ));
+        assert_ok(&spawn_with(&c, "accepted", &set).0, "a wake");
+    }
+    wait_until(Duration::from_secs(10), "a clock that is off", || {
+        clock_ahead(&orb) > 3000
+    });
+    pause();
+    wake(&as_root(
+        r#"sleep 1; echo "timesyncd $(systemctl is-active systemd-timesyncd)""#,
+    ));
+    wait_until(Duration::from_secs(10), "timesyncd", || {
+        line_count(&orb, "timesyncd active") == 1
+    });
 }
 
 /// The guest's services with watchdogs (3 minutes: journald, udevd) neither restart nor time

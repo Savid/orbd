@@ -1,0 +1,14 @@
+#!/usr/bin/perl
+# An NTP server on 127.0.0.1 that has the time as it was right when this started, whatever the
+# guest's clock is set to since. It takes a second for each answer.
+use Socket;
+sub up { open(my $f, "<", "/proc/uptime") or die; (split(" ", <$f>))[0] }
+my $base = time - up();
+sub ntp { my $t = $base + up() + 2208988800; (int($t), int(($t - int($t)) * 2**32)) }
+socket(S, PF_INET, SOCK_DGRAM, 0) && bind(S, sockaddr_in(123, INADDR_LOOPBACK)) or die "ntp: $!";
+while (my $from = recv(S, my $asked, 512, 0)) {
+    my @got = ntp();
+    sleep 1;
+    # Version 4, server, stratum 1; what was asked at, got at, answered at.
+    send(S, pack("CCcc N3 N2 a8 N2 N2", 0x24, 1, 4, -20, 0, 0, 1, @got, substr($asked, 40, 8), @got, ntp()), 0, $from);
+}

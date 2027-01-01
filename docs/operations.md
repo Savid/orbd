@@ -12,11 +12,12 @@ docker logs orbd         # the coordinator
 docker logs orbd-agent   # the agent, on its host
 ```
 
-If Amp says that an orb runs, but its agent does not answer, look at these two:
+If Amp says that an orb runs, but its agent does not answer, look at these:
 
 ```sh
 docker exec orbd-agent tail -n 100 /var/lib/orbd/orbs/<id>/logs/console.log   # on its host
-cat ~/.cache/amp/logs/cli.log                                                 # in the orb: Amp's own log
+cat ~/.cache/amp/logs/headless-bootstrap.log   # in the orb: why Amp's program started or ended
+cat ~/.cache/amp/logs/headless.log             # in the orb: what Amp's agent does
 ```
 
 `orbd orb show` names the `<id>`, as the orb's directory on the agent. The console also says so if Amp's

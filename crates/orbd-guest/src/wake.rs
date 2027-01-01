@@ -51,6 +51,12 @@ const LOOK_LIMIT: Duration = Duration::from_secs(1);
 const ON_TRIAL: &str = "/run/orbd-guest/on-trial";
 const SYSTEMD_BOOT_WAIT: Duration = Duration::from_secs(90);
 const SYSTEMCTL: Duration = Duration::from_secs(60);
+/// The NTP client of Amp's image, if it is there and runs.
+const NTP_UNIT: &str = "systemd-timesyncd.service";
+const NTP_CLOCK: &str = "/var/lib/systemd/timesync/clock";
+const NTP_STOP: Duration = Duration::from_secs(10);
+/// The clock is set with [`NTP_UNIT`] stopped if it is wrong by more than this.
+const BIG_STEP: Duration = Duration::from_secs(1);
 
 /// orbd's [`Handler`](crate::server::Handler): [`wake`] and [`resync`].
 pub struct Bootstrap;
@@ -122,7 +128,7 @@ pub fn wake(w: &Wake) -> Result<(), String> {
                 "systemctl restart {BOOTSTRAP_UNIT} failed: {}",
                 out.stderr.trim()
             );
-            return Err(redact(&failed(BOOTSTRAP_UNIT, &what)));
+            return Err(redact(&failed(&UnitState::get(BOOTSTRAP_UNIT)?, &what)));
         }
         BOOTSTRAP_UNIT
     } else {
@@ -152,7 +158,7 @@ pub fn wake(w: &Wake) -> Result<(), String> {
         )?;
         if !out.ok {
             let what = format!("systemd-run {FALLBACK_UNIT} failed: {}", out.stderr.trim());
-            return Err(redact(&failed(FALLBACK_UNIT, &what)));
+            return Err(redact(&failed(&UnitState::get(FALLBACK_UNIT)?, &what)));
         }
         FALLBACK_UNIT
     };
@@ -180,7 +186,7 @@ pub fn wake(w: &Wake) -> Result<(), String> {
                 }
                 match end {
                     Ok(Started::Ended(s)) => {
-                        let what = failed(unit, &s.ended_later(unit));
+                        let what = failed(&first, &s.ended_later(unit));
                         log!("{}", self::redact(&what, &env.0));
                     }
                     Ok(_) => _ = std::fs::remove_file(ON_TRIAL),
@@ -199,7 +205,7 @@ pub fn wake(w: &Wake) -> Result<(), String> {
             );
             Ok(())
         }
-        Started::Ended(s) => Err(redact(&failed(unit, &s.did_not_stay(unit)))),
+        Started::Ended(s) => Err(redact(&failed(&first, &s.did_not_stay(unit)))),
     }
 }
 
@@ -265,11 +271,15 @@ struct AcceptedFile {
 }
 
 impl AcceptedFile {
-    /// Whether this says that Amp accepted the token of the bootstrap with `main_pid`.
+    /// Whether this says that Amp accepted the token of the bootstrap with `main_pid`, and for
+    /// longer than [`BOOTSTRAP_SETTLE`].
     /// `stale` is the file from before its start, e.g. of a VM that was killed: the same pid
     /// can come again after a boot.
     fn accepts(&self, main_pid: &str, stale: Option<&Self>, now_ms: i64) -> bool {
-        self.pid == main_pid && Some(self) != stale && self.expires_ms.is_some_and(|at| now_ms < at)
+        let needed_until = now_ms + BOOTSTRAP_SETTLE.as_millis() as i64;
+        self.pid == main_pid
+            && Some(self) != stale
+            && self.expires_ms.is_some_and(|at| needed_until < at)
     }
 
     /// None if there is none, or no JSON object with a pid, as Amp writes it. The orb's user
@@ -345,23 +355,59 @@ fn unix_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Sets the clock to `unix_ns`, the time at which this is called.
+///
+/// An NTP client must not run meanwhile. An answer that it got just after a memory restore is
+/// measured by the old clock, so it finds the clock behind by all the time that the VM slept.
+/// If it gets to add that only once the clock is set here, the clock is ahead by as much, and
+/// Amp's CLI takes its token for expired. It starts anew afterwards, and asks again.
 fn step_clock(unix_ns: i64) -> Result<(), String> {
+    let began = Instant::now();
+    let now = || unix_ns.saturating_add(began.elapsed().as_nanos() as i64);
+    let skew_ms = || now() / 1_000_000 - unix_ms();
+    // By less than that no such answer is wrong by more.
+    let ntp = skew_ms().unsigned_abs() > BIG_STEP.as_millis() as u64 && stop_ntp();
+    let (time, skew_ms) = (now(), skew_ms());
     let ts = libc::timespec {
-        tv_sec: unix_ns.div_euclid(1_000_000_000) as _,
-        tv_nsec: unix_ns.rem_euclid(1_000_000_000) as _,
+        tv_sec: time.div_euclid(1_000_000_000) as _,
+        tv_nsec: time.rem_euclid(1_000_000_000) as _,
     };
-    // As the kernel counts it: see `clock::ticks`.
-    let before = crate::clock::read(libc::CLOCK_REALTIME_COARSE);
     // SAFETY: valid timespec.
-    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) } < 0 {
-        return Err(format!(
-            "clock_settime: {}",
-            std::io::Error::last_os_error()
-        ));
+    let set = unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) };
+    let error = std::io::Error::last_os_error();
+    if ntp {
+        start_ntp();
     }
-    let skew_ms = unix_ns / 1_000_000 - before.as_millis() as i64;
+    if set < 0 {
+        return Err(format!("clock_settime: {error}"));
+    }
     log!("clock: stepped by {skew_ms} ms");
     Ok(())
+}
+
+/// Stops [`NTP_UNIT`]. Returns whether it ran, and is to be started again.
+fn stop_ntp() -> bool {
+    if !UnitState::get(NTP_UNIT).is_ok_and(|u| u.active == "active" || u.active == "activating") {
+        return false;
+    }
+    if let Err(e) = check(&["systemctl", "stop", NTP_UNIT], NTP_STOP) {
+        log!("{e}");
+    }
+    true
+}
+
+fn start_ntp() {
+    // It starts with the clock no earlier than this file's time, which is too late if the clock
+    // was ahead. Without the file it takes any time.
+    let noted = std::fs::metadata(NTP_CLOCK).and_then(|m| m.modified());
+    if noted.is_ok_and(|t| t > std::time::SystemTime::now()) {
+        let _ = std::fs::remove_file(NTP_CLOCK);
+    }
+    // Wakes in quick succession do not count towards its start limit either.
+    let _ = run(&["systemctl", "reset-failed", NTP_UNIT], SYSTEMCTL);
+    if let Err(e) = check(&["systemctl", "start", "--no-block", NTP_UNIT], SYSTEMCTL) {
+        log!("{e}");
+    }
 }
 
 /// Waits (bounded) until boot finished, so the restart is not queued behind boot jobs.
@@ -408,6 +454,8 @@ struct UnitState {
     sub: String,
     main_pid: String,
     restarts: String,
+    /// systemd's id of this start, by which the journal has what belongs to it.
+    invocation: String,
 }
 
 impl UnitState {
@@ -416,7 +464,7 @@ impl UnitState {
             &[
                 "systemctl",
                 "show",
-                "--property=ActiveState,SubState,MainPID,NRestarts",
+                "--property=ActiveState,SubState,MainPID,NRestarts,InvocationID",
                 unit,
             ],
             SYSTEMCTL,
@@ -434,6 +482,7 @@ impl UnitState {
             sub: get("SubState"),
             main_pid: get("MainPID"),
             restarts: get("NRestarts"),
+            invocation: get("InvocationID"),
         })
     }
 
@@ -462,16 +511,23 @@ impl UnitState {
     }
 }
 
-/// Failure message with the unit's journal tail (caller redacts).
-fn failed(unit: &str, what: &str) -> String {
+/// Failure message with the tail of what the journal has of the start `of`, from the unit and
+/// from systemd (caller redacts). Not of starts before it: their secrets are not known here.
+fn failed(of: &UnitState, what: &str) -> String {
+    let (units, systemds) = (
+        format!("_SYSTEMD_INVOCATION_ID={}", of.invocation),
+        format!("INVOCATION_ID={}", of.invocation),
+    );
     let journal = match cmd::run(
         &[
             "journalctl",
-            "--unit",
-            unit,
             "--lines=40",
             "--no-pager",
             "--output=short-iso",
+            &units,
+            "+",
+            &systemds,
+            "_PID=1",
         ],
         SYSTEMCTL,
     ) {
@@ -551,6 +607,7 @@ mod tests {
             .into(),
             main_pid: main_pid.into(),
             restarts: restarts.into(),
+            invocation: "1f".into(),
         }
     }
 
@@ -594,18 +651,16 @@ mod tests {
             pid: "7".into(),
             expires_ms,
         };
-        let new = file("this boot", Some(1000));
-        assert!(new.accepts("7", None, 999));
-        assert!(!new.accepts("8", None, 999), "another's pid");
-        assert!(!new.accepts("7", None, 1000), "expired");
-        assert!(
-            !file("this boot", None).accepts("7", None, 999),
-            "no time in it"
-        );
+        let new = file("this boot", Some(9000));
+        assert!(new.accepts("7", None, 3999));
+        assert!(!new.accepts("8", None, 3999), "another's pid");
+        assert!(!new.accepts("7", None, 9000), "expired");
+        assert!(!new.accepts("7", None, 4000), "expires within 5 s");
+        assert!(!file("this boot", None).accepts("7", None, 1), "no time");
         // The same pid as before the start, as after another boot.
-        assert!(!new.accepts("7", Some(&new), 999), "left behind");
-        let before = file("another boot", Some(1000));
-        assert!(new.accepts("7", Some(&before), 999), "written again");
+        assert!(!new.accepts("7", Some(&new), 1), "left behind");
+        let before = file("another boot", Some(9000));
+        assert!(new.accepts("7", Some(&before), 1), "written again");
     }
 
     #[test]
