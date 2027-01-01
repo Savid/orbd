@@ -3734,3 +3734,132 @@ fn a_moved_orb_keeps_its_restricted_egress() {
             .all(|n| !table(*n).contains(": goto egress"))
     });
 }
+
+/// The write of a hold that ran out takes long and then fails: it is not tried again for each time
+/// that the agent looked meanwhile, but ten minutes later.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn a_held_sleep_whose_write_fails_is_left_alone_for_a_while() {
+    if runtime() != "firecracker" {
+        return; // only it holds sleeps
+    }
+    let mut c = cluster(1);
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", "20");
+    let _vms = Vms(c.root().to_owned());
+    c.start_coordinator("");
+    c.start_agent(
+        "agent-a",
+        "agent::hold::window_secs=return(1);agent::hold::every_secs=return(1);\
+         agent::hold::write_fails_after=return(5)",
+    );
+    c.wait_connected(1);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let one = orb_dir(&c);
+    wait_marker(&one);
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    let failed = || {
+        let log = agent_log(&c);
+        log.matches("writing a sleep held in RAM failed").count()
+    };
+    wait_until(Duration::from_secs(60), "the first to fail", || {
+        failed() > 0
+    });
+    std::thread::sleep(Duration::from_secs(20));
+    assert_eq!(failed(), 1, "{}", agent_log(&c));
+    assert!(one.join("held.json").exists());
+    let job = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&job, "wake");
+    assert!(output(&job).contains("woke from RAM"), "{}", output(&job));
+}
+
+/// An orb sleeps in RAM on a host whose disk has no room for its memory, and is wanted in the store: a
+/// start that its host refuses, a move and a drain all end with a refusal. It keeps its programs, and
+/// wakes from RAM once there is room. Its time in RAM ends all the same, however often it is wanted.
+#[test]
+#[ignore = "needs KVM; see the module docs"]
+#[cfg(target_os = "linux")]
+fn held_sleeps_outlive_a_full_disk() {
+    if runtime() != "firecracker" {
+        return; // only it holds sleeps
+    }
+    for how in ["start", "move", "drain", "moves"] {
+        held_on_a_full_disk(how);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn held_on_a_full_disk(how: &str) {
+    /// A disk of its own for the first host.
+    struct Mount(PathBuf);
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            let mut umount = std::process::Command::new("umount");
+            let _ = umount.arg("-l").arg(&self.0).status();
+        }
+    }
+    let mut c = cluster(4);
+    let minutes = if how == "moves" { "2" } else { "20" };
+    set_agent_env(&mut c, "ORBD_SLEEP_HOLD_MINUTES", minutes);
+    let (_rt, store) = with_store(&c);
+    let yaml = c.root().join("coordinator.yaml");
+    let config = std::fs::read_to_string(&yaml).unwrap();
+    let config = config.replace("after_secs: 1\n", "after_secs: 3600\n");
+    std::fs::write(&yaml, config).unwrap();
+    let st = state(&c);
+    std::fs::create_dir_all(&st).unwrap();
+    let mut mount = std::process::Command::new("mount");
+    mount.args(["-t", "tmpfs", "-o", "size=5g", "tmpfs"]);
+    assert!(mount.arg(&st).status().unwrap().success());
+    let _mount = Mount(st.clone());
+    let second = SecondHost::new(&c);
+    second.forward(port(&store));
+    let _vms = Vms(c.root().to_owned());
+    start_with_bucket(&mut c);
+    assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn");
+    let on_a = orb_dir(&c);
+    wait_marker(&on_a);
+    wait_progress(&on_a, (0, 0));
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    assert!(on_a.join("held.json").exists(), "{}", agent_log(&c));
+    second.start(&mut c, "agent-b", "");
+    c.wait_connected(2);
+
+    let s = nix::sys::statvfs::statvfs(&st).unwrap();
+    let fill = s.blocks_available() * s.fragment_size() - (900 << 20);
+    let mut large = std::process::Command::new("fallocate");
+    large.args(["-l", &fill.to_string()]).arg(st.join("other"));
+    assert!(large.status().unwrap().success());
+    std::thread::sleep(Duration::from_secs(5)); // until the coordinator knows
+    let j = match how {
+        "start" => c.dispatch("spawn", "amp-1", &[]),
+        "drain" => c.admin(&["agent", "drain", "agent-a"]),
+        _ => c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]),
+    };
+    eprintln!("{how}: {} {}", j.code, output(&j));
+    assert_ne!(j.code, 0, "{how}");
+    let why = "its memory could not be written to the host's disk";
+    assert!(output(&j).contains(why), "{how}: {}", output(&j));
+    let log = agent_log(&c);
+    assert!(!log.contains("dropped a sleep held in RAM"), "{how}: {log}");
+    assert!(on_a.join("held.json").exists(), "{how}: {log}");
+    if how == "moves" {
+        let began = Instant::now();
+        while on_a.join("held.json").exists() {
+            assert!(began.elapsed() < Duration::from_secs(240), "held for ever");
+            c.admin(&["orb", "move", "amp-1", "--to", "agent-b"]);
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        return;
+    }
+
+    std::fs::remove_file(st.join("other")).unwrap();
+    std::thread::sleep(Duration::from_secs(5));
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "wake");
+    assert!(
+        output(&j).contains("woke from RAM"),
+        "{how}: {}",
+        output(&j)
+    );
+}

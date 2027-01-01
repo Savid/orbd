@@ -31,10 +31,6 @@ fn stored(c: &Cluster) -> usize {
         .count()
 }
 
-fn agent_log(c: &Cluster, agent: &str) -> String {
-    std::fs::read_to_string(c.root().join(format!("agent-{agent}.log"))).unwrap()
-}
-
 /// How many snapshots `agent` fetched.
 fn fetched(c: &Cluster, agent: &str) -> usize {
     let log = agent_log(c, agent);

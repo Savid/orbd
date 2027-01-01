@@ -14,6 +14,7 @@
 use super::core::{
     Core, Only, PlacementReport, Refusal, Seen, Step, demand, overflows, plus, refuse,
 };
+use super::errand::at_rest;
 use super::freeing::Unshown;
 use super::hosts::{RESEND, name};
 use super::store;
@@ -62,6 +63,8 @@ pub(super) struct Pulls {
     begun: u64,
     /// Hosts that could not fetch a version of an orb, and why.
     failed: HashMap<OrbId, Vec<Failed>>,
+    /// Hosts that took a start of an orb and then had no room for it, as what, and when.
+    refused: HashMap<OrbId, (Location, u64, Instant)>,
     /// Jobs that wait for a host: which, and when they were told.
     pub(super) awaited: HashMap<InvocationId, (Instant, String)>,
 }
@@ -72,6 +75,7 @@ impl Default for Pulls {
             started: Instant::now(),
             trips: HashMap::new(),
             begun: 0,
+            refused: HashMap::new(),
             failed: HashMap::new(),
             awaited: HashMap::new(),
         }
@@ -261,6 +265,114 @@ impl Core {
         waits
     }
 
+    /// The host `at` took a start of `orb`, which is at rest again, and had no room for it. If
+    /// another could take it, it is stored for that now, and once it is, others are asked first for
+    /// a while. Until then its host is, if it seems to have room. Whether it is to be stored.
+    pub(super) async fn host_refused(&mut self, orb: &OrbRecord, at: &Location) -> Result<bool> {
+        let refused = &mut self.pulls.refused;
+        refused.retain(|_, (.., when)| when.elapsed() < AVOID);
+        let as_of = orb.last_issued_generation;
+        refused.insert(orb.id, (at.clone(), as_of, Instant::now()));
+        if orb.location.stored().is_none()
+            && self.elsewhere(orb, !asleep(orb), true).await?.is_ok()
+            && let Some(store) = &self.backups
+        {
+            // Why it cannot be, `orbd status` says.
+            return Ok(store.hurry(orb).is_none());
+        }
+        Ok(false)
+    }
+
+    /// Whether `at` did, lately and since the orb's last command.
+    fn refused_by(&self, orb: &OrbRecord, at: &Location) -> bool {
+        let of = self.pulls.refused.get(&orb.id);
+        of.is_some_and(|(by, as_of, when)| {
+            by == at && *as_of == orb.last_issued_generation && when.elapsed() < AVOID
+        })
+    }
+
+    /// `head`, a start of `orb`, at rest on its host and not in the store yet, was refused there
+    /// with `no`. None: it waits, until its host is back, or until the orb is in the store if
+    /// another host would take it from there as it is. That one is chosen only then. Else what it
+    /// is refused with.
+    pub(super) async fn home_refuses(
+        &mut self,
+        head: &Req,
+        orb: &OrbRecord,
+        mut no: Refusal,
+    ) -> Result<Option<Refusal>> {
+        let Some(store) = self.backups.clone().filter(|s| s.is_configured()) else {
+            return Ok(Some(no));
+        };
+        let fleet = matches!(orb.location, Location::Fleet { .. });
+        if !fleet || !at_rest(orb) {
+            return Ok(Some(no));
+        }
+        let (at, target) = (name(&orb.location), &orb.spec.template.target);
+        if no.code == FailureCode::BackendUnavailable {
+            let h = self.orb_host(&orb.location, orb);
+            if h.removed {
+                return Ok(Some(no));
+            }
+            let unheard = || {
+                let disk = self
+                    .backend_of(&orb.location)
+                    .and_then(|b| b.disk(&orb.location));
+                disk.is_none()
+            };
+            let back = match (h.draining, h.away) {
+                (Some(d), _) => d < crate::wait(STOP),
+                (None, Some(a)) => a < crate::wait(RESTART),
+                // This process has not heard of it yet.
+                (None, None) => self.settling() && (!h.connected || unheard()),
+            };
+            if back {
+                let who = format!("{at}, which is not back yet: it is in no other place");
+                self.say_awaited(head, who);
+                return Ok(None);
+            }
+            no.message +=
+                "; the orb is not stored yet: send the message again once the host is back";
+            return Ok(Some(no));
+        }
+        if !self.host_cannot_take(&no, &orb.location) {
+            return Ok(Some(no));
+        }
+        if self.elsewhere(orb, !asleep(orb), true).await?.is_err() {
+            // One that could take it may not be back yet.
+            let wait = self.settling() && self.may_come(orb.location.backend_id(), target);
+            if wait {
+                self.say_awaited(head, "agents that have yet to connect".into());
+            }
+            return Ok((!wait).then_some(no));
+        }
+        if self.settling() && store.is_opening() {
+            self.say_store_awaited(head);
+            return Ok(None);
+        }
+        let wanted = match store.is_ready() {
+            true => store.want(orb),
+            false => Err(store.problem().unwrap_or_default()),
+        };
+        match wanted {
+            Ok(far) => {
+                let why = match no.code {
+                    FailureCode::UnsupportedCapability => "cannot run it now",
+                    _ => "has no room for it now",
+                };
+                let who = format!("the store, for another host to wake it: {at} {why}; {far}");
+                self.say_awaited(head, who);
+                Ok(None)
+            }
+            Err(why) => {
+                no.message += &format!(
+                    "; another host could wake the orb once it is in the store, but it is not yet: {why}"
+                );
+                Ok(Some(no))
+            }
+        }
+    }
+
     /// Whether `orb`, which is in the store, would wake now, by what decides it for a job that
     /// starts it. Changes nothing.
     pub(super) async fn would_wake(
@@ -282,7 +394,10 @@ impl Core {
             return Ok(Ok(()));
         };
         let s = store.stored(orb.id, &v).await;
-        let placed = self.place_stored(&orb, s.as_ref().ok(), false).await?;
+        self.only_asks = true;
+        let placed = self.place_stored(&orb, s.as_ref().ok(), false).await;
+        self.only_asks = false;
+        let placed = placed?;
         if matches!(placed, Ok(To::Copy(..))) {
             return Ok(Ok(()));
         }
@@ -496,7 +611,8 @@ impl Core {
         self.send_progress(inv, m);
     }
 
-    /// If `head` is a start of an orb that only the store has: what it waited for.
+    /// If `head` is a start of an orb that only the store has, or is to have first: what it waited
+    /// for.
     pub(super) async fn kept_by_the_store(&self, head: &Req) -> Result<Option<String>> {
         let (ep, amp) = (head.amp_endpoint.clone(), head.amp_orb_id.clone());
         let get = move |c: &mut _| store::get_orb_by_identity(c, ep.as_str(), amp.as_str());
@@ -505,9 +621,19 @@ impl Core {
             true => self.db.call(get).await?,
             false => None,
         };
+        let awaited = self.pulls.awaited.get(&head.invocation_id);
+        let awaited = awaited.map(|(_, who)| {
+            format!("the orb waited for {who}: send the message again in a few minutes")
+        });
         let v = orb.as_ref().and_then(|o| o.location.stored().cloned());
-        let Some((orb, v)) = orb.zip(v) else {
-            return Ok(None);
+        let Some((orb, v)) = orb.clone().zip(v) else {
+            let stores =
+                (orb.as_ref().zip(self.backups.as_ref())).is_some_and(|(o, b)| b.is_storing(o));
+            let more = match stores {
+                true => ". It is still being stored, also without this job",
+                false => "",
+            };
+            return Ok(awaited.filter(|_| starts).map(|why| why + more));
         };
         let trip = self.pulls.trips.get(&orb.id).map(|t| name(&t.at));
         let problem = self.backups.as_ref().and_then(|b| b.problem());
@@ -522,12 +648,7 @@ impl Core {
                 Some(m)
             }
             (None, Some(at)) => Some(format!("{at} still fetches the orb from the store")),
-            (None, None) => {
-                let awaited = self.pulls.awaited.get(&head.invocation_id);
-                awaited.map(|(_, who)| {
-                    format!("the orb waited for {who}: send the message again in a few minutes")
-                })
-            }
+            (None, None) => awaited,
         })
     }
 
@@ -635,6 +756,7 @@ impl Core {
                 fetches: is == Is::Open && fits && !failed.iter().any(|f| f.at == at),
                 fetched: copy && guest && self.was_fetched(orb.id, &at).await?,
                 named: named.is_some_and(|(_, loses)| keeps || *loses),
+                refused: self.refused_by(orb, &at),
                 at,
                 is,
                 guest,

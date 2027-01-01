@@ -32,6 +32,8 @@ pub(super) struct Host {
     pub fetched: bool,
     /// An operator sent the orb there.
     pub named: bool,
+    /// It would not start the orb a moment ago, for want of room.
+    pub refused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,11 +87,11 @@ pub(super) fn turns(orb: Needs, hosts: &[Host]) -> Vec<Turn<'_>> {
 
     // With its programs, in its own pool or where it is meant to be.
     let mut out = copy(&|h| h.named && open(h));
-    out.extend(copy(&|h| open(h) && h.keeps && !h.guest));
+    out.extend(copy(&|h| open(h) && h.keeps && !h.guest && !h.refused));
     out.extend(copy(&|h| {
-        open(h) && h.keeps && h.guest && (h.fetched || orb.resumes)
+        open(h) && h.keeps && h.guest && !h.refused && (h.fetched || orb.resumes)
     }));
-    out.extend(fetch(&|h| h.keeps && !h.guest));
+    out.extend(fetch(&|h| h.keeps && !h.guest && !h.refused));
     let soon = |f: &dyn Fn(&Host, bool) -> bool| {
         hosts.iter().find_map(|h| match &h.is {
             Is::Soon(who, at_once) if f(h, *at_once) => Some(Turn::Wait(who.clone())),
@@ -105,8 +107,10 @@ pub(super) fn turns(orb: Needs, hosts: &[Host]) -> Vec<Turn<'_>> {
     if !only_with_memory && !home_is_able {
         out.append(&mut home);
     }
-    out.extend(copy(&|h| open(h) && h.keeps && h.guest));
-    out.extend(fetch(&|h| h.keeps && h.guest));
+    out.extend(copy(&|h| open(h) && h.keeps && h.guest && !h.refused));
+    out.extend(fetch(&|h| h.keeps && h.guest && !h.refused));
+    out.extend(copy(&|h| open(h) && h.keeps && h.refused));
+    out.extend(fetch(&|h| h.keeps && h.refused));
     out.extend(soon(&|_, _| true));
     out.extend(orb.coming.map(|_| coming()));
     out.extend(copy(&|h| closed(h) && h.keeps));
@@ -160,6 +164,7 @@ mod tests {
             copy: is(h, "copy"),
             fetched: is(h, "fetched"),
             named: is(h, "sent"),
+            refused: is(h, "refused"),
         });
         let all: Vec<Host> = all.collect();
         let name = |h: &Host| super::super::hosts::name(&h.at);
@@ -244,6 +249,14 @@ mod tests {
             (SYNCED, &["a over copy", "b"], "+b"),
             (SYNCED, &["a over copy", "b full"], "a"),
             (SYNCED, &["a over copy fetched", "b"], "a"),
+            // One that has just refused it only after others that keep its programs.
+            (SYNCED, &["a copy refused", "b"], "+b"),
+            (SYNCED, &["a copy refused", "b full"], "a"),
+            (SYNCED, &["a refused", "b"], "+b"),
+            (SYNCED, &["a refused", "b full"], "+a"),
+            (SYNCED, &["a copy refused", "b lossy"], "a"),
+            (SYNCED, &["a copy refused", "o over"], "+o"),
+            (SYNCED, &["a over copy refused", "o over"], "+o"),
             (SYNCED, &["a over", "b copy", "c"], "b"),
             // With its programs elsewhere rather than wait, but not for seconds.
             (SYNCED, &["a copy back", "o over"], "+o"),

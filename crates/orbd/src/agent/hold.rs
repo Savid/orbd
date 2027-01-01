@@ -22,7 +22,8 @@
 //!
 //! A write that cannot fit on disk, or fails during a graceful stop, drops the hold
 //! instead (the VMM is killed; the guest synced its disk before the pause): the orb is
-//! recorded stopped without a checkpoint. A held VMM that ended (killed, the host's OOM
+//! recorded stopped without a checkpoint. One that is only for a backup does not: the sleep stays
+//! held for as long as it would without. A held VMM that ended (killed, the host's OOM
 //! killer, which prefers held VMMs) lost only RAM and is recorded the same way.
 
 use super::maintenance::{Outcome, Task};
@@ -176,13 +177,7 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
                 continue;
             }
             let expired = now.saturating_sub(h.since_unix_ms) >= window.as_millis() as u64;
-            let backing_off = sh
-                .flush_backoff
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&h.orb)
-                .is_some_and(|until| Instant::now() < *until);
-            if expired && !backing_off {
+            if expired && !backs_off(&sh, h.orb) {
                 flushing.push((h.orb, "expired"));
             }
         }
@@ -203,7 +198,7 @@ pub(super) async fn run_loop(sh: Arc<Shared>) {
         }
         for (orb, reason) in flushing {
             let sh = sh.clone();
-            tokio::spawn(async move { flush(&sh, orb, reason).await });
+            tokio::spawn(async move { flush_by(&sh, orb, reason, true).await });
         }
     }
 }
@@ -257,6 +252,12 @@ fn still_held(sh: &Shared, orb: OrbId) -> bool {
     sh.runtimes
         .values()
         .any(|r| r.held().iter().any(|h| h.orb == orb))
+}
+
+/// Whether a write of `orb`'s held sleep failed less than [`BACKOFF`] ago.
+fn backs_off(sh: &Shared, orb: OrbId) -> bool {
+    let until = sh.flush_backoff.lock().unwrap_or_else(|e| e.into_inner());
+    until.get(&orb).is_some_and(|until| Instant::now() < *until)
 }
 
 /// Whether `orb` has a command under way.
@@ -332,9 +333,18 @@ pub(super) async fn make_room(
 }
 
 /// Queues a write of `orb`'s held sleep on its actor and waits for it; true once the
-/// orb is no longer held. One at a time per orb; a second caller waits for the first.
+/// orb is no longer held. One at a time per orb; a second caller waits for the first, and then
+/// has its own if that changed nothing: one for a backup does not drop what does not fit on disk.
 pub(super) async fn flush(sh: &Arc<Shared>, orb: OrbId, reason: &'static str) -> bool {
-    if !sh
+    flush_by(sh, orb, reason, false).await
+}
+
+/// `of_loop`: [`run_loop`] asks, and does so again every [`EVERY`]. If the write it waited for has
+/// failed and it is to back off, it leaves it at that: a slow one would be followed by one for each
+/// time it asked meanwhile.
+async fn flush_by(sh: &Arc<Shared>, orb: OrbId, reason: &'static str, of_loop: bool) -> bool {
+    let mut waited = false;
+    while !sh
         .flush_queued
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -348,7 +358,11 @@ pub(super) async fn flush(sh: &Arc<Shared>, orb: OrbId, reason: &'static str) ->
         {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        return !still_held(sh, orb);
+        let held = still_held(sh, orb);
+        if !held || reason == "store" {
+            return !held;
+        }
+        waited = true;
     }
     struct Unqueue<'a>(&'a Shared, OrbId);
     impl Drop for Unqueue<'_> {
@@ -361,6 +375,10 @@ pub(super) async fn flush(sh: &Arc<Shared>, orb: OrbId, reason: &'static str) ->
         }
     }
     let _unqueue = Unqueue(sh, orb);
+    // A write that fails says so before it is out of the queue.
+    if of_loop && waited && backs_off(sh, orb) {
+        return false;
+    }
     let def = match sh.db.call(move |c| db::get_orb_definition(c, orb)).await {
         Ok(Some(d)) => d,
         Ok(None) => return false,
@@ -378,10 +396,13 @@ pub(super) async fn flush(sh: &Arc<Shared>, orb: OrbId, reason: &'static str) ->
     match rx.await {
         Ok(Outcome::Failed(e)) => {
             tracing::warn!(%orb, reason, error = %e, "writing a sleep held in RAM failed; it stays held");
-            sh.flush_backoff
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(orb, Instant::now() + BACKOFF);
+            // Whoever asks again and again for a backup must not keep a hold from running out.
+            if reason != "store" {
+                sh.flush_backoff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(orb, Instant::now() + BACKOFF);
+            }
             false
         }
         Ok(_) => {
@@ -396,8 +417,8 @@ pub(super) async fn flush(sh: &Arc<Shared>, orb: OrbId, reason: &'static str) ->
 }
 
 /// The maintenance task, on the orb's actor: writes its held sleep; drops it if the
-/// write cannot fit on disk, unless the agent stops: its VMM may outlive that; or records that
-/// the hold's VMM is gone.
+/// write cannot fit on disk, unless the agent stops: its VMM may outlive that, or it is only for a
+/// backup: nothing here needs the memory it takes; or records that the hold's VMM is gone.
 pub(super) async fn run(
     sh: &Arc<Shared>,
     rt: &dyn Runtime,
@@ -424,6 +445,10 @@ pub(super) async fn run(
         .map(|h| h.checkpoint);
     let memory = orb.spec.template.resources.memory_bytes;
     let started = Instant::now();
+    if let Some(slow) = failpoint_secs("agent::hold::write_fails_after") {
+        tokio::time::sleep(slow).await;
+        return Outcome::Failed("injected".into());
+    }
     match rt.flush_held(orb, &ctx).await {
         Ok(FlushOutcome::Written) => {
             note_save(sh, memory, started.elapsed());
@@ -440,7 +465,7 @@ pub(super) async fn run(
             )
             .await
         }
-        Err(e @ RuntimeError::InsufficientDisk(_)) if reason != "drain" => {
+        Err(e @ RuntimeError::InsufficientDisk(_)) if !matches!(reason, "drain" | "store") => {
             drop_hold(
                 sh,
                 rt,

@@ -7,7 +7,7 @@ use orbd_store::crypto::ScopeKeys;
 use orbd_store::get::{GetOptions, check, get, load};
 use orbd_store::manifest::Ref;
 use orbd_store::put::{Job, PutOptions, PutReport, Recorder, Saved, put};
-use orbd_store::remote::Remote;
+use orbd_store::remote::{Digests, Remote, Signed, Signer};
 use orbd_store::s3::{BoundBy, Bucket};
 use orbd_store::{CHUNK, Cancel, Cancelled, Id, Pace, is_damage};
 use rand::RngExt;
@@ -472,4 +472,91 @@ async fn how_fast() {
     let t = Instant::now();
     let n = e.get(&last.manifest).await.unwrap();
     say("back", t, last.used, n);
+}
+
+/// Signs as the bucket does, and notes when it is told that nothing gets on, and that something does.
+struct Told(Bucket, Mutex<Vec<(bool, Instant)>>);
+#[async_trait]
+impl Signer for Told {
+    async fn put(&self, name: &str, what: &Digests) -> Result<Signed> {
+        self.0.put(name, what).await
+    }
+    async fn get(&self, name: &str) -> Result<Signed> {
+        self.0.get(name).await
+    }
+    async fn still(&self, _: &str, _: &Digests) {
+        self.1.lock().unwrap().push((true, Instant::now()));
+    }
+    async fn moves(&self, _: &str, _: &Digests) {
+        self.1.lock().unwrap().push((false, Instant::now()));
+    }
+}
+async fn told(s3: &S3, still: Duration) -> Arc<Remote<Told>> {
+    let b = remote(s3);
+    b.check().await.unwrap();
+    let told = Told(b.signer, Mutex::default());
+    let r = Remote::new(told, Default::default(), Duration::from_secs(5), "").unwrap();
+    Arc::new(r.still_after(still))
+}
+impl Told {
+    /// For how long at most it stood that nothing gets on.
+    fn longest(&self, end: Instant) -> Duration {
+        let (mut since, mut longest) = (None, Duration::ZERO);
+        for (still, at) in self.1.lock().unwrap().iter().copied() {
+            match still {
+                true => _ = since.get_or_insert(at),
+                false => longest = longest.max(since.take().map_or(Duration::ZERO, |s| at - s)),
+            }
+        }
+        longest.max(since.map_or(Duration::ZERO, |s| end - s))
+    }
+}
+
+/// A slow line takes six packs at once. Most of the time none of them shows that it gets on, as they
+/// wait in the host's buffers. That is no store that does not answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_line_is_no_dead_store() {
+    let s3 = S3::start().await;
+    let r = told(&s3, Duration::from_secs(1)).await;
+    s3.with(|s| s.rate = Some(5 << 20));
+    let puts = (0..6).map(|i| {
+        let (r, data) = (r.clone(), Bytes::from(noise(16 << 20)));
+        tokio::spawn(async move { r.put(&format!("data/{i}"), data).await })
+    });
+    for p in puts.collect::<Vec<_>>() {
+        p.await.unwrap().unwrap();
+    }
+    let longest = r.signer.longest(Instant::now());
+    eprintln!("{longest:?}: {:?}", r.signer.1.lock().unwrap().len());
+    assert!(longest < Duration::from_millis(1500), "{longest:?}");
+}
+
+/// The store stops for a while in the middle: that is told once, and taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_stops_and_goes_on() {
+    let s3 = S3::start().await;
+    let r = told(&s3, Duration::from_millis(300)).await;
+    s3.with(|s| s.rate = Some(1));
+    let (r2, data) = (r.clone(), Bytes::from(noise(64 << 20)));
+    let put = tokio::spawn(async move { r2.put("data/1", data).await });
+    let told = |n: usize| {
+        let r = r.clone();
+        async move {
+            let began = Instant::now();
+            while r.signer.1.lock().unwrap().len() < n {
+                assert!(began.elapsed() < Duration::from_secs(20), "told {n} times");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    told(1).await;
+    assert!(r.silent().unwrap() > Duration::from_millis(250));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(r.signer.1.lock().unwrap().len(), 1, "told again");
+    s3.with(|s| s.rate = None);
+    told(2).await;
+    put.await.unwrap().unwrap();
+    let told = r.signer.1.lock().unwrap().clone();
+    assert!(told[0].0 && !told[1].0, "{told:?}");
+    assert_eq!(r.silent(), None);
 }

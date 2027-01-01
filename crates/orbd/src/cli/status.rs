@@ -705,6 +705,7 @@ Problem kinds (stable; `kind` in --json), worst first:
   orb_move_slow       an orb has been on its way to another agent for a long time
   no_backups          the backup store cannot be used: no orb is backed up (error)
   not_backed_up       backups of these orbs fail (error), or their agent cannot make any
+  backups_old         orbs were used and not stored since for twice `backup.at_least_every_secs`
   backups_damaged     a backup is missing something in the store, or damaged there
   copies_stay         copies of stored orbs stay on hosts: the store does not show them whole
   store_not_cleared   what is not needed any more is not deleted from the store
@@ -1439,6 +1440,7 @@ fn backup_line(b: &pb::BackupStatus, now: u64) -> String {
         out += &format!(" (the first since {waits})");
     }
     for (n, what) in [
+        (b.resting, "not stored yet as they fell asleep lately"),
         (b.running, "running"),
         (b.not_covered, "that cannot be backed up"),
     ] {
@@ -1687,6 +1689,31 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
             .orbs(damaged),
         );
     }
+    for b in listed.backups.iter().filter(|b| !b.overdue.is_empty()) {
+        let orbs: Vec<&str> = b.overdue.iter().map(String::as_str).collect();
+        problems.push(
+            Problem::new(
+                Severity::Warning,
+                "backups_old",
+                format!(
+                    "{} {} not stored since {} ago or longer: what was done since would be lost \
+                     with the host",
+                    match orbs.len() {
+                        n @ 5.. => format!("{} and {} more orbs", orbs[..3].join(", "), n - 3),
+                        _ => orbs.join(", "),
+                    },
+                    if orbs.len() == 1 { "was" } else { "were" },
+                    age(b.overdue_secs * 1000),
+                ),
+            )
+            .hint(
+                "an orb is stored only while it is at rest, which takes two minutes or more: let \
+                 it sleep. `orbd orb list --json` says for each why it has no backup"
+                    .into(),
+            )
+            .orbs(orbs),
+        );
+    }
     problems.extend(without_backup(&orbs));
     problems.extend(left_behind(agents, &orbs, now));
     for a in agents.iter().filter(|a| a.state != "removed") {
@@ -1727,6 +1754,7 @@ pub async fn status(socket: &Path, t: Thresholds, json: bool) -> Result<(String,
                 let since = Some(b.waiting_since_unix_ms).filter(|t| *t > 0);
                 serde_json::json!({
                     "current": b.current,
+                    "resting": b.resting,
                     "waiting": b.waiting,
                     "failing": b.failing,
                     "running": b.running,

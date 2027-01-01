@@ -26,6 +26,12 @@ pub struct State {
     pub fail_marks: bool,
     /// The credentials may not delete.
     pub keeps_all: bool,
+    /// Answers nothing, whatever it is asked.
+    pub silent: bool,
+    /// Takes the bodies of all requests together at so many bytes a second.
+    pub rate: Option<u64>,
+    /// When the next may go on by that.
+    next: Option<std::time::Instant>,
     /// Closes connections without an answer.
     pub cut: bool,
     /// Damages objects of these lengths, once their hash was checked.
@@ -120,7 +126,25 @@ async fn serve(c: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
             .get("content-length")
             .map_or(0, |l| l.parse().unwrap());
         let mut body = vec![0; len];
-        c.read_exact(&mut body).await?;
+        let whole = state.lock().unwrap().rate.is_none();
+        for part in body.chunks_mut(if whole { usize::MAX } else { 16 << 10 }) {
+            let at = {
+                let mut s = state.lock().unwrap();
+                let now = std::time::Instant::now();
+                let at = s
+                    .next
+                    .filter(|_| s.rate.is_some())
+                    .map_or(now, |n| n.max(now));
+                let each = |r| Duration::from_secs_f64(part.len() as f64 / r as f64);
+                s.next = s.rate.map(|r| at + each(r));
+                at
+            };
+            while at > std::time::Instant::now() && state.lock().unwrap().rate.is_some() {
+                let left = at - std::time::Instant::now();
+                tokio::time::sleep(left.min(Duration::from_millis(20))).await;
+            }
+            c.read_exact(part).await?;
+        }
         if state.lock().unwrap().cut {
             return Ok(());
         }
@@ -135,7 +159,8 @@ async fn serve(c: TcpStream, state: Arc<Mutex<State>>) -> std::io::Result<()> {
         };
         let held = || {
             let s = state.lock().unwrap();
-            method == "GET" && s.hold.as_ref().is_some_and(|h| target.contains(h.as_str()))
+            s.silent
+                || method == "GET" && s.hold.as_ref().is_some_and(|h| target.contains(h.as_str()))
         };
         let holds = held();
         state.lock().unwrap().held += usize::from(holds);

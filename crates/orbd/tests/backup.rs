@@ -275,9 +275,13 @@ impl Store {
         std::fs::write(&file, secret).unwrap();
         let path = c.root().join("coordinator.yaml");
         let yaml = std::fs::read_to_string(&path).unwrap();
+        let after = match extra.contains("after_secs") {
+            true => "",
+            false => "  after_secs: 1\n",
+        };
         let backup = format!(
             "backup:\n  endpoint: {url}\n  bucket: {bucket}\n  region: {region}\n  \
-             access_key_id: {id}\n  secret_access_key_file: {}\n  after_secs: 1\n{extra}",
+             access_key_id: {id}\n  secret_access_key_file: {}\n{after}{extra}",
             file.display()
         );
         std::fs::write(&path, format!("{yaml}{backup}")).unwrap();
@@ -317,6 +321,10 @@ fn start_unread(c: &mut Cluster, store: &Store, agents: usize) {
 
 fn c_log(c: &Cluster) -> String {
     std::fs::read_to_string(c.root().join("coordinator.log")).unwrap()
+}
+
+fn agent_log(c: &Cluster, agent: &str) -> String {
+    std::fs::read_to_string(c.root().join(format!("agent-{agent}.log"))).unwrap()
 }
 
 fn state_dir(c: &Cluster, agent: &str) -> PathBuf {
@@ -4235,6 +4243,10 @@ fn a_sleep_held_in_ram_is_stored_later() {
 mod kept;
 #[path = "backup/mixed.rs"]
 mod mixed;
+#[path = "backup/rest.rs"]
+mod rest;
+#[path = "backup/starts.rs"]
+mod starts;
 
 /// `orbd agent drain agent-a`, in the background.
 fn drain(c: &Cluster) -> std::process::Child {

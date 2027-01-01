@@ -179,6 +179,7 @@ async fn hello(sh: &Shared) -> anyhow::Result<pb::AgentEvent> {
         project_snapshot_keys,
         highest_epoch,
         pool: sh.config.agent.pool.to_string(),
+        keeps_sleeps: true,
     })))
 }
 

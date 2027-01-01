@@ -637,6 +637,9 @@ message Hello {
   uint64 highest_epoch = 9;
   // The pool the agent is in (`ORBD_POOL`).
   string pool = 11;
+  // An orb that sleeps in RAM keeps its programs if a backup has it written to disk, and that has
+  // no room for it. Before, the agent ended them.
+  bool keeps_sleeps = 12;
 }
 
 message MemoryShortage {
@@ -1258,7 +1261,7 @@ message BackupStatus {
   uint32 running = 7;
   // cannot be backed up where they are.
   uint32 not_covered = 8;
-  // Since when the first of those that wait or fail has been at rest; 0: there is none.
+  // When the first of those that wait or fail was to be stored; 0: there is none.
   uint64 waiting_since_unix_ms = 9;
   // What the store holds, with what nothing needs any more and is yet to be deleted, and from how
   // much on that is worth a warning; 0: never. All of it is listed once an hour, and an orb's data
@@ -1276,6 +1279,11 @@ message BackupStatus {
   uint32 snapshots = 15;
   uint64 snapshot_bytes = 16;
   string snapshot_failed = 17;
+  // How many orbs are not stored yet because they have not been at rest for long enough.
+  uint32 resting = 18;
+  // Orbs, by their Amp ids, that were used and not stored since for longer than this.
+  repeated string overdue = 19;
+  uint64 overdue_secs = 20;
 }
 
 // An orb on its way to an agent, by way of the store.

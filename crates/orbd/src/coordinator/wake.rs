@@ -191,6 +191,11 @@ impl Waker {
         }
     }
 
+    /// Whether the hosts are about to be put to sleep, or were.
+    pub fn idle(&self) -> bool {
+        self.slept || self.idle_since.is_some()
+    }
+
     pub fn tick(&mut self, busy: bool) {
         let now = Instant::now();
         let keep = self.timeout + Duration::from_secs(60);

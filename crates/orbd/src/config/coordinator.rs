@@ -136,9 +136,19 @@ pub struct BackupConfig {
     /// PEM: the authorities that sign the certificate of an `https` store, and no others.
     /// Agents get it from the coordinator. Default: those each host trusts.
     pub ca_file: Option<PathBuf>,
-    /// How long an orb has been at rest before it is backed up.
+    /// How long an orb has been at rest before it is backed up. Sooner if anything needs it in the
+    /// store: a move, a drain, a start that its host has no room for, or a disk that is nearly
+    /// full; and after two minutes at most if it stopped instead of falling asleep. Until then a
+    /// host that is lost takes with it what the orb did since its last backup. 0: at once.
+    ///
+    /// Each backup reads all that the orb has on its disk, however little has changed.
     #[serde(default = "default_backup_after")]
     pub after_secs: u64,
+    /// An orb whose last whole backup is older than this is backed up after two minutes at rest
+    /// instead of `after_secs`, as one that is always woken before that would never be. Until twice
+    /// this time only once its sleep is on disk, if its agent holds that in RAM. 0: no such limit.
+    #[serde(default = "default_backup_every")]
+    pub at_least_every_secs: u64,
     /// How long a host keeps its copy of an orb that is in the store: a wake there then fetches
     /// nothing. It goes earlier if its room is needed, and never before the store has shown that
     /// it has all of the orb. 0: as soon as the orb is stored.
@@ -150,12 +160,30 @@ pub struct BackupConfig {
     pub warn_gib: u64,
 }
 
+impl BackupConfig {
+    /// A day or more is never too short: that is the default, beside any `after_secs`.
+    fn check_times(&self) -> Result<(), ConfigError> {
+        let (every, after) = (self.at_least_every_secs, self.after_secs);
+        if every > 0 && every < after.min(default_backup_every()) {
+            return Err(ConfigError::Invalid(format!(
+                "backup.at_least_every_secs ({every}) is shorter than backup.after_secs ({after}), \
+                 which would then hardly count: make it longer, or 0 for no limit"
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn default_region() -> String {
     "us-east-1".into()
 }
 
 fn default_backup_after() -> u64 {
-    120
+    3600
+}
+
+fn default_backup_every() -> u64 {
+    86400
 }
 
 fn default_keep_copy() -> u64 {
@@ -586,6 +614,9 @@ impl CoordinatorConfig {
             }
         }
         self.check_pools()?;
+        if let Some(b) = &self.backup {
+            b.check_times()?;
+        }
         if let Some(b) = &self.boat {
             check_pool(&b.pool, "boat")?;
             if b.capacity.vcpus == 0 || b.capacity.memory_mib == 0 {
@@ -658,6 +689,30 @@ impl CoordinatorConfig {
 mod tests {
     use super::super::from_yaml;
     use super::*;
+
+    #[test]
+    fn orbs_are_backed_up_after_an_hour_at_rest_or_as_set() {
+        let yaml = "endpoint: http://192.0.2.20:8333\nbucket: b\naccess_key_id: i\n\
+                    secret_access_key_file: /s\n";
+        let times = |more: &str| {
+            let b: BackupConfig = from_yaml(&format!("{yaml}{more}")).unwrap();
+            let fine = b.check_times().map_err(|e| e.to_string());
+            (b.after_secs, b.at_least_every_secs, fine)
+        };
+        let ok = |after, every| (after, every, Ok(()));
+        assert_eq!(times(""), ok(3600, 86400));
+        assert_eq!(times("after_secs: 0\n"), ok(0, 86400));
+        assert_eq!(times("at_least_every_secs: 0\n"), ok(3600, 0));
+        assert_eq!(times("at_least_every_secs: 3600\n"), ok(3600, 3600));
+        // Who waits longer than a day need not know of the other.
+        assert_eq!(times("after_secs: 200000\n"), ok(200_000, 86400));
+        let (.., e) = times("at_least_every_secs: 24\n");
+        let e = e.unwrap_err();
+        assert!(
+            e.contains("backup.at_least_every_secs (24) is shorter"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn a_token_is_only_sent_encrypted_or_to_this_host() {

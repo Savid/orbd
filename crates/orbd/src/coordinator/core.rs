@@ -163,6 +163,8 @@ pub enum OperatorJob {
 
 pub struct Core {
     pub db: Db,
+    /// What is asked now is for an operator to see: no host is to make room for it.
+    pub(super) only_asks: bool,
     pub key: Arc<SecretKey>,
     pub epoch: u64,
     pub offerings: HashMap<OfferingId, Offering>,
@@ -289,6 +291,7 @@ impl Core {
         policy: Policy,
     ) -> Self {
         Self {
+            only_asks: false,
             waker: None,
             freeing: Default::default(),
             pulls: Default::default(),
@@ -1181,6 +1184,19 @@ impl Core {
         }
         let wakes =
             spawn && self.waker.is_some() && self.on_fleet(orb.as_ref(), offering.as_ref(), true);
+        let planned = match (planned, &orb) {
+            // The waker waits for its hosts itself.
+            (Err(r), Some(o))
+                if head.action.starts()
+                    && !(wakes && r.code == FailureCode::BackendUnavailable) =>
+            {
+                match self.home_refuses(head, o, r).await? {
+                    Some(r) => Err(r),
+                    None => return Ok(Step::Waiting),
+                }
+            }
+            (p, _) => p,
+        };
         let plan = match planned {
             Ok(p) => p,
             Err(r)
@@ -1477,7 +1493,7 @@ impl Core {
     /// Whether the coordinator's refusal `r` of an orb at `location` says that host
     /// cannot take it now: no room or unable to run it, or gone (disconnected) well
     /// beyond a restart ([`HOST_GONE`]) or removed. Not while it restarts or drains.
-    fn host_cannot_take(&self, r: &Refusal, location: &Location) -> bool {
+    pub(super) fn host_cannot_take(&self, r: &Refusal, location: &Location) -> bool {
         match r.code {
             FailureCode::InsufficientMemory
             | FailureCode::InsufficientDisk
@@ -2004,6 +2020,7 @@ impl Core {
                 let need = wake_demand(&self.policy, template, &orb.observation.state, release);
                 let used = self.pool_used(&cand, Some(orb.id)).await?;
                 let short = shortfalls(&cand, &used, need);
+                self.note_lack(&cand.location, &short, need);
                 if let Some(first) = short.first() {
                     return Ok(Err(refuse(
                         first.0,
@@ -2143,6 +2160,7 @@ impl Core {
             .saturating_add(only.map_or(0, |o| o.disk_bytes));
         let mut fitting: Vec<Fit> = Vec::new();
         let mut refusals: Vec<(String, Vec<(FailureCode, String)>)> = Vec::new();
+        let mut lacking = Vec::new();
         let short_too = only.is_some_and(|o| o.short_too);
         for mut cand in available {
             if let Some(m) = cand.memory.as_mut().filter(|_| short_too) {
@@ -2186,10 +2204,14 @@ impl Core {
                     avoided,
                 });
             } else {
+                lacking.push((cand.location.clone(), short.clone()));
                 refusals.push((cand.capacity_pool.clone(), short));
             }
         }
         if fitting.is_empty() {
+            for (at, short) in &lacking {
+                self.note_lack(at, short, demand);
+            }
             let mut hosts: Vec<String> = refusals
                 .iter()
                 .map(|(pool, short)| format!("{pool}: {}", describe(short)))
@@ -2212,6 +2234,16 @@ impl Core {
         let (chosen, passed_over) = choose(fitting, snap_key.is_some());
         seen.holder_passed_over = seen.holder_passed_over.or(passed_over);
         Ok(Ok((chosen, demand, offering.spec.clone())))
+    }
+
+    /// The host at `at` lacks `short` for an orb that needs `need`: if that is room on its disk,
+    /// some is made for the next try.
+    fn note_lack(&self, at: &Location, short: &[(FailureCode, String)], need: Resources) {
+        let disk = |(code, _): &(FailureCode, String)| *code == FailureCode::InsufficientDisk;
+        let refused = !self.only_asks && short.iter().any(disk);
+        if let Some(b) = self.backups.as_ref().filter(|_| refused) {
+            b.lacks_room(super::hosts::name(at), need.disk_bytes);
+        }
     }
 
     /// The most that waking one of the orbs recently asleep or stopped on a host needs, of each
@@ -2740,8 +2772,25 @@ impl Core {
                     cmd,
                     orb,
                     finished,
-                    results,
+                    mut results,
                 } = *done;
+                // Nothing in that may keep the results from who waits for them.
+                let stored = match &outcome.result {
+                    Err(no)
+                        if matches!(cmd.action, Action::Spawn | Action::Resume)
+                            && super::errand::at_rest(&orb)
+                            && self.host_cannot_take(no, &cmd.location) =>
+                    {
+                        self.host_refused(&orb, &cmd.location).await
+                    }
+                    _ => Ok(false),
+                };
+                if matches!(stored, Ok(true)) {
+                    for r in &mut results {
+                        r.message += "; the orb will be stored, so that another host can wake it: send the \
+                                      message again in a few minutes";
+                    }
+                }
                 for (inv, res) in finished.into_iter().zip(results) {
                     self.notify_result(inv, cmd.action.name(), &res).await;
                 }
@@ -2755,6 +2804,7 @@ impl Core {
                 if ack {
                     self.ack(&cmd.location, key);
                 }
+                stored?;
                 self.evaluate(&ep, &aid).await;
                 return Ok(());
             }
@@ -3003,6 +3053,9 @@ impl Core {
                 .iter()
                 .any(|(pool, u)| pool.starts_with(&fleet) && u.running > 0);
             w.tick(fleet_jobs || running);
+            if let Some(b) = &self.backups {
+                b.idle(w.idle());
+            }
         }
         metrics::gauge!("orbd_queue_depth").set(queued as f64);
         metrics::gauge!("orbd_active_commands").set(active as f64);
