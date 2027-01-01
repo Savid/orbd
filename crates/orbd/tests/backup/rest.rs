@@ -116,6 +116,17 @@ fn a_move_does_not_wait() {
     assert_eq!(info(&c)["copies_on"], serde_json::json!([A, B]));
 }
 
+/// Nor does it for a sleep held in RAM.
+#[test]
+fn a_move_has_a_held_sleep_written() {
+    let store = Store::new("");
+    let mut c = resting(&store, &[A, B]);
+    c.kill_agent(A);
+    c.start_agent(A, HELD);
+    c.wait_connected(2);
+    assert_ok(&move_to_b(&c, &[]), "move");
+}
+
 /// So does a drain, also if the agent restarts in the middle of the backup.
 #[test]
 fn a_drain_does_not_wait() {

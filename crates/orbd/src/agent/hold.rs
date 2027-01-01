@@ -396,8 +396,8 @@ pub(super) async fn flush(sh: &Arc<Shared>, orb: OrbId, reason: &'static str) ->
 }
 
 /// The maintenance task, on the orb's actor: writes its held sleep; drops it if the
-/// write cannot fit on disk, unless the agent stops: its VMM may outlive that; or records that
-/// the hold's VMM is gone.
+/// write cannot fit on disk, unless the agent stops: its VMM may outlive that, or it is only for a
+/// backup: nothing here needs the memory it takes; or records that the hold's VMM is gone.
 pub(super) async fn run(
     sh: &Arc<Shared>,
     rt: &dyn Runtime,
@@ -440,7 +440,7 @@ pub(super) async fn run(
             )
             .await
         }
-        Err(e @ RuntimeError::InsufficientDisk(_)) if reason != "drain" => {
+        Err(e @ RuntimeError::InsufficientDisk(_)) if !matches!(reason, "drain" | "store") => {
             drop_hold(
                 sh,
                 rt,

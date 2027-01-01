@@ -1,7 +1,7 @@
 //! Starts of orbs that are not stored yet, and their own host has no room: they wait for their backup,
 //! while the store fails, others want the orb or its hosts, or something crashes.
 
-use super::rest::{BEGINS, HOUR, backing_up, longer, resting};
+use super::rest::{BEGINS, HOUR, backing_up, resting};
 use super::*;
 
 fn all(c: &Cluster, what: &str, agents: &[&str]) {
@@ -421,7 +421,7 @@ fn a_disk_that_stays_full() {
     c.kill_agent(A);
     c.start_agent(A, "");
     restart(&mut c, AGAIN, 2);
-    longer(&mut c, 180, 2);
+    super::rest::longer(&mut c, 180, 2);
     let orbs = ["amp-1", "amp-21", "amp-22"];
     wait_until(LONG, "all to be stored", || {
         orbs.iter()
@@ -511,4 +511,36 @@ fn a_start_of_one_held_in_ram() {
     assert_ok(&c.dispatch("spawn", "amp-1", &[]), "spawn elsewhere");
     assert_eq!(runs_on(&c, "amp-1", &[A, B]), [B]);
     assert_eq!(marked(&c, "amp-1", B), b"newest-1");
+}
+
+/// Nor can it be written, as on a disk without room: it stays as it is, and whoever wanted it in the
+/// store hears why.
+#[test]
+fn what_is_held_in_ram_and_cannot_be_written() {
+    const WHY: &str = "its memory could not be written to the host's disk: it stays there";
+    let store = Store::new("");
+    let mut c = resting(&store, &[A, B]);
+    c.kill_agent(A);
+    c.start_agent(A, "agent::hold::left=return(600)");
+    c.wait_connected(2);
+    fill(&c, &[B]);
+    let began = Instant::now();
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    refused(&j, "lacks capacity to run it");
+    refused(&j, WHY);
+    refused(&move_to_b(&c, &[]), WHY);
+    assert!(began.elapsed() < LONG, "{:?}", began.elapsed());
+    assert_eq!(fulls(&store), 0);
+    assert_ok(&c.dispatch("pause", "amp-50", &[]), "pause");
+    let j = c.dispatch("spawn", "amp-1", &[]);
+    assert_ok(&j, "spawn at home");
+    assert_eq!(runs_on(&c, "amp-1", &[A, B]), [A]);
+
+    assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
+    for n in 51..70 {
+        c.dispatch("delete", &format!("amp-{n}"), &[]);
+    }
+    let j = done(drain(&c));
+    refused(&j, "agent-a is not empty");
+    assert!(said(&j).contains(WHY), "{}", said(&j));
 }

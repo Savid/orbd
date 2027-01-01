@@ -242,7 +242,8 @@ async fn unused(sh: &Shared, o: &Order) -> Result<Option<OrbState>> {
 
 async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutReport> {
     let id = o.orb.id;
-    // Nothing is lost by it: only the next wake takes longer.
+    // Nothing is lost by it: only the next wake takes longer. With no room for it on the disk, it
+    // stays in RAM.
     if o.hurry && super::hold::left(sh, id).is_some() && unused(sh, o).await?.is_some() {
         super::hold::flush(sh, id, "store").await;
     }
@@ -263,7 +264,10 @@ async fn back_up(sh: &Arc<Shared>, o: &Order, cancel: &Cancel) -> Result<PutRepo
     let soon = Instant::now() + Duration::from_secs(60);
     let ctx = super::maintenance::context(id, o.generation, soon, soon);
     if let Some(left) = super::hold::left(sh, id) {
-        ensure!(!o.hurry, "its memory could not be written to disk");
+        ensure!(
+            !o.hurry,
+            "it sleeps in RAM, and its memory could not be written to the host's disk: it stays there"
+        );
         return Err(Held(left).into());
     }
     let disk = rt.export(&o.orb, None, &ctx).await?;
