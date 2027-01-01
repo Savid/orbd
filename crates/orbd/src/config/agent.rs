@@ -709,10 +709,10 @@ pub enum ForeignMemory {
     Refuse,
 }
 
-/// How long a sleep stays in RAM before its checkpoint is written, by default. Most
-/// wakes come within minutes of the sleep; one within this writes nothing. Until it is
+/// How long a sleep stays in RAM before its checkpoint is written, by default. About two
+/// wakes in three come within this, and then nothing is written or backed up. Until it is
 /// over the orb is on this host alone.
-pub const DEFAULT_SLEEP_HOLD_MINUTES: u64 = 5;
+pub const DEFAULT_SLEEP_HOLD_MINUTES: u64 = 15;
 
 /// Per-field overrides of the detected capacity.
 #[derive(Clone, Copy, Debug, Default)]
@@ -960,6 +960,8 @@ mod tests {
         assert_eq!(AgentSection::sleep_hold_minutes(Some(0)), None);
         let minutes = AgentSection::sleep_hold_minutes(Some(7));
         assert_eq!(minutes, Some(Duration::from_secs(420)));
+        let default = AgentSection::sleep_hold_minutes(None);
+        assert_eq!(default, Some(Duration::from_secs(900)));
     }
 
     #[test]
