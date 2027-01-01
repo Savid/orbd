@@ -93,6 +93,8 @@ pub fn wake(w: &Wake) -> Result<(), String> {
     let stale = AcceptedFile::read(Path::new(ACCEPTED_FILE));
     let unit = if has_unit(BOOTSTRAP_UNIT)? {
         log!("restarting {BOOTSTRAP_UNIT}");
+        // Wakes in quick succession are no crash loop: none counts towards its start limit.
+        let _ = run(&["systemctl", "reset-failed", BOOTSTRAP_UNIT], SYSTEMCTL);
         let out = run(&["systemctl", "restart", BOOTSTRAP_UNIT], SYSTEMCTL)?;
         if !out.ok {
             let what = format!(
