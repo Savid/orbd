@@ -60,8 +60,8 @@ there, orbs of other hosts start from their disks.
 These are lost with their host. Until they are stored, they wake only there, and not while it is full. An
 orb that is stored and runs again loses what it did since.
 
-A sleeping orb stays in memory for 15 minutes, as most wake again by then, and is stored after that.
-`ORBD_SLEEP_HOLD_MINUTES=5` stores it sooner, but writes to the disk more often.
+On Firecracker, a sleeping orb stays in memory for up to 15 minutes, as most wake again by then, and is
+stored after that. `ORBD_SLEEP_HOLD_MINUTES=5` stores it sooner, but writes to the disk more often.
 
 ## Project snapshots on every host
 
