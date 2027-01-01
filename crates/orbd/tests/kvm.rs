@@ -1481,7 +1481,6 @@ fn a_sleep_returns_space_the_guest_freed() {
 }
 
 /// Sets an agent environment variable for the agent's next start.
-#[cfg(target_os = "linux")]
 fn set_agent_env(c: &mut Cluster, key: &str, value: &str) {
     c.agent_env.retain(|(k, _)| k != key);
     c.agent_env.push((key.into(), value.into()));
@@ -1761,6 +1760,8 @@ fn the_helpers_own_unit_is_not_given_up() {
     );
     let first = spawn_with(&c, "accepted", &no_unit).0;
     assert_ok(&first, "a spawn with the unit");
+    // Until it counts as one that stayed up.
+    std::thread::sleep(Duration::from_secs(6));
     assert_ok(&c.dispatch("pause", "amp-1", &[]), "pause");
     // Ends after a second, every time. With systemd's own limit that was the end after 6.
     let look = as_root(
