@@ -5,7 +5,9 @@
 use crate::cmd::run;
 use crate::files::write_atomic;
 use std::ffi::CString;
+use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,6 +16,17 @@ const STATE_DIR: &str = "/var/lib/orbd-guest";
 /// means this disk now belongs to a different orb (a project-snapshot clone).
 const IDENTITY_FILE: &str = "/var/lib/orbd-guest/identity";
 const TOOL: Duration = Duration::from_secs(60);
+const BASH_LOGOUT: &str = "/home/user/.bash_logout";
+/// Debian's and Ubuntu's /etc/skel/.bash_logout, which `useradd -m` copies.
+const STOCK_BASH_LOGOUT: &[u8] = b"\
+# ~/.bash_logout: executed by bash(1) when login shell exits.
+
+# when leaving the console clear the screen to increase privacy
+
+if [ \"$SHLVL\" = 1 ]; then
+    [ -x /usr/bin/clear_console ] && /usr/bin/clear_console -q
+fi
+";
 
 pub fn init() {
     for (what, result) in [
@@ -21,6 +34,7 @@ pub fn init() {
         ("/dev/kvm access", kvm_access()),
         ("machine identity", identity()),
         ("/etc/hosts", hosts()),
+        (BASH_LOGOUT, bash_logout(Path::new(BASH_LOGOUT))),
     ] {
         if let Err(e) = result {
             log!("init: {what}: {e}");
@@ -157,6 +171,38 @@ fn hosts() -> Result<(), String> {
     Ok(())
 }
 
+/// Removes the distribution's stock `~/.bash_logout`. Amp sets an orb up with `bash -lc`
+/// commands: a login shell's `exit` runs that file, its `clear_console` fails without a
+/// Linux console or a usable TERM (TERM=xterm or a pty do not help), and under `set -e`
+/// this turns `exit 0` into 1, so the setup fails. A file with any other content is the
+/// user's or the project's own, and stays.
+fn bash_logout(path: &Path) -> Result<(), String> {
+    // The user controls this path: no following of links, no waiting for a FIFO's writer.
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ELOOP) => {
+            return Ok(());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Ok(());
+    }
+    let mut body = Vec::new();
+    file.take(STOCK_BASH_LOGOUT.len() as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    if body == STOCK_BASH_LOGOUT {
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        log!("init: removed the stock {}", path.display());
+    }
+    Ok(())
+}
+
 /// Names the guest after its orb: /etc/hostname, the live hostname and /etc/hosts.
 pub fn set_hostname(name: &str) -> Result<(), String> {
     let valid = !name.is_empty()
@@ -268,4 +314,50 @@ fn identity() -> Result<(), String> {
     std::fs::create_dir_all(STATE_DIR).map_err(|e| e.to_string())?;
     write_atomic(Path::new(IDENTITY_FILE), current.as_bytes(), 0o644, None)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_bash_logout_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".bash_logout");
+        std::fs::write(&path, STOCK_BASH_LOGOUT).unwrap();
+        bash_logout(&path).unwrap();
+        assert!(!path.exists());
+        // Later boots find none.
+        bash_logout(&path).unwrap();
+    }
+
+    #[test]
+    fn own_bash_logout_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".bash_logout");
+        let added = [STOCK_BASH_LOGOUT, b"rm -rf ~/scratch\n"].concat();
+        for body in [&added[..], &STOCK_BASH_LOGOUT[1..], b""] {
+            std::fs::write(&path, body).unwrap();
+            bash_logout(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), body);
+        }
+    }
+
+    #[test]
+    fn bash_logout_that_is_no_file_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".bash_logout");
+        let target = dir.path().join("dotfiles");
+        std::fs::write(&target, STOCK_BASH_LOGOUT).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        bash_logout(&path).unwrap();
+        assert!(path.is_symlink() && target.exists());
+
+        std::fs::remove_file(&path).unwrap();
+        let fifo = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        bash_logout(&path).unwrap();
+        assert!(path.exists());
+    }
 }

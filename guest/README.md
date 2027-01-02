@@ -32,7 +32,9 @@ that has gone is dropped: reconnect, send `Hello` and read `last_generation`.
 
 At boot `orbd-guest init` grows `/` to the disk size, makes `/dev/kvm` root:kvm
 0666 like Amp-hosted orbs (Amp's agent runs without the kvm group; `user` is still a
-member), adds `/etc/hosts` entries, and regenerates SSH host keys when
+member), adds `/etc/hosts` entries, removes the distribution's stock `~/.bash_logout` of
+`user` (its `clear_console` fails without a Linux console or a usable `TERM`, and with it
+Amp's setup commands; one with other content stays), and regenerates SSH host keys when
 the disk boots as a new orb (first boot, or a new MAC). The image ships an empty `/etc/machine-id` (systemd
 generates one on first boot) with `/var/lib/dbus/machine-id` linked to it.
 `Wake` also names the guest after its orb (`hostname`: /etc/hostname, the live name and

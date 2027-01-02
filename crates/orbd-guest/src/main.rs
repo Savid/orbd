@@ -4,7 +4,7 @@
 //! bootstrap, and syncs before memory saves. No shell or exec RPC.
 //!
 //! * `orbd-guest init`: early-boot setup (grow the root filesystem, /dev/kvm access,
-//!   machine identity for new orbs and clones).
+//!   machine identity for new orbs and clones, no stock `~/.bash_logout`).
 //! * `orbd-guest serve [--port NAME]`: serve the host on the virtio-serial port
 //!   (default `org.orbd.control`), or on vsock when the kernel command line has
 //!   `orbd.vsock=<port>` (Firecracker).
